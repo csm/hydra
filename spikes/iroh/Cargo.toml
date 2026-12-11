@@ -1,0 +1,16 @@
+[package]
+name = "hydra-iroh-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+iroh = "=1.0.0"
+iroh-blobs = { version = "=0.105.0", features = ["fs-store"] }
+tokio = { version = "1", features = ["full"] }
+futures-lite = "2"
+blake3 = "1"
+tempfile = "3"
