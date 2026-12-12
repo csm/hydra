@@ -1,0 +1,370 @@
+//! Transport-independent Hydra v1 signed messages.
+//!
+//! Signing bytes are independent of serde: ASCII `hydra/project` or
+//! `hydra/result`, followed by a NUL byte, a big-endian u16 version, then
+//! fields in declaration order. Integers are big-endian u64, keys and digests
+//! are raw 32 bytes, and vectors begin with a big-endian u64 count. A task's
+//! recipe is one byte (1 = BLAKE3). An artifact is digest then size. The
+//! signer and signature are not part of the signed payload; the verification
+//! key itself binds the signer. Vector order is significant.
+
+pub use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, Signer, VerifyingKey};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::{collections::BTreeSet, fmt, str::FromStr};
+
+pub const VERSION: u16 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProtocolError {
+    #[error("unsupported protocol version")]
+    UnsupportedVersion,
+    #[error("invalid catalog: {0}")]
+    InvalidCatalog(&'static str),
+    #[error("project signer does not match trusted project key")]
+    WrongProject,
+    #[error("invalid signature or public key")]
+    InvalidSignature,
+    #[error("invalid hexadecimal value")]
+    InvalidHex,
+}
+
+macro_rules! bytes32 {
+    ($name:ident) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub [u8; 32]);
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&hex::encode(self.0))
+            }
+        }
+        impl FromStr for $name {
+            type Err = ProtocolError;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                let mut value = [0; 32];
+                hex::decode_to_slice(s, &mut value).map_err(|_| ProtocolError::InvalidHex)?;
+                Ok(Self(value))
+            }
+        }
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(&self.to_string())
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                String::deserialize(d)?
+                    .parse()
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+bytes32!(PublicKey);
+bytes32!(Digest);
+impl From<&SigningKey> for PublicKey {
+    fn from(key: &SigningKey) -> Self {
+        Self(key.verifying_key().to_bytes())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactRef {
+    pub digest: Digest,
+    pub size: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Recipe {
+    Blake3,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    pub id: u64,
+    pub input: ArtifactRef,
+    pub recipe: Recipe,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    pub generation: u64,
+    pub workers: Vec<PublicKey>,
+    pub tasks: Vec<Task>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedProject {
+    pub version: u16,
+    pub project: Project,
+    pub signer: PublicKey,
+    pub signature: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskResult {
+    pub project: PublicKey,
+    pub generation: u64,
+    pub task: u64,
+    pub attempt: u64,
+    pub output: ArtifactRef,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedResult {
+    pub version: u16,
+    pub result: TaskResult,
+    pub signer: PublicKey,
+    pub signature: String,
+}
+
+fn u64_bytes(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+fn artifact(out: &mut Vec<u8>, value: ArtifactRef) {
+    out.extend_from_slice(&value.digest.0);
+    u64_bytes(out, value.size);
+}
+fn prefix(domain: &[u8], version: u16) -> Vec<u8> {
+    let mut out = domain.to_vec();
+    out.push(0);
+    out.extend_from_slice(&version.to_be_bytes());
+    out
+}
+impl Project {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if !self.tasks.is_empty() && self.workers.is_empty() {
+            return Err(ProtocolError::InvalidCatalog(
+                "tasks require authorized workers",
+            ));
+        }
+        let mut workers = BTreeSet::new();
+        for worker in &self.workers {
+            let key = VerifyingKey::from_bytes(&worker.0)
+                .map_err(|_| ProtocolError::InvalidCatalog("invalid worker key"))?;
+            if key.is_weak() {
+                return Err(ProtocolError::InvalidCatalog("weak worker key"));
+            }
+            if !workers.insert(worker) {
+                return Err(ProtocolError::InvalidCatalog("duplicate worker key"));
+            }
+        }
+        let mut tasks = BTreeSet::new();
+        for task in &self.tasks {
+            if !tasks.insert(task.id) {
+                return Err(ProtocolError::InvalidCatalog("duplicate task id"));
+            }
+        }
+        Ok(())
+    }
+    /// Canonical v1 signing bytes, including the domain and version.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = prefix(b"hydra/project", VERSION);
+        u64_bytes(&mut out, self.generation);
+        u64_bytes(&mut out, self.workers.len() as u64);
+        for worker in &self.workers {
+            out.extend_from_slice(&worker.0);
+        }
+        u64_bytes(&mut out, self.tasks.len() as u64);
+        for task in &self.tasks {
+            u64_bytes(&mut out, task.id);
+            artifact(&mut out, task.input);
+            out.push(match task.recipe {
+                Recipe::Blake3 => 1,
+            });
+        }
+        out
+    }
+}
+impl TaskResult {
+    /// Canonical v1 signing bytes, including the domain and version.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = prefix(b"hydra/result", VERSION);
+        out.extend_from_slice(&self.project.0);
+        u64_bytes(&mut out, self.generation);
+        u64_bytes(&mut out, self.task);
+        u64_bytes(&mut out, self.attempt);
+        artifact(&mut out, self.output);
+        out
+    }
+}
+fn verify(key: PublicKey, signature: &str, bytes: &[u8]) -> Result<(), ProtocolError> {
+    if signature.len() != 128
+        || !signature
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(ProtocolError::InvalidSignature);
+    }
+    let key = VerifyingKey::from_bytes(&key.0).map_err(|_| ProtocolError::InvalidSignature)?;
+    let mut raw = [0; 64];
+    hex::decode_to_slice(signature, &mut raw).map_err(|_| ProtocolError::InvalidSignature)?;
+    key.verify_strict(bytes, &Signature::from_bytes(&raw))
+        .map_err(|_| ProtocolError::InvalidSignature)
+}
+impl SignedProject {
+    pub fn sign(project: Project, key: &SigningKey) -> Result<Self, ProtocolError> {
+        project.validate()?;
+        let signature = hex::encode(key.sign(&project.signing_bytes()).to_bytes());
+        Ok(Self {
+            version: VERSION,
+            project,
+            signer: key.into(),
+            signature,
+        })
+    }
+    pub fn verify(&self, trusted_project: PublicKey) -> Result<(), ProtocolError> {
+        if self.version != VERSION {
+            return Err(ProtocolError::UnsupportedVersion);
+        }
+        if self.signer != trusted_project {
+            return Err(ProtocolError::WrongProject);
+        }
+        self.project.validate()?;
+        verify(self.signer, &self.signature, &self.project.signing_bytes())
+    }
+}
+impl SignedResult {
+    pub fn sign(result: TaskResult, key: &SigningKey) -> Self {
+        let signature = hex::encode(key.sign(&result.signing_bytes()).to_bytes());
+        Self {
+            version: VERSION,
+            result,
+            signer: key.into(),
+            signature,
+        }
+    }
+    pub fn verify(&self) -> Result<(), ProtocolError> {
+        if self.version != VERSION {
+            return Err(ProtocolError::UnsupportedVersion);
+        }
+        verify(self.signer, &self.signature, &self.result.signing_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+    fn project() -> Project {
+        Project {
+            generation: 1,
+            workers: vec![PublicKey::from(&key(2))],
+            tasks: vec![Task {
+                id: 3,
+                input: ArtifactRef {
+                    digest: Digest([4; 32]),
+                    size: 5,
+                },
+                recipe: Recipe::Blake3,
+            }],
+        }
+    }
+    #[test]
+    fn canonical_vector() {
+        let p = Project {
+            generation: 1,
+            workers: vec![],
+            tasks: vec![],
+        };
+        assert_eq!(
+            hex::encode(p.signing_bytes()),
+            "68796472612f70726f6a656374000001000000000000000100000000000000000000000000000000"
+        );
+    }
+    #[test]
+    fn populated_canonical_vector() {
+        let p = Project {
+            generation: 1,
+            workers: vec![PublicKey([2; 32])],
+            tasks: vec![Task {
+                id: 3,
+                input: ArtifactRef {
+                    digest: Digest([4; 32]),
+                    size: 5,
+                },
+                recipe: Recipe::Blake3,
+            }],
+        };
+        assert_eq!(
+            hex::encode(p.signing_bytes()),
+            concat!(
+                "68796472612f70726f6a656374000001",
+                "0000000000000001",
+                "0000000000000001",
+                "0202020202020202020202020202020202020202020202020202020202020202",
+                "0000000000000001",
+                "0000000000000003",
+                "0404040404040404040404040404040404040404040404040404040404040404",
+                "0000000000000005",
+                "01"
+            )
+        );
+    }
+    #[test]
+    fn rejects_noncanonical_signature_and_unknown_fields() {
+        let signer = key(1);
+        let signed = SignedProject::sign(project(), &signer).unwrap();
+        let mut altered = signed.clone();
+        altered.signature = altered.signature.to_uppercase();
+        assert!(altered.verify((&signer).into()).is_err());
+        let mut json = serde_json::to_value(&signed).unwrap();
+        json["project"]["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<SignedProject>(json).is_err());
+        let mut json = serde_json::to_value(&signed).unwrap();
+        json["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<SignedProject>(json).is_err());
+        let mut p = project();
+        p.workers.clear();
+        assert!(SignedProject::sign(p, &signer).is_err());
+    }
+    #[test]
+    fn project_trust_and_tampering() {
+        let signer = key(1);
+        let signed = SignedProject::sign(project(), &signer).unwrap();
+        assert!(signed.verify((&signer).into()).is_ok());
+        assert!(signed.verify((&key(3)).into()).is_err());
+        let mut changed = signed.clone();
+        changed.project.tasks[0].input.size += 1;
+        assert!(changed.verify((&signer).into()).is_err());
+        changed = signed.clone();
+        changed.version += 1;
+        assert!(changed.verify((&signer).into()).is_err());
+        let json = serde_json::to_string(&signed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SignedProject>(&json).unwrap(),
+            signed
+        );
+    }
+    #[test]
+    fn catalog_rejects_duplicates_and_invalid_keys() {
+        let mut p = project();
+        p.tasks.push(p.tasks[0].clone());
+        assert!(SignedProject::sign(p, &key(1)).is_err());
+        let mut p = project();
+        p.workers.push(p.workers[0]);
+        assert!(SignedProject::sign(p, &key(1)).is_err());
+        let mut p = project();
+        p.workers.push(PublicKey([0; 32]));
+        assert!(SignedProject::sign(p, &key(1)).is_err());
+    }
+    #[test]
+    fn result_tampering() {
+        let result = TaskResult {
+            project: (&key(1)).into(),
+            generation: 1,
+            task: 3,
+            attempt: 2,
+            output: ArtifactRef {
+                digest: Digest([7; 32]),
+                size: 8,
+            },
+        };
+        let mut signed = SignedResult::sign(result, &key(2));
+        assert!(signed.verify().is_ok());
+        signed.result.attempt += 1;
+        assert!(signed.verify().is_err());
+    }
+}

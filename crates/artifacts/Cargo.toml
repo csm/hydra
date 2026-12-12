@@ -1,0 +1,10 @@
+[package]
+name = "hydra-artifacts"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hydra-protocol = { path = "../protocol" }
+blake3 = "1"
+tempfile = "3"
+thiserror = "2"

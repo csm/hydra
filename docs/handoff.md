@@ -1,5 +1,25 @@
 # Hydra handoff
 
+## Phase 1 local execution · December 11, 2026
+
+`git pull --ff-only origin main` confirmed that `main` was current at `be74dfc` before development. The root Rust workspace now contains the signed protocol, filesystem artifact cache, local coordinator, and worker. The [local run guide](phase-1.md) gives the commands for a complete project.
+
+The coordinator verifies the pinned project key and accepts only signed results from allowlisted workers with live leases. It persists lease attempts and accepted results. Workers use separate caches and a built-in BLAKE3 recipe for synthetic data. This path uses a trusted filesystem on one host. The Phase 0 probes remain separate workspaces.
+
+### Local verification
+
+Verification ran on an arm64 Mac with macOS 26.5.2 and Rust 1.97.1.
+
+- `cargo fmt --all -- --check`, `cargo build --locked --offline --workspace`, and `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` passed.
+- `cargo test --locked --offline --workspace` passed 12 tests. Two worker processes completed distinct tasks. The coordinator rejected a stale attempt and accepted an identical replay after restart.
+- The standalone probes passed `cargo fmt --manifest-path <probe>/Cargo.toml --check` and `cargo test --manifest-path <probe>/Cargo.toml --locked --offline`. Veilid ran one test. Iroh compiled with zero tests.
+- Both shell blocks in the local run guide ran successfully. `cache-get` exported the verified digest.
+- A local smoke test sent `SIGKILL` to a worker after `status` reported lease 1. A second worker waited for the two-second lease to expire. It claimed lease 2 and submitted the verified output.
+
+### Next action
+
+Resolve the control-plane selection before adding a network adapter. Run the open Phase 0 recovery and address-exposure checks for the intended deployment. Then verify project discovery, artifact transfer, and retry on separate machines. The distributed Phase 1 exit criterion remains open.
+
 ## Current state · December 11, 2026
 
 Phase 0 covers control-plane and artifact-transfer feasibility. The project roadmap is in [DESIGN.md](../DESIGN.md).
@@ -205,7 +225,7 @@ The first sample includes instance startup and staging. The balance stayed below
 
 `./scripts/ec2-test --region us-west-2 --name phase0-serial-t7i2f9 down` completed through the AWS CLI credential chain. AWS confirmed that the stack, instance, root disk, and security group were gone. The credit query returned seven samples for each metric after teardown.
 
-## Next actions
+## Open Phase 0 actions
 
 1. Run the Iroh recovery trials with a 20 s outage timed on the EC2 host. Check SSH independently while the receiver link is down.
 2. Diagnose the Veilid private-route self-test and acknowledgment failures before another baseline series.
