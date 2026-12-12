@@ -4,7 +4,7 @@
 //! `hydra/result`, followed by a NUL byte, a big-endian u16 version, then
 //! fields in declaration order. Integers are big-endian u64, keys and digests
 //! are raw 32 bytes, and vectors begin with a big-endian u64 count. A task's
-//! recipe is one byte (1 = BLAKE3). An artifact is digest then size. The
+//! recipe is one byte (1 = BLAKE3, 2 = Copy). An artifact is digest then size. The
 //! signer and signature are not part of the signed payload; the verification
 //! key itself binds the signer. Vector order is significant.
 
@@ -79,6 +79,8 @@ pub struct ArtifactRef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Recipe {
     Blake3,
+    /// Produce the verified input bytes unchanged.
+    Copy,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,6 +175,7 @@ impl Project {
             artifact(&mut out, task.input);
             out.push(match task.recipe {
                 Recipe::Blake3 => 1,
+                Recipe::Copy => 2,
             });
         }
         out
@@ -304,6 +307,23 @@ mod tests {
                 "01"
             )
         );
+    }
+    #[test]
+    fn copy_recipe_has_distinct_canonical_discriminator() {
+        let signer = key(1);
+        let blake = project();
+        let mut copy = blake.clone();
+        copy.tasks[0].recipe = Recipe::Copy;
+        let mut expected = blake.signing_bytes();
+        assert_eq!(expected.pop(), Some(1));
+        expected.push(2);
+        assert_eq!(copy.signing_bytes(), expected);
+        let signed = SignedProject::sign(copy, &signer).unwrap();
+        assert_eq!(signed.version, 1);
+        signed.verify((&signer).into()).unwrap();
+        let mut tampered = signed;
+        tampered.project.tasks[0].recipe = Recipe::Blake3;
+        assert!(tampered.verify((&signer).into()).is_err());
     }
     #[test]
     fn rejects_noncanonical_signature_and_unknown_fields() {

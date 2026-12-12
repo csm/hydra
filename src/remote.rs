@@ -4,16 +4,16 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use hydra_artifacts::{Cache, CacheError, Partial};
 use hydra_network::{
-    bulk::Refused,
+    bulk::{FileSource, Refused},
     iroh::{EndpointId, SecretKey},
 };
 use hydra_protocol::{
     ArtifactRef, PublicKey, SignedProject, SignedResult, SigningKey,
-    work::{Assignment, BulkRequest, LeaseRef, Request},
+    work::{Assignment, BulkRequest, LeaseRef, Request, UploadRequest},
 };
 
 use crate::{
-    coordinator::Coordinator,
+    coordinator::{Coordinator, DEFAULT_MAX_OUTPUT_BYTES},
     discovery::{self, Fetch, NetworkOptions, Reader},
     print_json, read_key, worker,
 };
@@ -31,6 +31,9 @@ pub(crate) struct Serve {
     project_key: PublicKey,
     /// Stable private coordinator endpoint key file created by `hydra keygen`.
     endpoint_key_file: PathBuf,
+    /// Maximum size of a bulk result upload in bytes.
+    #[arg(long, default_value_t = DEFAULT_MAX_OUTPUT_BYTES)]
+    max_output_bytes: u64,
     #[command(flatten)]
     network: NetworkOptions,
 }
@@ -55,7 +58,10 @@ pub(crate) struct Work {
 
 impl Serve {
     pub(crate) async fn run(self) -> Result<()> {
-        let coordinator = Arc::new(Coordinator::open(&self.coordinator, self.project_key)?);
+        let coordinator = Arc::new(
+            Coordinator::open(&self.coordinator, self.project_key)?
+                .with_max_output_bytes(self.max_output_bytes),
+        );
         let catalog = coordinator.project()?;
         discovery::serve(
             self.network,
@@ -177,21 +183,34 @@ async fn run_once(
     fetch_input(reader, cache, LeaseRef::from(&assignment), input, interrupt)
         .await
         .with_context(|| format!("fetch input for task {}", assignment.task.id))?;
-    let (result, output) = worker::execute(&assignment, cache, key)?;
-    let submit = encode(&Request::Submit {
-        result: result.clone(),
-        output,
-    })?;
-    // The coordinator verifies and deduplicates an exact signed submission.
-    // Repeat it once if the connection failed before delivering the reply.
-    let ack = match call(reader, &submit).await {
-        Ok(ack) => ack,
-        Err(_) => call(reader, &submit)
-            .await
-            .context("submit remote result again")?,
-    };
-    ensure!(ack.is_empty(), "invalid result acknowledgement");
+    let result = worker::execute(&assignment, cache, key)?;
+    upload_output(reader, cache, &result)
+        .await
+        .with_context(|| format!("submit remote result for task {}", assignment.task.id))?;
     Ok(Some(result))
+}
+
+async fn upload_output(reader: &Reader, cache: &Cache, result: &SignedResult) -> Result<()> {
+    let request = serde_json::to_vec(&UploadRequest {
+        result: result.clone(),
+    })
+    .context("encode result upload request")?;
+    let send = async || {
+        let source = FileSource::new(cache.open_reader(result.result.output)?)?;
+        reader
+            .transport
+            .upload_bulk(reader.publisher.clone(), &request, source)
+            .await
+    };
+    match send().await {
+        // The coordinator deduplicates an exact signed result if the original
+        // upload committed before the connection failed to deliver the reply.
+        Err(error) if !error.is::<Refused>() => {
+            eprintln!("result upload failed, retrying: {error:#}");
+            send().await.context("retry result upload")
+        }
+        outcome => outcome,
+    }
 }
 
 fn encode(request: &Request) -> Result<Vec<u8>> {

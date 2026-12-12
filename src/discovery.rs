@@ -3,7 +3,10 @@ use std::{fs::File, future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use hydra_network::{
-    bulk::{BULK_ALPN, BulkHandler, BulkLimits, FileSource, Source},
+    bulk::{
+        BULK_ALPN, BulkHandler, BulkLimits, FileSource, Source, UPLOAD_ALPN, UploadHandler,
+        UploadSink,
+    },
     iroh::{
         EndpointAddr, EndpointId, RelayUrl, SecretKey,
         address_lookup::{AddrFilter, PkarrPublisher, PkarrResolver},
@@ -14,7 +17,10 @@ use hydra_network::{
     replay::ReplayGuard,
     transport::{ALPN, Config, Limits, Policy, RpcHandler, Transport},
 };
-use hydra_protocol::{PublicKey, SignedProject, work::BulkRequest};
+use hydra_protocol::{
+    PublicKey, SignedProject,
+    work::{BulkRequest, UploadRequest},
+};
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::Serialize;
 use tokio::time::timeout;
@@ -183,10 +189,11 @@ pub(crate) async fn serve(
     let endpoint = transport.endpoint();
     let mut router = Router::builder(endpoint.clone()).accept(ALPN, handler);
     if let Some(coordinator) = bulk_coordinator {
+        let download_coordinator = coordinator.clone();
         let bulk = BulkHandler::new(
             BulkLimits::default(),
             move |peer: EndpointId, request: Vec<u8>| {
-                let coordinator = coordinator.clone();
+                let coordinator = download_coordinator.clone();
                 async move {
                     tokio::task::spawn_blocking(move || -> Result<Box<dyn Source>> {
                         let BulkRequest::Input { lease } =
@@ -205,7 +212,25 @@ pub(crate) async fn serve(
                 }
             },
         )?;
-        router = router.accept(BULK_ALPN, bulk);
+        let upload = UploadHandler::new(
+            BulkLimits::default(),
+            move |peer: EndpointId, request: Vec<u8>, size: u64| {
+                let coordinator = coordinator.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || -> Result<Box<dyn UploadSink>> {
+                        let UploadRequest { result } = serde_json::from_slice(&request)
+                            .context("decode result upload request")?;
+                        let worker = PublicKey(*peer.as_bytes());
+                        Ok(Box::new(
+                            coordinator.begin_output_upload(worker, result, size)?,
+                        ))
+                    })
+                    .await
+                    .context("join result upload request")?
+                }
+            },
+        )?;
+        router = router.accept(BULK_ALPN, bulk).accept(UPLOAD_ALPN, upload);
     }
     let router = router.spawn();
     let outcome = async {

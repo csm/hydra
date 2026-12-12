@@ -66,6 +66,10 @@ struct Fixture {
 }
 
 fn fixture(root: &Path, data: Vec<u8>) -> Fixture {
+    fixture_with_recipe(root, data, Recipe::Blake3)
+}
+
+fn fixture_with_recipe(root: &Path, data: Vec<u8>, recipe: Recipe) -> Fixture {
     let project = ok(root, &["keygen", "project.key"]);
     let worker = ok(root, &["keygen", "worker.key"]);
     ok(root, &["keygen", "endpoint.key"]);
@@ -79,7 +83,7 @@ fn fixture(root: &Path, data: Vec<u8>) -> Fixture {
         tasks: vec![Task {
             id: 42,
             input,
-            recipe: Recipe::Blake3,
+            recipe,
         }],
     };
     fs::write(
@@ -129,6 +133,43 @@ fn fixture(root: &Path, data: Vec<u8>) -> Fixture {
         input,
         data,
         _server: server,
+    }
+}
+
+#[test]
+fn remote_worker_copies_large_and_empty_artifacts() {
+    for size in [0, 2 * 1024 * 1024 + 12345] {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let fx = fixture_with_recipe(root, data, Recipe::Copy);
+        let result: SignedResult =
+            serde_json::from_str(&ok(root, &fx.args("worker.key", "worker-cache", &[]))).unwrap();
+        result.verify().unwrap();
+        assert_eq!(result.signer.to_string(), fx.worker);
+        assert_eq!(result.result.task, 42);
+        assert_eq!(result.result.output, fx.input);
+        let status: Value =
+            serde_json::from_str(&ok(root, &["status", "coordinator", &fx.pin])).unwrap();
+        assert_eq!(
+            status["tasks"][0]["accepted"],
+            serde_json::to_value(&result).unwrap()
+        );
+        fs::write(
+            root.join("output.json"),
+            serde_json::to_vec(&result.result.output).unwrap(),
+        )
+        .unwrap();
+        ok(
+            root,
+            &[
+                "cache-get",
+                "coordinator/artifacts",
+                "output.json",
+                "output",
+            ],
+        );
+        assert_eq!(fs::read(root.join("output")).unwrap(), fx.data);
     }
 }
 

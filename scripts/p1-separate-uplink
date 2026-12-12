@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Automated Phase 1 separate-uplink link-cut series.
+
+One coordinator on the Mac, two worker hosts over separate uplinks, and one
+services host (self-hosted relay + pkarr lookup). The harness cuts the
+worker-A link to the services IP with a blackhole route, keeps a polling
+worker (no --once) running through an outage longer than the worker's
+in-process retry budget (~2 minutes), lets worker-B claim the expired lease,
+then always restores the route.
+
+The long-outage trial in December 2026 needed a manual restart because the
+controller derived the uplink interface from the route to the cut host, and
+the blackhole left that lookup empty. This harness captures the uplink
+interface from the default route BEFORE the cut, schedules a detached
+failsafe restore BEFORE the cut, treats an empty post-cut route lookup as
+cut-confirmed (not a crash), and removes the blackhole in a finally block.
+
+Expects: hosts already created with scripts/ec2-test, Linux binaries already
+pushed with scripts/cross-build push, and relay/lookup running on the
+services host. Creates no AWS resources and never compiles on EC2.
+
+Evidence (endpoint IDs) stays in the private output directory (mode 0700).
+Stdout carries no addresses or IDs.
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import queue
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DEFAULT_EC2_TEST = str(ROOT / "scripts" / "ec2-test")
+
+# Worker in-process retry budget: 1 idle timeout + 2 open timeouts at 30 s
+# each plus backoff. Observed ~126 s before the process exits.
+RETRY_BUDGET_S = 126
+
+
+def parse_default_interface(route_show_json):
+    """Return the dev of the first default route. Raises on empty input."""
+    routes = json.loads(route_show_json)
+    if not routes:
+        raise ValueError("no default route")
+    dev = routes[0].get("dev")
+    if not dev:
+        raise ValueError("default route has no dev")
+    return dev
+
+
+def cut_confirmed(route_get_stdout):
+    """True when traffic to the services IP will not use a normal path.
+
+    After `ip route add blackhole IP/32`, `ip -j route get IP` returns [] on
+    the tested Ubuntu hosts. Empty output confirms the cut; it must never
+    crash the controller.
+    """
+    text = (route_get_stdout or "").strip()
+    if not text:
+        return True
+    if "blackhole" in text:
+        return True
+    try:
+        routes = json.loads(text)
+    except ValueError:
+        return False
+    if not routes:
+        return True
+    return any(r.get("type") == "blackhole" for r in routes)
+
+
+def build_restore_command(services_ip):
+    return "sudo ip route del blackhole %s/32" % services_ip
+
+
+def build_cut_script(services_ip, failsafe_s):
+    """One remote script: schedule the detached failsafe, cut, and report.
+
+    A single SSH round trip keeps the cut ahead of a fast bulk download.
+    The caller confirms the cut from the script's `route get` output.
+    """
+    return (
+        "nohup bash -c %s </dev/null >/tmp/p1-failsafe.log 2>&1 & "
+        "sudo ip route del blackhole %s/32 2>/dev/null; "
+        "sudo ip route add blackhole %s/32; ADD_RC=$?; "
+        "ip -j route get %s 2>/dev/null || true; exit $ADD_RC"
+        % (
+            shlex.quote(
+                "sleep %d; sudo ip route del blackhole %s/32 2>/dev/null; true"
+                % (failsafe_s, services_ip)
+            ),
+            services_ip, services_ip, services_ip,
+        )
+    )
+
+
+def parse_endpoint_id(text):
+    """Parse the coordinator's startup JSON, which `print_json` pretty-prints
+    over several lines. Raises ValueError until the buffer holds the whole
+    document, so callers must accumulate lines and retry."""
+    return json.loads(text)["endpoint_id"]
+
+
+class Harness:
+    def __init__(self, a):
+        self.a = a
+        self.out = pathlib.Path(a.output)
+        self.events = None
+        self.results = {"cut_confirmed": False, "restored": False}
+
+    def record(self, **fields):
+        self.events.write(json.dumps(fields) + "\n")
+        self.events.flush()
+
+    def ssh(self, stack, *remote, timeout=60, check=False):
+        cmd = [
+            self.a.ssh_transport,
+            "--region",
+            self.a.region,
+            "--name",
+            stack,
+            "ssh",
+            *remote,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if check and result.returncode != 0:
+            raise RuntimeError(
+                "ssh %s failed: %s" % (stack, result.stderr.strip()[-500:])
+            )
+        return result
+
+    def mac(self, *cmd, timeout=120, cwd=None):
+        result = subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=cwd or str(self.out / "mac-demo"),
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "%s failed: %s" % (cmd[0], (result.stderr or result.stdout)[-500:])
+            )
+        return result.stdout.strip()
+
+    def setup_project(self):
+        demo = self.out / "mac-demo"
+        demo.mkdir(mode=0o700)
+        hydra = self.a.hydra
+        # `keygen` refuses to overwrite, so clear harness-owned state first to
+        # make reruns idempotent. Caches stay: each run uses fresh input.
+        for stack in (self.a.worker_a, self.a.worker_b):
+            self.ssh(stack, "rm", "-f", "p1worker.key", "worker-replay.json",
+                     timeout=60)
+        project_pub = self.mac(hydra, "keygen", "project.key")
+        worker_a_pub = self.ssh(
+            self.a.worker_a, self.a.remote_hydra, "keygen", "p1worker.key", check=True, timeout=60
+        ).stdout.strip()
+        worker_b_pub = self.ssh(
+            self.a.worker_b, self.a.remote_hydra, "keygen", "p1worker.key", check=True, timeout=60
+        ).stdout.strip()
+        # Synthetic random input of the requested size.
+        input_path = demo / ("input-%dm.bin" % self.a.input_mib)
+        with open("/dev/urandom", "rb") as rnd, open(input_path, "wb") as stream:
+            remaining = self.a.input_mib * 1024 * 1024
+            while remaining > 0:
+                chunk = rnd.read(min(1024 * 1024, remaining))
+                stream.write(chunk)
+                remaining -= len(chunk)
+        artifact = json.loads(self.mac(hydra, "cache-add", "coordinator/artifacts", str(input_path)))
+        catalog = {
+            "generation": 1,
+            "workers": [worker_a_pub, worker_b_pub],
+            "tasks": [{"id": 1, "input": artifact, "recipe": "Blake3"}],
+        }
+        (demo / "catalog.json").write_text(json.dumps(catalog))
+        signed = self.mac(hydra, "sign-project", "project.key", "catalog.json")
+        (demo / "project.json").write_text(signed)
+        self.mac(
+            hydra, "init", "coordinator", project_pub, "project.json",
+            "--lease-seconds", str(self.a.lease_seconds),
+        )
+        self.record(event="setup", input_digest=artifact["digest"], input_size=artifact["size"])
+        return {
+            "demo": demo, "project": project_pub, "worker_a": worker_a_pub,
+            "worker_b": worker_b_pub, "input": artifact,
+        }
+
+    def start_coordinator(self, ctx):
+        log = open(self.out / "coordinator.log", "w")
+        self.mac(self.a.hydra, "keygen", "endpoint.key")
+        proc = subprocess.Popen(
+            [self.a.hydra, "serve-coordinator", "coordinator", ctx["project"],
+             "endpoint.key", "--relay-url", self.a.relay_url,
+             "--lookup-url", self.a.lookup_url, "--ca", self.a.ca,
+             "--path-policy", self.a.path_policy],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            cwd=str(ctx["demo"]),
+        )
+        # A reader thread owns the pipe: the coordinator goes silent after
+        # its one startup document, and mixing select with buffered text IO
+        # hides bytes already read into user space. The queue wait below is
+        # the only blocking call, and it always has a deadline.
+        pending: queue.Queue = queue.Queue()
+
+        def pump() -> None:
+            try:
+                for line in proc.stdout:
+                    log.write(line)
+                    log.flush()
+                    pending.put(line)
+            finally:
+                pending.put(None)
+
+        threading.Thread(target=pump, daemon=True).start()
+        endpoint_id = None
+        buffered = ""
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                line = pending.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            buffered += line
+            try:
+                endpoint_id = parse_endpoint_id(buffered)
+                break
+            except (ValueError, KeyError):
+                continue
+        if proc.poll() is not None or not endpoint_id:
+            raise RuntimeError("coordinator did not come online: %s" % buffered[-300:])
+        self.record(event="coordinator_online")
+        return proc, log, endpoint_id
+
+    def worker_command(self, ctx, endpoint_id, cache):
+        # Separate argv tokens: ec2-test joins them into one shell line, so a
+        # single pre-quoted string would run as a literal file name.
+        return [self.a.remote_hydra, "work-remote", ctx["project"], endpoint_id,
+                "worker-replay.json", "p1worker.key", cache,
+                "--relay-url", self.a.relay_url, "--lookup-url", self.a.lookup_url,
+                "--ca", self.a.remote_ca, "--path-policy", self.a.path_policy,
+                "--max-input-bytes", str((self.a.input_mib + 64) * 1024 * 1024)]
+
+    def cut_link(self, uplink_dev, failsafe_s):
+        """Capture-then-cut: interface was read BEFORE the blackhole existed."""
+        self.record(event="failsafe_scheduled", delay_s=failsafe_s, uplink_dev=uplink_dev)
+        out = self.ssh(
+            self.a.worker_a, "bash", "-c",
+            build_cut_script(self.a.services_ip, failsafe_s),
+            check=True, timeout=30,
+        ).stdout
+        # An empty post-cut lookup confirms the cut; never a crash.
+        confirmed = cut_confirmed(out)
+        self.record(event="link_down", confirmed=confirmed)
+        if not confirmed:
+            raise RuntimeError("link cut did not take effect: %s" % out[-200:])
+        self.results["cut_confirmed"] = True
+
+    def restore_link(self):
+        ip = self.a.services_ip
+        try:
+            self.ssh(self.a.worker_a, "bash", "-c", build_restore_command(ip), timeout=30)
+        except Exception as exc:
+            self.record(event="restore_attempt", error=str(exc)[:200])
+        check = self.ssh(self.a.worker_a, "ip", "-j", "route", "get", ip, timeout=30)
+        # Re-check positively: a non-empty route without blackhole means restored.
+        restored = bool(check.stdout.strip()) and "blackhole" not in check.stdout
+        self.record(event="link_up", restored=restored)
+        self.results["restored"] = restored
+        return restored
+
+    def status(self, ctx):
+        return json.loads(
+            self.mac(self.a.hydra, "status", "coordinator", ctx["project"])
+        )
+
+    def wait_for_lease(self, ctx, timeout_s=120):
+        start = time.monotonic()
+        while time.monotonic() - start < timeout_s:
+            task = self.status(ctx)["tasks"][0]
+            if task["accepted"] is not None:
+                raise RuntimeError("task settled before any lease was observed")
+            if task["lease"]:
+                return task["lease"]
+            time.sleep(1)
+        raise RuntimeError("no live lease within %ds" % timeout_s)
+
+    def wait_for_reassignment(self, ctx, first_attempt, timeout_s=120):
+        """Wait until a new live lease supersedes worker-A's attempt.
+
+        Fails if the task settles first: that would mean the cut worker
+        submitted before the outage took effect, testing nothing.
+        """
+        start = time.monotonic()
+        while time.monotonic() - start < timeout_s:
+            task = self.status(ctx)["tasks"][0]
+            if task["accepted"] is not None:
+                raise RuntimeError("task settled before worker-B claimed it")
+            lease = task["lease"]
+            if lease and lease["attempt"] > first_attempt:
+                self.record(event="reassigned_lease", attempt=lease["attempt"])
+                return lease
+            time.sleep(2)
+        raise RuntimeError("worker-B did not claim the expired lease")
+
+    def wait_for_partial(self, digest, min_bytes, timeout_s=180):
+        start = time.monotonic()
+        while time.monotonic() - start < timeout_s:
+            result = self.ssh(
+                self.a.worker_a, "stat", "-c", "%s",
+                "p1cache-a/partial/" + digest, timeout=30,
+            )
+            try:
+                if int(result.stdout.strip()) >= min_bytes:
+                    return int(result.stdout.strip())
+            except ValueError:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError("partial input did not reach %d bytes" % min_bytes)
+
+    def wait_for_accepted(self, ctx, timeout_s=600):
+        start = time.monotonic()
+        while time.monotonic() - start < timeout_s:
+            tasks = self.status(ctx)["tasks"]
+            if tasks and tasks[0]["accepted"]:
+                return tasks[0]
+            time.sleep(5)
+        raise RuntimeError("no accepted result within %ds" % timeout_s)
+
+    def run(self):
+        self.out.mkdir(mode=0o700, parents=True, exist_ok=False)
+        self.events = open(self.out / "events.jsonl", "w")
+        if self.a.outage_seconds <= RETRY_BUDGET_S:
+            raise ValueError(
+                "outage must exceed the ~%ds in-process retry budget" % RETRY_BUDGET_S
+            )
+        if self.a.lease_seconds >= self.a.outage_seconds:
+            raise ValueError("lease must expire during the outage to test reassignment")
+        ctx = self.setup_project()
+        coordinator, coordinator_log, endpoint_id = self.start_coordinator(ctx)
+        worker_a = worker_b = None
+        worker_a_log = open(self.out / "worker-a.log", "w")
+        worker_b_log = open(self.out / "worker-b.log", "w")
+        failsafe_s = self.a.outage_seconds + 60
+        try:
+            # Uplink interface comes from the default route BEFORE any cut.
+            default = self.ssh(
+                self.a.worker_a, "ip", "-j", "route", "show", "default",
+                check=True, timeout=30,
+            ).stdout
+            uplink_dev = parse_default_interface(default)
+            self.record(event="uplink", dev=uplink_dev)
+            worker_a = subprocess.Popen(
+                [self.a.ssh_transport, "--region", self.a.region,
+                 "--name", self.a.worker_a, "ssh"]
+                + self.worker_command(ctx, endpoint_id, "p1cache-a"),
+                stdout=worker_a_log, stderr=subprocess.STDOUT, text=True,
+                start_new_session=True,
+            )
+            first = self.wait_for_lease(ctx)
+            staged = self.wait_for_partial(
+                ctx["input"]["digest"], self.a.cut_after_mib * 1024 * 1024
+            )
+            self.record(event="staged", bytes=staged)
+            # Guard: the cut is only meaningful while the task is still open.
+            # A download faster than the staging poll would otherwise settle
+            # the task before the outage starts, testing nothing.
+            pre = self.status(ctx)["tasks"][0]
+            if pre["accepted"] is not None or not pre["lease"]:
+                raise RuntimeError("cut came too late: task already settled")
+            self.cut_link(uplink_dev, failsafe_s)
+            cut_at = time.monotonic()
+            # Worker-B starts after the lease expires so it can claim the
+            # same task on another network while worker-A is still cut off.
+            time.sleep(self.a.lease_seconds + 10)
+            worker_b = subprocess.Popen(
+                [self.a.ssh_transport, "--region", self.a.region,
+                 "--name", self.a.worker_b, "ssh"]
+                + self.worker_command(ctx, endpoint_id, "p1cache-b"),
+                stdout=worker_b_log, stderr=subprocess.STDOUT, text=True,
+                start_new_session=True,
+            )
+            self.record(event="worker_b_started")
+            self.wait_for_reassignment(ctx, first["attempt"])
+            remaining = self.a.outage_seconds - (time.monotonic() - cut_at)
+            if remaining > 0:
+                time.sleep(remaining)
+        finally:
+            # The route is always restored, even when the trial fails above.
+            try:
+                self.restore_link()
+            except Exception as exc:
+                self.record(event="restore_failed", error=str(exc)[:300])
+        # The polling worker must have survived the outage on its own: the
+        # outage is longer than its in-process retry budget (~126 s).
+        survived = self.ssh(
+            self.a.worker_a, "pgrep", "-f", "work-remote", timeout=30
+        ).returncode == 0
+        self.record(event="worker_a_survived", survived=survived)
+        if not survived:
+            raise RuntimeError("worker-A did not survive the outage")
+        a_log_mark = os.path.getsize(worker_a_log.name)
+        try:
+            task = self.wait_for_accepted(ctx)
+            # Post-restore control plane on the cut link: worker-A keeps
+            # polling on the restored route. A still-broken link would add
+            # new timeout errors; a healthy one stays silent because polls
+            # return None once the task is accepted.
+            time.sleep(45)
+            with open(worker_a_log.name, errors="replace") as stream:
+                stream.seek(a_log_mark)
+                recent = stream.read()
+            recovered = "timed out" not in recent
+            self.record(event="worker_a_post_restore_quiet", recovered=recovered)
+            if not recovered:
+                raise RuntimeError("worker-A RPC still failing after restore")
+        finally:
+            for proc in (worker_a, worker_b, coordinator):
+                if proc and proc.poll() is None:
+                    proc.terminate()
+            for proc in (worker_a, worker_b, coordinator):
+                if proc:
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            coordinator_log.close()
+            worker_a_log.close()
+            worker_b_log.close()
+        signer = task["accepted"]["signer"]
+        self.record(event="accepted", signer=signer)
+        # The trial tests reassignment across networks: the second worker
+        # must win the expired lease, not the cut worker.
+        if signer != ctx["worker_b"]:
+            raise RuntimeError("no reassignment: accepted signer is not worker-B")
+        self.results.update(accepted=True, signer=signer, reassigned=True)
+        (self.out / "summary.json").write_text(json.dumps(self.results, indent=2) + "\n")
+        print(json.dumps(self.results))
+        return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--region", default="us-west-2")
+    parser.add_argument("--worker-a", required=True, help="ec2-test stack for the cut worker")
+    parser.add_argument("--worker-b", required=True, help="ec2-test stack for the second worker")
+    parser.add_argument("--services-ip", required=True, help="services host IPv4 blackhole target")
+    parser.add_argument("--relay-url", required=True)
+    parser.add_argument("--lookup-url", required=True)
+    parser.add_argument("--ca", required=True)
+    parser.add_argument("--remote-ca", required=True)
+    parser.add_argument("--hydra", default=str(ROOT / "target" / "debug" / "hydra"))
+    parser.add_argument("--remote-hydra", default="/home/ubuntu/hydra-bin/hydra")
+    parser.add_argument("--ssh-transport", default=DEFAULT_EC2_TEST)
+    parser.add_argument("--lease-seconds", type=int, default=90)
+    parser.add_argument("--input-mib", type=int, default=256)
+    parser.add_argument("--cut-after-mib", type=int, default=8)
+    parser.add_argument("--outage-seconds", type=int, default=180)
+    parser.add_argument("--path-policy", default="relay-only")
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args()
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", args.services_ip):
+        parser.error("--services-ip must be an IPv4 address")
+    if args.lease_seconds <= 0 or args.outage_seconds <= 0 or args.input_mib <= 0:
+        parser.error("lease, outage, and input sizes must be positive")
+    harness = Harness(args)
+    try:
+        return harness.run()
+    finally:
+        if harness.events:
+            harness.events.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

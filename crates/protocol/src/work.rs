@@ -1,8 +1,9 @@
 //! Transport-independent messages for claiming and completing work.
 //!
-//! Claim replies are JSON `Option<Assignment>` and submission replies are empty
-//! acknowledgements. Input artifacts move over a separate bulk transport, which
-//! carries a `BulkRequest` and returns raw bytes. Framing is transport-specific.
+//! Claim replies are JSON `Option<Assignment>` and inline submission replies are
+//! empty acknowledgements. Bulk transfers carry `BulkRequest` for downloads or
+//! `UploadRequest` for uploads, along with raw artifact bytes. Framing is
+//! transport-specific.
 
 use crate::{PublicKey, SignedResult, Task};
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,13 @@ pub enum Request {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BulkRequest {
     Input { lease: LeaseRef },
+}
+
+/// Signed metadata sent before the raw result artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadRequest {
+    pub result: SignedResult,
 }
 
 #[cfg(test)]

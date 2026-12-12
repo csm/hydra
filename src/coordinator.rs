@@ -1,7 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
+#[cfg(feature = "network")]
+use std::io::{Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "network")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,10 +18,48 @@ use hydra_protocol::{ArtifactRef, Digest, PublicKey, Recipe, SignedProject, Sign
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+#[cfg(feature = "network")]
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
+
+#[cfg(feature = "network")]
+struct UploadPermit(Arc<AtomicUsize>);
+
+#[cfg(feature = "network")]
+impl UploadPermit {
+    fn acquire(active: &Arc<AtomicUsize>) -> Result<Self> {
+        active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 4).then_some(n + 1)
+            })
+            .map_err(|_| anyhow::anyhow!("too many concurrent uploads"))?;
+        Ok(Self(Arc::clone(active)))
+    }
+}
+
+#[cfg(feature = "network")]
+impl Drop for UploadPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(feature = "network")]
+pub(crate) struct OutputUpload {
+    coordinator: Arc<Coordinator>,
+    result: SignedResult,
+    file: File,
+    received: u64,
+    _permit: UploadPermit,
+}
+
 pub(crate) struct Coordinator {
     root: PathBuf,
     trusted_project: PublicKey,
     cache: Cache,
+    #[cfg(feature = "network")]
+    max_output_bytes: u64,
+    #[cfg(feature = "network")]
+    active_uploads: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -85,7 +130,17 @@ impl Coordinator {
             root: root.to_path_buf(),
             trusted_project,
             cache: Cache::open(root.join("artifacts"))?,
+            #[cfg(feature = "network")]
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            #[cfg(feature = "network")]
+            active_uploads: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    #[cfg(feature = "network")]
+    pub fn with_max_output_bytes(mut self, max_output_bytes: u64) -> Self {
+        self.max_output_bytes = max_output_bytes;
+        self
     }
 
     pub fn claim(&self, worker: PublicKey) -> Result<Option<Assignment>> {
@@ -189,6 +244,40 @@ impl Coordinator {
     /// Open the coordinator's cached copy of `artifact` for reading.
     pub fn open_input(&self, artifact: ArtifactRef) -> Result<std::fs::File> {
         Ok(self.cache.open_reader(artifact)?)
+    }
+
+    #[cfg(feature = "network")]
+    pub fn begin_output_upload(
+        self: &Arc<Self>,
+        worker: PublicKey,
+        result: SignedResult,
+        size: u64,
+    ) -> Result<OutputUpload> {
+        ensure!(
+            worker == result.signer,
+            "connection identity does not match result signer"
+        );
+        ensure!(
+            size == result.result.output.size,
+            "upload size does not match signed result"
+        );
+        ensure!(
+            size <= self.max_output_bytes,
+            "declared output size {size} exceeds coordinator limit of {} bytes",
+            self.max_output_bytes
+        );
+        let permit = UploadPermit::acquire(&self.active_uploads)?;
+        {
+            let _lock = self.lock()?;
+            self.load()?.needs_commit(&result, now_ms()?)?;
+        }
+        Ok(OutputUpload {
+            coordinator: Arc::clone(self),
+            result,
+            file: tempfile::tempfile_in(self.root.join("artifacts"))?,
+            received: 0,
+            _permit: permit,
+        })
     }
 
     #[cfg(feature = "network")]
@@ -309,6 +398,43 @@ impl Coordinator {
     }
 }
 
+#[cfg(feature = "network")]
+impl hydra_network::bulk::UploadSink for OutputUpload {
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        let end = self
+            .received
+            .checked_add(u64::try_from(chunk.len())?)
+            .context("upload size overflow")?;
+        ensure!(
+            end <= self.result.result.output.size,
+            "upload exceeds signed size"
+        );
+        self.file.write_all(chunk)?;
+        self.received = end;
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<()> {
+        let output = self.result.result.output;
+        ensure!(self.received == output.size, "upload size mismatch");
+        self.file.seek(SeekFrom::Start(0))?;
+        // Import and its durability checks can hash large files; do so without the state lock.
+        self.coordinator.cache.import(output, &mut self.file)?;
+        let _lock = self.coordinator.lock()?;
+        let mut state = self.coordinator.load()?;
+        if state.needs_commit(&self.result, now_ms()?)? {
+            state.leases.remove(&self.result.result.task);
+            state
+                .accepted
+                .insert(self.result.result.task, self.result.clone());
+            self.coordinator.save(&state, false)?;
+        } else {
+            self.coordinator.sync_state()?;
+        }
+        Ok(())
+    }
+}
+
 impl State {
     fn new(project: SignedProject, lease_seconds: NonZeroU32) -> Self {
         Self {
@@ -395,23 +521,26 @@ impl State {
         {
             bail!("submission does not match a live lease");
         }
-        let expected = recipe_output(task);
+        let expected = match task.recipe {
+            Recipe::Blake3 => {
+                let bytes = blake3_recipe_output(task);
+                ArtifactRef {
+                    digest: Digest(*blake3::hash(bytes.as_bytes()).as_bytes()),
+                    size: bytes.len().try_into()?,
+                }
+            }
+            Recipe::Copy => task.input,
+        };
         ensure!(
-            result.output
-                == ArtifactRef {
-                    digest: Digest(*blake3::hash(expected.as_bytes()).as_bytes()),
-                    size: expected.len().try_into()?,
-                },
+            result.output == expected,
             "result does not match the recipe"
         );
         Ok(true)
     }
 }
 
-pub(crate) fn recipe_output(task: &Task) -> String {
-    match task.recipe {
-        Recipe::Blake3 => format!("{}\n", task.input.digest),
-    }
+pub(crate) fn blake3_recipe_output(task: &Task) -> String {
+    format!("{}\n", task.input.digest)
 }
 
 fn now_ms() -> Result<u64> {
@@ -462,7 +591,7 @@ mod tests {
         assert_eq!(retry.task, first.task);
         assert!(retry.attempt > first.attempt);
         let output_cache = Cache::open(root.path().join("worker-cache"))?;
-        let output = output_cache.insert(recipe_output(&retry.task).as_bytes())?;
+        let output = output_cache.insert(blake3_recipe_output(&retry.task).as_bytes())?;
         let stale = TaskResult {
             project: pin,
             generation: retry.generation,
@@ -572,7 +701,7 @@ mod tests {
         assert!(coordinator.authorize_input(worker_id, lease).is_err());
         let retry_lease = hydra_protocol::work::LeaseRef::from(&retry);
         assert_eq!(coordinator.authorize_input(other_id, retry_lease)?, input);
-        let stale_bytes = recipe_output(&assignment.task).into_bytes();
+        let stale_bytes = blake3_recipe_output(&assignment.task).into_bytes();
         let stale_output = ArtifactRef {
             digest: Digest(*blake3::hash(&stale_bytes).as_bytes()),
             size: stale_bytes.len() as u64,
@@ -596,7 +725,7 @@ mod tests {
         let worker_id = other_id;
         let worker = other;
         let lease = retry_lease;
-        let bytes = recipe_output(&assignment.task).into_bytes();
+        let bytes = blake3_recipe_output(&assignment.task).into_bytes();
         let output = ArtifactRef {
             digest: Digest(*blake3::hash(&bytes).as_bytes()),
             size: bytes.len() as u64,
@@ -633,6 +762,112 @@ mod tests {
                 .is_err()
         );
         Coordinator::open(root.path(), project)?.submit_remote(worker_id, result, &bytes)?;
+        Ok(())
+    }
+    #[cfg(feature = "network")]
+    #[test]
+    fn bulk_upload_checks_replay_and_expired_lease() -> Result<()> {
+        use hydra_network::bulk::UploadSink;
+        let root = tempfile::tempdir()?;
+        let cache = Cache::open(root.path().join("artifacts"))?;
+        let input = cache.insert(&b"bulk synthetic input"[..])?;
+        let project_key = SigningKey::from_bytes(&[21; 32]);
+        let worker = SigningKey::from_bytes(&[22; 32]);
+        let worker_id = PublicKey::from(&worker);
+        let project = PublicKey::from(&project_key);
+        Coordinator::initialize(
+            root.path(),
+            project,
+            SignedProject::sign(
+                Project {
+                    generation: 1,
+                    workers: vec![worker_id],
+                    tasks: vec![Task {
+                        id: 1,
+                        input,
+                        recipe: Recipe::Copy,
+                    }],
+                },
+                &project_key,
+            )?,
+            NonZeroU32::new(60).unwrap(),
+        )?;
+        let coordinator =
+            Arc::new(Coordinator::open(root.path(), project)?.with_max_output_bytes(input.size));
+        let assignment = coordinator.claim_remote(worker_id, project, 1)?.unwrap();
+        let result = SignedResult::sign(
+            TaskResult {
+                project,
+                generation: 1,
+                task: 1,
+                attempt: assignment.attempt,
+                output: input,
+            },
+            &worker,
+        );
+        let mut too_large = result.result.clone();
+        too_large.output.size += 1;
+        let too_large = SignedResult::sign(too_large, &worker);
+        let error = match coordinator.begin_output_upload(worker_id, too_large, input.size + 1) {
+            Ok(_) => panic!("over-limit upload was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("exceeds coordinator limit"));
+        let uploads = (0..4)
+            .map(|_| coordinator.begin_output_upload(worker_id, result.clone(), input.size))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(
+            coordinator
+                .begin_output_upload(worker_id, result.clone(), input.size)
+                .is_err()
+        );
+        drop(uploads);
+        drop(coordinator.begin_output_upload(worker_id, result.clone(), input.size)?);
+        let mut short = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        short.write_chunk(b"short")?;
+        assert!(Box::new(short).finish().is_err());
+        assert!(
+            coordinator
+                .begin_output_upload(project, result.clone(), input.size)
+                .is_err()
+        );
+        assert!(
+            coordinator
+                .begin_output_upload(worker_id, result.clone(), input.size + 1)
+                .is_err()
+        );
+        let mut corrupt = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        corrupt.write_chunk(&vec![0; input.size as usize])?;
+        assert!(Box::new(corrupt).finish().is_err());
+        let mut stale = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        stale.write_chunk(b"bulk synthetic input")?;
+        {
+            let _lock = coordinator.lock()?;
+            let mut state = coordinator.load()?;
+            state.leases.get_mut(&1).unwrap().expires_at_ms = 0;
+            coordinator.save(&state, false)?;
+        }
+        assert!(Box::new(stale).finish().is_err());
+        let assignment = coordinator.claim_remote(worker_id, project, 1)?.unwrap();
+        let result = SignedResult::sign(
+            TaskResult {
+                project,
+                generation: 1,
+                task: 1,
+                attempt: assignment.attempt,
+                output: input,
+            },
+            &worker,
+        );
+        let mut upload = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        upload.write_chunk(b"bulk synthetic input")?;
+        Box::new(upload).finish()?;
+        let mut replay = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        replay.write_chunk(&vec![0; input.size as usize])?;
+        assert!(Box::new(replay).finish().is_err());
+        let mut replay = coordinator.begin_output_upload(worker_id, result, input.size)?;
+        replay.write_chunk(b"bulk synthetic input")?;
+        Box::new(replay).finish()?;
         Ok(())
     }
 }

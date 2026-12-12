@@ -174,6 +174,7 @@ pub struct Transport {
     // Bulk uses its own ALPN, so it caches its own connection per peer. The
     // slot is locked only while obtaining a connection, never during transfer.
     pub(crate) bulk_connections: Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>,
+    pub(crate) upload_connections: Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>,
     // Calls to different peers do not share a lock while doing network I/O.
     connections: Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>,
 }
@@ -227,6 +228,7 @@ impl Transport {
             connections: Mutex::new(HashMap::new()),
             bulk_limits: Default::default(),
             bulk_connections: Mutex::new(HashMap::new()),
+            upload_connections: Mutex::new(HashMap::new()),
         })
     }
     /// Access the endpoint for routing and diagnostics. Protocols that dial
