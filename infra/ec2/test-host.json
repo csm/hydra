@@ -1,0 +1,67 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Disposable Hydra Phase 0 Ubuntu test host",
+  "Parameters": {
+    "VpcId": { "Type": "AWS::EC2::VPC::Id" },
+    "SubnetId": { "Type": "AWS::EC2::Subnet::Id" },
+    "KeyName": { "Type": "AWS::EC2::KeyPair::KeyName" },
+    "SshCidr": {
+      "Type": "String",
+      "Description": "Single IPv4 address allowed to connect over SSH",
+      "AllowedPattern": "(?:[0-9]{1,3}\\.){3}[0-9]{1,3}/32"
+    },
+    "InstanceType": { "Type": "String", "Default": "t3.nano" },
+    "ImageId": {
+      "Type": "AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>",
+      "Default": "/aws/service/canonical/ubuntu/server-minimal/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+    }
+  },
+  "Resources": {
+    "TestHostSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "SSH access to Hydra Phase 0 test host",
+        "VpcId": { "Ref": "VpcId" },
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 22,
+            "ToPort": 22,
+            "CidrIp": { "Ref": "SshCidr" }
+          }
+        ]
+      }
+    },
+    "TestHost": {
+      "Type": "AWS::EC2::Instance",
+      "Properties": {
+        "ImageId": { "Ref": "ImageId" },
+        "InstanceType": { "Ref": "InstanceType" },
+        "KeyName": { "Ref": "KeyName" },
+        "CreditSpecification": { "CPUCredits": "standard" },
+        "MetadataOptions": { "HttpEndpoint": "enabled", "HttpTokens": "required" },
+        "BlockDeviceMappings": [
+          {
+            "DeviceName": "/dev/sda1",
+            "Ebs": { "DeleteOnTermination": true, "Encrypted": true, "VolumeType": "gp3" }
+          }
+        ],
+        "NetworkInterfaces": [
+          {
+            "DeviceIndex": "0",
+            "AssociatePublicIpAddress": true,
+            "DeleteOnTermination": true,
+            "GroupSet": [{ "Ref": "TestHostSecurityGroup" }],
+            "SubnetId": { "Ref": "SubnetId" }
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "InstanceId": { "Value": { "Ref": "TestHost" } },
+    "PublicIp": { "Value": { "Fn::GetAtt": ["TestHost", "PublicIp"] } },
+    "InstanceType": { "Value": { "Ref": "InstanceType" } },
+    "ImageId": { "Value": { "Ref": "ImageId" } }
+  }
+}

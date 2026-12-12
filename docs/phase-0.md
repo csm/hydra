@@ -4,6 +4,8 @@ Phase 0 evaluates Veilid for control messages and Iroh for artifact transfers. E
 
 Use the [Veilid probe README](../spikes/veilid/README.md) and [Iroh probe README](../spikes/iroh/README.md) for build, configuration, commands, and expected output. Use public or synthetic data only. Record results in [handoff.md](handoff.md).
 
+For a host on a separate uplink, use the [EC2 test host workflow](ec2-test-host.md).
+
 ## Prepare the runs
 
 1. Record the date, operator, repository revision, and probe and dependency versions.

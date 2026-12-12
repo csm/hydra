@@ -6,10 +6,11 @@ Phase 0 covers control-plane and artifact-transfer feasibility. The project road
 
 - The repository has standalone, locked Rust probes for [Veilid](../spikes/veilid/README.md) and [Iroh](../spikes/iroh/README.md).
 - The [experiment procedure](phase-0.md) defines the evidence for each candidate.
+- The [EC2 test host workflow](ec2-test-host.md) can supply a separate uplink for Phase 0. It defaults to `us-west-2` and a `t3.nano` for prebuilt x86 Linux probes.
 - The shared agent instructions refer to an optional, Git-ignored file for local Git setup.
 - The test hosts were an Apple Silicon Mac with macOS 26.5.2 and an x86-64 Linux host with Ubuntu 22.04.5 LTS. Both used Rust 1.97.1.
 - If the [local test host notes](test-hosts.local.md) exist, read them for host setup details.
-- The recorded runs used a working tree based on `48e6198`. The source fingerprints are `b16f2dfca838a245a` for Veilid and `9da308180a8d7436` for Iroh.
+- The initial smoke runs used a working tree based on `48e6198`. The source fingerprints are `b16f2dfca838a245a` for Veilid and `9da308180a8d7436` for Iroh.
 
 ## Single-host verification
 
@@ -36,12 +37,177 @@ The network topology for the probes is unclassified.
 
 The Veilid trials ran while the Linux host compiled Iroh. The reported times are smoke measurements.
 
-## Phase 0 decision
+## Controlled link interruption
 
-Both candidates remain inconclusive for adoption. The tests establish two-host operation and process recovery. Link-loss recovery and address exposure across verified separate networks remain open. The Iroh probe uses the public-network policy, which permits both direct paths and public relays. Upstream marks the pinned `iroh-blobs` release experimental. [Iroh dependency notes](../spikes/iroh/README.md)
+Both hosts used the probe sources and lockfiles from `5c03bff`. The Mac ran macOS 26.5.2 on arm64. The NUC ran Ubuntu 22.04.5 LTS on x86-64. Both used Rust 1.97.1. The probes used `veilid-core` 0.5.8, `iroh` 1.0.0, and `iroh-blobs` 0.105.0.
+
+The Mac and NUC reported the same public IPv4 address. The NUC ran each probe in its own unprivileged Linux network namespace. The namespace used a virtual interface from `slirp4netns` 1.0.1 with libslirp 4.6.1.
+
+The test used `ip link set dev tap0 down` to interrupt the probe. It restored the interface and the namespace default route. A connectivity check passed before and after the interruption and failed while the interface was down. A separate Tailscale SSH session reached the NUC during each interruption. The outage measurements cover this virtual link on the shared uplink. [Ubuntu slirp4netns manual](https://manpages.ubuntu.com/manpages/jammy/man1/slirp4netns.1.html)
+
+This was a smoke run because both hosts shared an uplink. One attempt per probe reached link interruption. The separate-network series appears later in this handoff.
+
+### Veilid
+
+The Mac published updates over the public Veilid network. The NUC opened the record in 905 ms and acknowledged a 28-byte private-route call in 492 ms before the outage. The reader received callbacks for sequences 1 and 2.
+
+The NUC link was down for 45.0 s. Two forced reads failed during the outage. The watch delivered sequence 5 at 6.202 s after restoration. The reader fetched sequence 6 at 15.185 s and acknowledged a private-route call at 15.530 s. The same reader process completed these operations without a manual watch request. Sequences 3 and 4 did not produce watch callbacks during the 100 s observation window after restoration.
+
+One attempt reached the outage. An earlier setup attempt stopped before publication because Veilid rejected the Mac state directory ownership. The next attempt used the per-user temporary directory. The harness allowed 135 s for publisher startup and 155 s for the reader baseline.
+
+### Iroh
+
+The Mac sent a 128 MiB synthetic file to the NUC with `--public-network` on both hosts. The NUC link was down for 20.0 s after the virtual interface received 8,737,616 bytes. The receiver stayed active during the outage. The same process finished 98.675 s after restoration. The output matched the source BLAKE3 hash `e66d34ca5a36dfa692903a66d66fd1d9c87bd553c32fbf7d3960542f4cda3257`.
+
+The request read 134,217,728 payload bytes and 524,232 other protocol bytes. It took 119.495 s. The sender selected both direct and relay paths during the trial. The probe reports path selections without timestamps or per-path byte counts.
+
+One attempt reached the outage. An earlier sender failed to come online within the probe's 30 s deadline. For the completed attempt, the harness allowed 50 s to reach the interruption threshold and 125 s after link restoration.
+
+### Address exposure
+
+The Iroh sender's ticket gave the receiver four IPv4 addresses, six IPv6 addresses, and a relay URL. One IPv4 address matched the Mac's observed public egress address. Two IPv4 addresses were private or local. The other IPv4 address and the IPv6 addresses remain unclassified. The ticket shares address information even if the connection selects a relay.
+
+Address exposure to Veilid route hops and Iroh relay operators remains unknown. The separate-network privacy assessment remains open.
+
+## Dependency review
+
+Cargo metadata covered the locked build and runtime dependencies for `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`. The counts were 226 and 250 for Veilid and 325 on each target for Iroh. These counts include build dependencies. Each dependency declared a license expression.
+
+- **Veilid.** Five packages on each target declare MPL-2.0 as their sole license. They are `veilid-core`, `veilid-core-optimized`, `veilid-tools`, `indent`, and `option-ext`. MPL-2.0 applies at the file level. Distribution of executables that contain covered code requires source access and notices for the covered code. [Veilid crate](https://docs.rs/crate/veilid-core/0.5.8) · [MPL-2.0, section 3](https://www.mozilla.org/en-US/MPL/2.0/)
+- **Iroh.** The `iroh` and `iroh-blobs` packages declare MIT OR Apache-2.0. The locked graph also includes `attohttpc` 0.30.1 under MPL-2.0 and `webpki-roots` 1.0.12 under CDLA-Permissive-2.0. Upstream marks `iroh-blobs` 0.105.0 as experimental. [Iroh crate](https://docs.rs/crate/iroh/1.0.0) · [Iroh Blobs documentation](https://docs.rs/iroh-blobs/0.105.0/iroh_blobs/)
+
+The metadata review is a first pass. Release packaging still needs an inventory of license texts and notices for the distributed targets. The repository license also needs a decision before distribution.
+
+## Local checks
+
+On the Mac, both manifests passed `cargo build --locked --offline`, `cargo fmt --check`, `cargo test --locked --offline`, and `cargo clippy --locked --offline -- -D warnings`. The Veilid test suite ran one test. The Iroh probe has no unit tests.
+
+## EC2 workflow verification
+
+The CloudFormation template passed `cfn-lint infra/ec2/test-host.json`. Local tests used the workflow commands with mock AWS and SSH executables. They covered stack reuse, regional isolation, SSH arguments, rollback, stack ownership, and teardown. Git confirmed that it ignores `.env`.
+
+On December 11, the Mac used AWS CLI 2.34.19 to run `up`, `ssh`, and `down` against a `t3.nano` in `us-west-2`. The host ran Ubuntu 24.04.5 LTS on x86-64 with kernel `7.0.0-1021-aws`. The Mac and EC2 reported different public IPv4 egress addresses. The existing EC2 key pair matched the identity in the Mac SSH agent.
+
+CloudFormation deleted the smoke-test stack. EC2 reported the instance terminated and the root disk and security group deleted. The existing key pair remained available.
+
+The workflow uses the standard AWS CLI credential chain. The ignored `.env` supplies only Hydra settings. The mock lifecycle passed with the AWS CLI profile preserved and AWS entries in `.env` ignored.
+
+## Separate-network acceptance thresholds
+
+These criteria define the December 11 Mac–EC2 series. The plan uses five fresh attempts in each baseline direction. It uses five additional EC2 receiver outages per probe. Four successes out of five allow one transient failure on the public test network. The limits reflect the Phase 0 smoke measurements and the probe timers.
+
+| Operation | Acceptance threshold |
+|---|---|
+| Veilid baseline, in each direction | At least 4/5 attempts. Each peer attaches within 120 s. The reader opens the record within 30 s after attachment. It receives a matching callback within 35 s of the watch request. It acknowledges a 28-byte private-route call within 45 s of opening, with round-trip time at most 3 s. |
+| Veilid EC2 reader recovery | At least 4/5 attempts. After a 45 s outage, the same reader gets a matching callback, forces a read of a newer counter, and acknowledges a call within 90 s. Record missing intermediate callbacks separately. |
+| Iroh baseline, in each direction | At least 4/5 fresh 64 MiB transfers complete within 60 s after starting the receiver. Every published output must match the source BLAKE3 hash. |
+| Iroh EC2 receiver recovery | At least 4/5 128 MiB attempts complete within 125 s after a 20 s outage. Cut the probe link after at least 8 MiB reaches its interface and before publication. Allow one retry with the same store within the deadline. Every published output must match the source hash. |
+
+Veilid uses its public DHT and private routes. Iroh uses `--public-network` before and after the outage. Record the observed direct or relay paths and address exposure. Unknown exposure prevents a privacy claim. Keep SSH available during link interruption.
+
+## Mac–EC2 series · December 11, 2026
+
+The Mac ran macOS 26.5.2 on arm64. The EC2 host ran Ubuntu 24.04.5 LTS on an x86-64 `t3.nano` in `us-west-2`. Its kernel was `7.0.0-1021-aws`. The public IPv4 egress addresses differed.
+
+Both hosts used the probe sources and lockfiles from `5c03bff`. The checkout had uncommitted workflow and documentation changes. The prebuilt Linux probes came from the NUC and used Rust 1.97.1. Veilid used `veilid-core` 0.5.8. Iroh used `iroh` 1.0.0 and `iroh-blobs` 0.105.0.
+
+The EC2 security group allowed inbound SSH from the Mac and outbound traffic. Baselines used the host network. The outage tests used separate Linux network namespaces with virtual Ethernet links and outbound NAT. The test cut only the receiver interface. Probe lanes and some network setup overlapped. Three CloudWatch samples showed approximately 0.0074–0.0075 CPU credits on the standard-credit instance.
+
+The 64 MiB zero-filled artifact had BLAKE3 hash `ea7b156fc9a810c181984f9e2da433feeeb2bf88ffa4d1f0dc1a92154b5bdc8b`. The 128 MiB artifact had hash `e66d34ca5a36dfa692903a66d66fd1d9c87bd553c32fbf7d3960542f4cda3257`.
+
+### Baselines
+
+| Probe and direction | Result |
+|---|---|
+| Veilid, Mac → EC2 | 0/5. The Mac publisher failed one private-route self-test. The EC2 reader reached public attachment once in 76.158 s, then could not open the record. The other three readers timed out during attachment. |
+| Veilid, EC2 → Mac | 0/5. All five EC2 publishers stopped before public attachment and record publication. |
+| Iroh, Mac → EC2 | 1/5. The verified transfer took 55.360 s end to end, with a 38.277 s request at 1.67 MiB/s. The other four receivers hit the 60 s deadline. |
+| Iroh, EC2 → Mac | 0/5. All five receivers hit the 60 s deadline. |
+
+Veilid produced no successful discovery, callback, or private-route call in either direction. The baseline logs contain no round-trip samples. The clock-offset check placed the EC2 clock within −20 to +491 ms of the Mac clock.
+
+### Recovery and exposure
+
+All five Veilid recovery attempts stopped before the EC2 reader reached public attachment. None reached link interruption. Watch recovery and forced-read convergence therefore remain unmeasured on this topology.
+
+All five Iroh attempts reached the interface traffic threshold and kept SSH available. The harness checked SSH before it started the 20 s hold. SSH and link-control delays increased the actual outages to 25.756–33.923 s.
+
+| Iroh attempt | Outage | Result after link restoration |
+|---|---:|---|
+| 1 | 33.923 s | Timed out at 125 s. The retry retained 13,139,968 bytes. |
+| 2 | 31.522 s | The original receiver timed out at 125 s. |
+| 3 | 30.082 s | Timed out at 125 s. The retry retained 11,665,408 bytes. |
+| 4 | 28.317 s | The original receiver finished in 112.319 s with a matching hash. |
+| 5 | 25.756 s | The original receiver finished in 109.516 s with a matching hash. |
+
+The two finished recovery requests read 128 MiB each and 524,232 other protocol bytes per request. Their request durations were 141.678–152.481 s. Recovery under the planned 20 s outage remains unverified.
+
+All ten baseline Iroh senders reported both direct and relay path selections. Each ticket contained the sender's observed public IPv4 address. Per-path byte counts and address exposure to relay operators remain unknown. The experiment did not establish address exposure along Veilid routes.
+
+### Teardown
+
+`./scripts/ec2-test --region us-west-2 --name phase0-series-momfay down` used the standard AWS CLI credential chain. CloudFormation reported the stack absent. EC2 confirmed that it terminated the instance and deleted the root disk and the security group.
+
+## Phase 0 decision after overlapping trials
+
+**Veilid is no-go under the tested Mac–EC2 conditions.** Both directions missed the baseline gate. The EC2 reader never reached the outage.
+
+**Iroh is no-go under the tested Mac–EC2 conditions.** Both directions missed the baseline gate. Two of five recovery transfers finished within the deadline after longer outages. The 20 s recovery condition and privacy claims remain unverified.
+
+The instance had almost no CPU credits during overlapping trials. The results describe this `t3.nano` setup and do not establish the cause of the failures.
+
+## Serial baseline rerun · December 11, 2026
+
+The rerun used the original baseline thresholds and the same locked probe binaries and 64 MiB artifact. It used a fresh standard-credit `t3.nano` in `us-west-2` and the same SSH-only inbound policy. The Mac ran macOS 26.5.2 on arm64. EC2 ran Ubuntu 24.04.5 LTS on x86-64 with kernel `7.0.0-1021-aws`. The hosts reported different public IPv4 egress addresses.
+
+Each of five rounds ran Veilid and Iroh in both directions. The trials ran from 15:33:39 to 16:05:08 Pacific time. The harness checked that the probe processes had exited before it started each new trial.
+
+The harness records each trial's start and end time. CloudWatch records credit balance and credits spent at five-minute intervals. A credit interval can cover multiple trials. [EC2 CPU-credit metrics](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-performance-instances-monitoring-cpu-credits.html)
+
+### Veilid
+
+Veilid passed **1/5 Mac → EC2** and **0/5 EC2 → Mac**. It missed the 4/5 baseline gate in both directions.
+
+| Attempt | Mac → EC2 | EC2 → Mac |
+|---|---|---|
+| 1 | The EC2 reader attached in 5.024 s and opened in 0.853 s. It received the first callback in 8.056 s. The call round trip took 401 ms. | The EC2 publisher attached in 61.936 s. Its private-route self-test failed before publication. |
+| 2 | The EC2 reader timed out during public attachment. | The EC2 publisher attached in 57.298 s. Its private-route self-test failed before publication. |
+| 3 | The EC2 reader attached in 21.473 s and opened in 83.198 s. Its first matching callback took 42.080 s. It received no call acknowledgment. | The EC2 publisher attached in 62.553 s. The Mac reader opened in 0.805 s and received four callbacks. Seven private-route calls failed. |
+| 4 | The EC2 reader attached in 63.980 s. It received no record during the observation window. | The EC2 publisher attached in 53.334 s and published six updates. The Mac reader attached in 5.013 s. It received no record during the observation window. |
+| 5 | The EC2 reader attached in 40.307 s and opened in 14.557 s. Its first matching callback took 35.681 s. It received a duplicate callback and no call acknowledgment. | The EC2 publisher attached in 34.311 s. Its private-route self-test failed before publication. |
+
+### Iroh
+
+Iroh passed **5/5 in each direction**. All ten 64 MiB outputs matched the source hash. Each request read 262,088 bytes of protocol overhead.
+
+| Direction | Receiver wall time | Request time | Payload rate |
+|---|---:|---:|---:|
+| Mac → EC2 | 26.889–32.001 s | 24.154–24.841 s | 2.58–2.65 MiB/s |
+| EC2 → Mac | 33.074–34.508 s | 31.566–32.934 s | 1.94–2.03 MiB/s |
+
+All ten senders reported direct and relay path selections. Every ticket exposed the sender's observed public IPv4 address. The exact-duration recovery and relay exposure checks remain open.
+
+### CPU credits
+
+| CloudWatch sample time (Pacific) | Credit balance | Credits spent |
+|---|---:|---:|
+| 15:32 | 0.000000 | 0.682830 |
+| 15:37 | 0.000211 | 0.500191 |
+| 15:42 | 0.000122 | 0.499700 |
+| 15:47 | 0.000202 | 0.500239 |
+| 15:52 | 0.000142 | 0.499771 |
+| 15:57 | 0.000098 | 0.500338 |
+| 16:02 | 0.000287 | 0.499621 |
+
+The first sample includes instance startup and staging. The balance stayed below 0.001 credits across the series. Iroh passed the serial baseline at that balance. Veilid still missed the baseline gate.
+
+### Teardown
+
+`./scripts/ec2-test --region us-west-2 --name phase0-serial-t7i2f9 down` completed through the AWS CLI credential chain. AWS confirmed that the stack, instance, root disk, and security group were gone. The credit query returned seven samples for each metric after teardown.
 
 ## Next actions
 
-1. Measure link interruption and recovery on different networks. Preserve remote management during the interruption.
-2. Record address exposure for the intended transfer policy.
-3. Review the dependency licenses and release readiness before selecting packages for Phase 1.
+1. Run the Iroh recovery trials with a 20 s outage timed on the EC2 host. Check SSH independently while the receiver link is down.
+2. Diagnose the Veilid private-route self-test and acknowledgment failures before another baseline series.
+3. Measure address exposure for the intended policies. If a policy requires relay-only transfer, enforce it across reconnects.
+4. Check release packaging and dependency readiness before selecting packages for Phase 1.

@@ -1,0 +1,54 @@
+# EC2 test host
+
+This host provides a separate network for the experiments in [Phase 0](phase-0.md). Use public inputs or synthetic data for each experiment.
+
+## Requirements
+
+Install AWS CLI v2, Python 3.9 or later, and OpenSSH on the Mac. AWS needs permission to manage the CloudFormation stack and its EC2 resources. CloudFormation also reads the public Ubuntu AMI parameter from Systems Manager. The Mac must have an SSH agent available through `SSH_AUTH_SOCK`.
+
+Authenticate with the standard AWS CLI credential chain. An existing `aws login` session can refresh temporary credentials during a run. Use `AWS_PROFILE` to select a named profile. [AWS CLI sign-in](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html)
+
+Provision an EC2 key pair in the target region before you run the script. Load its private key into the Mac SSH agent. Every host in that region can reuse the same key pair. You can provision the same public key under the same key name in multiple regions.
+
+Set the Hydra settings in your shell or copy `.env.example` to `.env` in the repository root. The file supplies `HYDRA_EC2_*` settings. It accepts literal assignments, an optional `export` prefix, paired quotes, and whole-line comments. Caller environment variables override settings from the file.
+
+- `HYDRA_EC2_KEY_NAME`: name of an existing EC2 key pair in the target region.
+- `HYDRA_EC2_SSH_CIDR`: the Mac's single public IPv4 address in `/32` CIDR notation.
+- `HYDRA_EC2_SUBNET_ID`: optional subnet ID. Without it, the script uses a subnet in the default VPC. The subnet must be public.
+- `HYDRA_EC2_INSTANCE_TYPE` selects the size. The default is `t3.nano` with 512 MiB of memory and standard CPU credits. It runs prebuilt x86 Linux probes on Ubuntu Server Minimal 24.04 LTS. If the experiment needs more memory, select the smallest adequate T3 or T3a size. [Amazon EC2 T3 specifications](https://aws.amazon.com/ec2/instance-types/t3/)
+- `HYDRA_EC2_SSH_PUBLIC_KEY`: optional path to a local public key. SSH uses it to select an identity from the agent.
+
+## Run an experiment
+
+Use this command syntax.
+
+```text
+./scripts/ec2-test [--region REGION] [--name NAME] {up,status,ssh,down}
+```
+
+The default region is `us-west-2`. The default name is `phase0`. Each region and name identifies an independent stack.
+
+1. Run `./scripts/ec2-test up` to create the host. A second `up` for the same region and name reuses the stack.
+2. Run `./scripts/ec2-test status` to inspect the stack and host.
+3. Run `./scripts/ec2-test ssh` to open an SSH session. SSH can take additional time to become ready after the instance starts.
+4. Run the experiment in [Phase 0](phase-0.md). Record the host and software versions with the results.
+5. Run `./scripts/ec2-test down` after each test.
+
+For a remote command, run `./scripts/ec2-test ssh uname -a`. Use the same region and name for all commands in a test. For example, `./scripts/ec2-test --region us-east-1 --name trial up` selects a separate stack.
+
+SSH uses the existing Mac agent with agent forwarding disabled. On first use, SSH records the host key under an alias based on the instance ID.
+
+To copy prebuilt Linux probes, stream a tar archive over the same SSH connection. Run this example from the repository root after placing both binaries in `/path/to/linux-binaries`.
+
+```sh
+tar -C /path/to/linux-binaries -cf - hydra-veilid-spike hydra-iroh-spike |
+  ./scripts/ec2-test ssh tar -xf -
+```
+
+If you change the launch settings, run `down` for the old host before you run `up` again.
+
+## Network and teardown
+
+The stack security group permits inbound TCP port 22 only from the configured IPv4 `/32`. It permits outbound traffic. Record the network policy with each result because it affects exposure and direct-path measurements.
+
+`down` deletes the CloudFormation stack, instance, root disk, and per-stack security group. It leaves the existing EC2 key pair and default VPC in place. Compute, disk, public IPv4, and data transfer can incur AWS charges. Run teardown after each test to limit ongoing charges.

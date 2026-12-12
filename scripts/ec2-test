@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Manage an ephemeral Hydra test host through AWS CloudFormation."""
+
+import argparse
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE = ROOT / "infra" / "ec2" / "test-host.json"
+STACK_TAGS = {"Project": "hydra", "Purpose": "phase0-separated-host-test"}
+AWS_CREDENTIALS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+
+
+class WorkflowError(Exception):
+    """A test host action could not complete."""
+
+
+def load_settings():
+    env_file = ROOT / ".env"
+    if not env_file.is_file():
+        return {}
+    settings = {}
+    for number, line in enumerate(env_file.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"^export\s+", "", line)
+        key, separator, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise WorkflowError(f"Expected KEY=value in .env on line {number}.")
+        if not key.startswith("HYDRA_EC2_"):
+            continue
+        if value.startswith(("'", '"')):
+            if len(value) < 2 or value[0] != value[-1]:
+                raise WorkflowError(f"Unmatched quotes in .env on line {number}.")
+            value = value[1:-1]
+        settings[key] = value
+    return settings
+
+
+class TestHost:
+    def __init__(self, region, name, settings):
+        self.region = region
+        self.stack_name = f"hydra-ec2-{name}"
+        self.settings = settings
+        self.aws_env = os.environ.copy()
+        self.aws_env.update(AWS_PAGER="", AWS_CLI_AUTO_PROMPT="off")
+
+    def setting(self, key, default=""):
+        return os.environ.get(key, self.settings.get(key, default))
+
+    def aws(self, service, operation, *args, timeout=90, missing_stack=False, stack_race=False):
+        result = subprocess.run(
+            ["aws", "--region", self.region, "--output", "json",
+             "--cli-connect-timeout", "10", "--cli-read-timeout", "30",
+             service, operation, *args],
+            env=self.aws_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if result.returncode == 0:
+            return json.loads(result.stdout) if result.stdout.strip() else {}
+        error = result.stderr.strip()
+        if missing_stack and "(ValidationError)" in error and "does not exist" in error:
+            return None
+        if stack_race and "(AlreadyExistsException)" in error:
+            return None
+        for key in AWS_CREDENTIALS:
+            if self.aws_env.get(key):
+                error = error.replace(self.aws_env[key], "[redacted]")
+        raise WorkflowError(f"{service} {operation} failed. {error}")
+
+    def stack(self, stack_id=None):
+        response = self.aws(
+            "cloudformation", "describe-stacks", "--stack-name", stack_id or self.stack_name,
+            missing_stack=True,
+        )
+        if response is None:
+            return None
+        stack = response["Stacks"][0]
+        tags = {tag["Key"]: tag["Value"] for tag in stack.get("Tags", [])}
+        if any(tags.get(key) != value for key, value in STACK_TAGS.items()):
+            raise WorkflowError(f"{self.stack_name} does not have the Hydra test host tags.")
+        return stack
+
+    def launch_parameters(self):
+        key_name = self.setting("HYDRA_EC2_KEY_NAME")
+        if not key_name or key_name == "replace-with-key-name":
+            raise WorkflowError("Set HYDRA_EC2_KEY_NAME to an existing key pair in the target region.")
+        ssh_cidr = self.setting("HYDRA_EC2_SSH_CIDR")
+        try:
+            cidr = ipaddress.IPv4Network(ssh_cidr)
+            if not ssh_cidr.endswith("/32") or cidr == ipaddress.IPv4Network("192.0.2.1/32"):
+                raise ValueError()
+        except ValueError:
+            raise WorkflowError("Set HYDRA_EC2_SSH_CIDR to the Mac's public IPv4 address with /32.") from None
+        instance_type = self.setting("HYDRA_EC2_INSTANCE_TYPE", "t3.nano")
+        if not re.fullmatch(r"t3a?\.(nano|micro|small|medium|large|xlarge|2xlarge)", instance_type):
+            raise WorkflowError("Choose an x86 T3 or T3a size for HYDRA_EC2_INSTANCE_TYPE.")
+
+        subnet_id = self.setting("HYDRA_EC2_SUBNET_ID")
+        selector = ["--subnet-ids", subnet_id] if subnet_id else [
+            "--filters", "Name=default-for-az,Values=true", "Name=state,Values=available",
+        ]
+        subnets = self.aws("ec2", "describe-subnets", *selector)["Subnets"]
+        available = [subnet for subnet in subnets if subnet["State"] == "available"]
+        if not available:
+            raise WorkflowError("No available subnet found. Set HYDRA_EC2_SUBNET_ID to a public subnet.")
+        subnet = min(available, key=lambda item: item["SubnetId"])
+        return {
+            "VpcId": subnet["VpcId"],
+            "SubnetId": subnet["SubnetId"],
+            "KeyName": key_name,
+            "SshCidr": str(cidr),
+            "InstanceType": instance_type,
+        }
+
+    def wait(self, action, stack_id):
+        self.aws("cloudformation", "wait", f"stack-{action}-complete",
+                 "--stack-name", stack_id, timeout=900)
+
+    def up(self, stack):
+        if stack is None:
+            parameters = [
+                {"ParameterKey": key, "ParameterValue": value}
+                for key, value in self.launch_parameters().items()
+            ]
+            tags = [{"Key": key, "Value": value} for key, value in STACK_TAGS.items()]
+            created = self.aws(
+                "cloudformation", "create-stack", "--stack-name", self.stack_name,
+                "--template-body", f"file://{TEMPLATE}", "--parameters", json.dumps(parameters),
+                "--tags", json.dumps(tags), "--on-failure", "ROLLBACK", stack_race=True,
+            )
+            if created is not None:
+                print(f"Creating {self.stack_name} in {self.region}.", flush=True)
+                stack_id = created["StackId"]
+                self.wait("create", stack_id)
+                self.show(self.stack(stack_id))
+                return
+            stack = self.stack()
+            if stack is None:
+                raise WorkflowError("Another action removed the stack. Run up again.")
+
+        state = stack["StackStatus"]
+        if state == "CREATE_IN_PROGRESS":
+            self.wait("create", stack["StackId"])
+            stack = self.stack(stack["StackId"])
+        elif state != "CREATE_COMPLETE":
+            raise WorkflowError(f"Stack state is {state}. Run down before trying up again.")
+        self.show(stack)
+
+    def show(self, stack):
+        print(f"Region {self.region}\nStack {self.stack_name}")
+        if stack is None:
+            print("Status absent")
+            return
+        print(f"Status {stack['StackStatus']}")
+        for output in stack.get("Outputs", []):
+            print(output["OutputKey"], output["OutputValue"])
+
+    def down(self, stack):
+        if stack is None:
+            self.show(None)
+            return
+        stack_id = stack["StackId"]
+        if stack["StackStatus"] != "DELETE_IN_PROGRESS":
+            self.aws("cloudformation", "delete-stack", "--stack-name", stack_id, missing_stack=True)
+        print(f"Deleting {self.stack_name} in {self.region}.", flush=True)
+        self.wait("delete", stack_id)
+        self.show(None)
+
+    def ssh(self, stack, remote_command):
+        if stack is None or stack["StackStatus"] != "CREATE_COMPLETE":
+            raise WorkflowError("Run up and wait for the stack to finish before connecting.")
+        if not os.environ.get("SSH_AUTH_SOCK"):
+            raise WorkflowError("Load the Mac SSH agent environment before connecting.")
+        outputs = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}
+        instance_id = outputs["InstanceId"]
+        response = self.aws("ec2", "describe-instances", "--instance-ids", instance_id)
+        instance = response["Reservations"][0]["Instances"][0]
+        address = instance.get("PublicIpAddress")
+        if instance["State"]["Name"] != "running" or not address:
+            raise WorkflowError(f"{instance_id} must be running with a public IPv4 address.")
+        command = [
+            "ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ForwardAgent=no",
+            "-o", "IdentityFile=none", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", f"HostKeyAlias=hydra-ec2-{self.region}-{instance_id}",
+            "-o", "ConnectTimeout=10",
+        ]
+        key_file = self.setting("HYDRA_EC2_SSH_PUBLIC_KEY")
+        if key_file:
+            public_key = ROOT / Path(key_file).expanduser()
+            with public_key.open("rb") as stream:
+                first_line = stream.readline(1024)
+            if not first_line.startswith((b"ssh-", b"ecdsa-", b"sk-")):
+                raise WorkflowError("HYDRA_EC2_SSH_PUBLIC_KEY must identify an OpenSSH public key.")
+            command.extend(["-o", "IdentitiesOnly=yes", "-i", str(public_key)])
+        command.append(f"ubuntu@{address}")
+        if remote_command:
+            command.append(shlex.join(remote_command))
+        os.execvp(command[0], command)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--region", default="us-west-2", help="AWS region (default us-west-2)")
+    parser.add_argument("--name", default="phase0", help="test host name (default phase0)")
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("up", help="create or reuse a test host")
+    actions.add_parser("status", help="show the stack and its outputs")
+    actions.add_parser("down", help="delete the test host and wait for teardown")
+    ssh = actions.add_parser("ssh", help="connect to the test host with the Mac SSH agent")
+    ssh.add_argument("remote_command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+", args.region):
+        parser.error("--region must be an AWS region name")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,117}", args.name):
+        parser.error("--name must start with a letter and use up to 118 letters, digits, or hyphens")
+    try:
+        host = TestHost(args.region, args.name, load_settings())
+        stack = host.stack()
+        if args.action == "up":
+            host.up(stack)
+        elif args.action == "down":
+            host.down(stack)
+        elif args.action == "ssh":
+            host.ssh(stack, args.remote_command)
+        else:
+            host.show(stack)
+    except (WorkflowError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        print(f"{parser.prog}: {str(error) or 'Interrupted.'}", file=sys.stderr)
+        if args.action in ("up", "down"):
+            print("Run status with the same region and name to check the stack.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
