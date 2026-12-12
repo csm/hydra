@@ -1,4 +1,4 @@
-# Phase 1 local execution
+# Phase 1 execution and project discovery
 
 The local coordinator owns one signed project catalog. Each worker uses its own artifact cache. The coordinator and workers share a trusted local filesystem.
 
@@ -54,4 +54,24 @@ The coordinator sets a 60-second lease by default. At initialization, `--lease-s
 
 The coordinator uses advisory file locks and the host clock. Use a local filesystem for the coordinator directory. The directory and its files require protection from changes by untrusted users.
 
-Separate-machine discovery and artifact transfer require network adapters. The [handoff](handoff.md) records the open transport checks.
+## Fetch a project catalog over Iroh
+
+Build with `cargo build --locked --features network` and Rust 1.95 or later. The `serve-project` and `fetch-project` commands are included with this feature. Run the following from the local demo directory after creating `project.json`.
+
+```sh
+"$hydra" keygen endpoint.key >/dev/null
+"$hydra" serve-project "$project_key" project.json endpoint.key --loopback
+```
+
+Keep the publisher running. In a second terminal, pass the publisher's `endpoint_id` and `loopback_addr` to the reader.
+
+```sh
+"$hydra" fetch-project "$project_key" "$publisher_id" replay.json \
+  --loopback --loopback-peer "$publisher_address"
+```
+
+Give the reader the project key and publisher endpoint ID through a trusted channel. Keep `endpoint.key` to preserve the publisher's identity across restarts. Keep the reader's `replay.json` and its adjacent lock file in a trusted local directory. Catalog generations start at 1. The reader accepts repeated copies of the same generation and rejects a conflicting copy or an older generation.
+
+For hosted discovery, replace the loopback options on both commands with `--relay-url "$relay_url" --lookup-url "$lookup_url"`. Use the same relay for both peers. The lookup URL should include the service's `/pkarr` path. Both services use HTTPS and follow the [operator policy](operator-policy.md). If the services use a private CA, pass `--ca "$ca_pem"` on both commands. Hosted discovery defaults to `relay-only`. With explicit `--path-policy any`, peers can also form direct paths. The lookup record contains only relay addresses under either policy. The publisher prints its endpoint ID once the relay is online. Lookup publication happens asynchronously, so a fetch can be retried if the lookup record is still being published.
+
+The network commands exchange catalogs. Workers still use the local coordinator and filesystem for tasks and artifacts. The [handoff](handoff.md) records the remaining distributed checks.

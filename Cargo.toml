@@ -10,9 +10,12 @@ rust-version = "1.89"
 exclude = ["**/*.local.md"]
 
 [workspace]
-members = ["crates/artifacts", "crates/protocol"]
+members = ["crates/artifacts", "crates/network", "crates/protocol"]
 exclude = ["spikes/iroh", "spikes/iroh-control", "spikes/veilid"]
 resolver = "3"
+
+[features]
+network = ["dep:hydra-network", "dep:rustls-pki-types", "dep:tokio", "dep:url"]
 
 [dependencies]
 anyhow = "1"
@@ -20,7 +23,11 @@ blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 hydra-artifacts = { path = "crates/artifacts" }
+hydra-network = { path = "crates/network", optional = true }
 hydra-protocol = { path = "crates/protocol" }
+rustls-pki-types = { version = "=1.16.0", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+tokio = { version = "=1.54.2", features = ["rt", "signal"], optional = true }
+url = { version = "=2.5.9", optional = true }

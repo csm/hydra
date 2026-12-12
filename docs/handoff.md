@@ -2,13 +2,21 @@
 
 Updated December 12, 2026.
 
-**Phase 0 is complete.** Hydra selected Iroh for control messages and artifact transfer. Phase 0 passed the control-plane and artifact recovery gates on the tested Mac–EC2 topology. The project owner chose the license, the distribution format, and the operator policy on December 12, 2026. The signed protocol, filesystem artifact cache, coordinator, and worker already run locally. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
+**Phase 1 has started.** Hydra can serve and fetch a signed project catalog over Iroh and retain the reader's highest verified generation across restarts. The signed protocol, filesystem artifact cache, coordinator, and worker run locally. Phase 0 selected Iroh for control messages and artifact transfer after passing the gates on the tested Mac–EC2 topology. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
 
 ## Next work
 
-1. Build the distributed Phase 1 network adapter in `crates/` around signed project records, request/reply, gossip, and replaceable address lookup. Verify that workers on separate machines can discover a project, obtain tasks, submit verified artifacts, and retry interrupted work. Include the probe follow-ups: bound `Endpoint::close`, reuse connections for calls, and persist replay state. [Phase 1 run guide](phase-1.md) · [Design](../DESIGN.md)
+1. Connect the coordinator and worker to the network adapter. Bind claims and submissions to an authenticated worker identity, then add verified artifact transfer and retry after interrupted leases. Verify the full flow on separate machines. [Phase 1 run guide](phase-1.md) · [Design](../DESIGN.md)
 2. Run participant traffic only through self-hosted relay and lookup services that follow the [operator policy](operator-policy.md). Verify n0 public-service retention before recommending those services for participants.
 3. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
+
+## Phase 1 catalog discovery · December 12, 2026
+
+- `hydra-network` provides request/reply over Iroh with reusable per-peer connections, bounded network operations and shutdown, pluggable address lookup, and a durable replay guard for signed catalogs. The `network` feature enables `serve-project` and `fetch-project`. Hosted discovery uses explicit HTTPS relay and pkarr URLs and defaults to relay-only. The adapter filters relay URLs from RPC hints and configured lookup results against the configured relays. [Run guide](phase-1.md#fetch-a-project-catalog-over-iroh)
+- The gossip helper exchanges untrusted update hints on topics derived from project signing keys. The CLI currently serves a fixed catalog through request/reply. Iroh Gossip 0.103.0 registers its own lookup, which can introduce relay URLs outside the adapter's filter. Wire subscriber-triggered fetches into participant operation after filtering that path or enforcing relay egress at deployment.
+- On the arm64 maintainer Mac with macOS 26.5.2 and Rust 1.97.1, separate CLI processes fetched the same synthetic catalog twice and rejected an older signed catalog after the publisher restarted with the same endpoint key. Both direct loopback and relay-only loopback passed. The hosted loopback used Iroh 1.5.0, self-hosted `iroh-relay` 1.7.0 and `iroh-dns-server` 1.5.0 behind HTTPS with a private CA and Mainline disabled. The lookup proxy counted three successful GETs and two successful PUTs. All traffic stayed on the test host.
+- `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (20 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed.
+- The integrated task and artifact workflow and a new separate-machine Phase 1 run are pending. The same-host reconnect test restarts a publisher and reuses the reader process. The Phase 0 separate-network results below are the last WAN measurements.
 
 ## Phase 0 close-out · December 12, 2026
 

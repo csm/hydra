@@ -1,0 +1,20 @@
+[package]
+name = "hydra-network"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+publish = false
+edition = "2024"
+rust-version = "1.95"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+futures-lite = "2"
+hydra-protocol = { path = "../protocol" }
+iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
+iroh-gossip = { version = "=0.103.0", default-features = false, features = ["net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "=1.54.2", features = ["macros", "rt", "sync", "time"] }

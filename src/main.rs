@@ -1,4 +1,6 @@
 mod coordinator;
+#[cfg(feature = "network")]
+mod discovery;
 mod worker;
 
 use std::fs::File;
@@ -18,7 +20,7 @@ use tempfile::NamedTempFile;
 use coordinator::Coordinator;
 
 #[derive(Parser)]
-#[command(version, about = "Run a local Hydra project")]
+#[command(version, about = "Run a Hydra project")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -61,6 +63,12 @@ enum Command {
         coordinator: PathBuf,
         project_key: PublicKey,
     },
+    /// Serve a signed project catalog over Iroh.
+    #[cfg(feature = "network")]
+    ServeProject(discovery::Serve),
+    /// Fetch and verify a catalog against a pinned project key.
+    #[cfg(feature = "network")]
+    FetchProject(discovery::Fetch),
 }
 
 fn main() -> Result<()> {
@@ -122,6 +130,10 @@ fn main() -> Result<()> {
             coordinator,
             project_key,
         } => print_json(&Coordinator::open(&coordinator, project_key)?.status()?)?,
+        #[cfg(feature = "network")]
+        Command::ServeProject(args) => discovery::run(args.run())?,
+        #[cfg(feature = "network")]
+        Command::FetchProject(args) => discovery::run(args.run())?,
     }
     Ok(())
 }
