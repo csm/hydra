@@ -18,7 +18,24 @@ Updated December 12, 2026.
 - The upload limit defaults to 128 MiB per artifact and is configurable with `serve-coordinator --max-output-bytes`. A coordinator permits four concurrent uploads. Uploads stage in anonymous files and start again at offset 0 after interruption. Cache import writes a second temporary copy before publishing. A complete upload can commit if an acknowledgment is lost, and an exact replay recovers the acknowledgment.
 - On the arm64 maintainer Mac (macOS 26.5.2, Rust 1.97.1, Iroh 1.5.0), direct loopback CLI tests accepted and verified synthetic `Copy` outputs of 0 bytes and 2,109,497 bytes. Transport and coordinator tests covered interruption before the end of the stream, retry, short or trailing payload rejection, stale leases, malformed or oversized requests, and corrupt and exact replays.
 - `./scripts/cross-build check` passed the local and four remote CLI tests on both Linux `amd64` and `arm64` in isolated `python:3.13-slim` containers with Colima Docker 24.0.9. An additional relay-only `Copy` completed on arm64 Linux kernel `6.5.0-15-generic` with no external network, using a Rust 1.97.1 release build, `iroh-relay` 1.7.0, and `iroh-dns-server` 1.5.0 with a private test CA and Mainline disabled. The worker submitted 8,388,671 bytes in 0.24 s including process startup and input download. The coordinator recorded one accepted signed result, and `cache-get` returned matching bytes. The container and test files were removed.
-- `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (43 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed. Bulk upload throughput and recovery across separate uplinks remain unmeasured.
+- `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (43 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed. [Separate-uplink recovery results](#phase-1-separate-uplink-upload-recovery--december-12-2026)
+
+## Phase 1 separate-uplink upload recovery · December 12, 2026
+
+The coordinator ran on the arm64 maintainer Mac (macOS 26.5.2, Rust 1.97.1), with two `t4g.nano` workers and a third `t4g.nano` for services in `us-west-2`. All three EC2 hosts ran Ubuntu 24.04.5 LTS, kernel `7.0.0-1021-aws`. Hydra release builds used commit `20f30b7` and Iroh 1.5.0. `./scripts/cross-build build --arch arm64` and `./scripts/cross-build push` built and hash-verified the worker binaries. The services ran `iroh-relay` 1.7.0 and `iroh-dns-server` 1.5.0 with a temporary private CA, Mainline disabled, and relay-only policy on all Hydra endpoints. Service ports accepted traffic only from the Mac and the two workers' IPv4 `/32` addresses.
+
+Each project ran one `Copy` task with a synthetic 128 MiB artifact. Worker A's egress was shaped to 48 Mbit/s so the cut could target an observed upload. The Mac measured bytes staged in the coordinator's anonymous file. A `/32` blackhole on worker A cut its route to the relay and lookup host while preserving SSH. Each cut had a detached restore timer, and the controller verified the route state before and after.
+
+| Trial | Bytes staged at the cut | Observed outcome |
+| --- | ---: | --- |
+| Baseline | — | Worker A completed attempt 1. The worker downloaded the input and submitted the result in one run. |
+| 42.9 s outage | 23,418,794 | The coordinator discarded the interrupted upload. The same worker process started a fresh upload and completed attempt 1. Verification finished 32.5 s after restoration. |
+| 79.9 s outage | 23,740,817 | The worker exhausted its upload retry and exited. A new process reused the live lease and uploaded again from byte zero. Verification finished 27.7 s after restoration. |
+| 92.1 s outage, 55 s lease | 24,002,449 | Worker B took attempt 2 after lease expiry and finished verification about 28 s before worker A's link returned. |
+
+Every trial left exactly one accepted result. OpenSSL independently verified each Ed25519 signature, and `hydra cache-get` followed by `cmp` verified the bytes against the synthetic input. After restoration, a fresh worker A claim returned no task in all three outage trials. The recorded times include the test's bandwidth cap and local verification.
+
+`./scripts/ec2-test down` and `status` confirmed all three test stacks absent. EC2 confirmed termination of all three instances and deletion of their root volumes and security groups. The temporary keys, inputs, and raw run evidence were removed.
 
 ## Phase 1 separate-uplink execution · December 12, 2026
 
