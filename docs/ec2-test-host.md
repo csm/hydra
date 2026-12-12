@@ -14,6 +14,7 @@ Set the Hydra settings in your shell or copy `.env.example` to `.env` in the rep
 
 - `HYDRA_EC2_KEY_NAME`: name of an existing EC2 key pair in the target region.
 - `HYDRA_EC2_SSH_CIDR`: the Mac's single public IPv4 address in `/32` CIDR notation.
+- Set `HYDRA_EC2_VEILID_PEER_CIDR` to one peer public IPv4 `/32` to allow inbound TCP and UDP port 5150. Leave it unset for SSH-only ingress.
 - `HYDRA_EC2_SUBNET_ID`: optional subnet ID. Without it, the script uses a subnet in the default VPC. The subnet must be public.
 - `HYDRA_EC2_INSTANCE_TYPE` selects the size. The default is `t3.nano` with 512 MiB of memory and standard CPU credits. It runs prebuilt x86 Linux probes on Ubuntu Server Minimal 24.04 LTS. If the experiment needs more memory, select the smallest adequate T3 or T3a size. [Amazon EC2 T3 specifications](https://aws.amazon.com/ec2/instance-types/t3/)
 - `HYDRA_EC2_SSH_PUBLIC_KEY`: optional path to a local public key. SSH uses it to select an identity from the agent.
@@ -49,6 +50,15 @@ If you change the launch settings, run `down` for the old host before you run `u
 
 ## Network and teardown
 
-The stack security group permits inbound TCP port 22 only from the configured IPv4 `/32`. It permits outbound traffic. Record the network policy with each result because it affects exposure and direct-path measurements.
+The stack security group permits inbound TCP port 22 only from the configured IPv4 `/32`. When `HYDRA_EC2_VEILID_PEER_CIDR` is set at creation, it also permits TCP and UDP port 5150 from that single peer. It permits outbound traffic. Existing stacks retain their launch settings when `up` is repeated.
+
+If an EC2 peer's public address becomes available after creation, add temporary ingress rules for its public IPv4 address. Get the `SecurityGroupId` from `status`. Run both commands for each receiving host. Replace the region, group ID, and peer CIDR with that host's values.
+
+```sh
+aws --region us-west-2 ec2 authorize-security-group-ingress --group-id sg-REPLACE --protocol tcp --port 5150 --cidr PEER_IPV4/32
+aws --region us-west-2 ec2 authorize-security-group-ingress --group-id sg-REPLACE --protocol udp --port 5150 --cidr PEER_IPV4/32
+```
+
+These rules last until you revoke them or delete the stack. Skip this step for the peer that you specified at creation. Record the network policy with each result because it affects exposure and direct-path measurements.
 
 `down` deletes the CloudFormation stack, instance, root disk, and per-stack security group. It leaves the existing EC2 key pair and default VPC in place. Compute, disk, public IPv4, and data transfer can incur AWS charges. Run teardown after each test to limit ongoing charges.

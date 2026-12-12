@@ -103,6 +103,15 @@ class TestHost:
                 raise ValueError()
         except ValueError:
             raise WorkflowError("Set HYDRA_EC2_SSH_CIDR to the Mac's public IPv4 address with /32.") from None
+        peer_cidr = self.setting("HYDRA_EC2_VEILID_PEER_CIDR")
+        if peer_cidr:
+            try:
+                peer = ipaddress.IPv4Network(peer_cidr)
+                if not peer_cidr.endswith("/32"):
+                    raise ValueError()
+                peer_cidr = str(peer)
+            except ValueError:
+                raise WorkflowError("Set HYDRA_EC2_VEILID_PEER_CIDR to a peer IPv4 address with /32.") from None
         instance_type = self.setting("HYDRA_EC2_INSTANCE_TYPE", "t3.nano")
         if not re.fullmatch(r"t3a?\.(nano|micro|small|medium|large|xlarge|2xlarge)", instance_type):
             raise WorkflowError("Choose an x86 T3 or T3a size for HYDRA_EC2_INSTANCE_TYPE.")
@@ -121,6 +130,7 @@ class TestHost:
             "SubnetId": subnet["SubnetId"],
             "KeyName": key_name,
             "SshCidr": str(cidr),
+            "VeilidPeerCidr": peer_cidr,
             "InstanceType": instance_type,
         }
 

@@ -1,5 +1,43 @@
 # Hydra handoff
 
+## Private Veilid server spike · December 11, 2026
+
+The [private probe procedure](../spikes/veilid/README.md#run-a-private-veilid-network) uses a shared network password with signed inline bootstrap records. The private configuration clears the public bootstrap list. The probe uses TCP and UDP with UPnP disabled. The servers and probes use Veilid 0.5.8 and the existing private-route and DHT defaults.
+
+The Mac ran macOS 26.5.2 on arm64. The EC2 bootstrap server and application peer ran Ubuntu 24.04.5 LTS on x86-64 `t3.small` instances in `us-west-2`. Four supporting peers used `t3.nano` instances with the same OS. All EC2 hosts ran kernel `7.0.0-1021-aws`. The probes used Rust 1.97.1. The Linux probe came from a locked offline build on the NUC.
+
+The probe source SHA-256 starts with `f28ac01cc72cfa2b`. The Mac and Linux binary hashes start with `c994e1a4718d8725` and `f3b6a46d9853852e`. The server package matched the checksum in the upstream index.
+
+The EC2 security groups allowed TCP and UDP port 5150 from the Mac and the other experiment IPv4 addresses. SSH remained limited to the Mac. The Mac and EC2 hosts had distinct public IPv4 addresses. Each test used synthetic data.
+
+### Bootstrap setup
+
+- On the three-host setup, the Mac and the EC2 peer each retrieved the same signed record from the seed over TCP and UDP. The Mac timed out at 120 s with one observed peer. The EC2 peer timed out with zero observed peers.
+- The server emitted a hostname that resolved to the public address on the Mac and a private address inside the VPC. The address helper signed a replacement record with the seed's literal public IPv4 address.
+- A restart with a new table store changed the seed identity and invalidated the first pinned-address attempt. The corrected restart reused the original state directories. The seed log matched the pinned node identity.
+
+### Seven-host readiness
+
+Each attempt used an EC2 publisher and a Mac attachment diagnostic with fresh probe state. Both used the 120 s Veilid readiness deadline. `AttachedFull` appeared in both probe logs. Both probes timed out before `public_ready` in all three attempts.
+
+| Configuration | Mac peers at timeout | EC2 peers at timeout | Observation |
+|---|---:|---:|---|
+| One pinned bootstrap record | 1 | 1 | The four supporting servers ran. Each probe reported one peer. |
+| Five pinned bootstrap records, automatic address confirmation | 5 | 5 | The five server logs remained at `NeedsBootstrap` outbound and `NeedsDialInfoConfirmation` inbound in the sampled window. |
+| Five pinned bootstrap records, static server addresses | 5 | 5 | The five server logs showed `NeedsRelays` inbound and `NeedsBootstrap` outbound. The probes retained automatic address confirmation. |
+
+**The private bootstrap transport passed. The tested topology is no-go at the readiness gate.** The publisher stopped at readiness. DHT publication, watches, private-route calls, recovery, and address exposure along routes remain unmeasured on the private network.
+
+### Local verification
+
+- The Veilid probe passed `cargo fmt --check`, `cargo build --locked --offline --all-targets`, and `cargo clippy --locked --offline --all-targets -- -D warnings`. `cargo test --locked --offline --all-targets` passed five tests.
+- The root workspace passed formatting, 12 locked offline tests, and all-targets Clippy. `python3 scripts/iroh-recovery-test.py` passed the mock lifecycle checks.
+- CloudFormation `validate-template` and the mocked EC2 launch checks passed. The live security groups matched the per-peer `/32` rules on all six hosts.
+
+### Next action
+
+Inspect relay eligibility and published signed peer information on a topology with reachable relay candidates. Then rerun the keyed readiness gate before the application baseline. Compare call delivery with the public network only after both endpoints can publish and use private routes.
+
 ## Veilid reply trace · December 11, 2026
 
 Phase 0 transport checks are on `origin/main` at `bb3118a`. The follow-up trace adds synthetic call IDs to the Veilid probe. The IDs connect reader outcomes, publisher callbacks, local reply submissions, queue drops, and route releases.
@@ -321,6 +359,6 @@ The first sample includes instance startup and staging. The balance stayed below
 
 ## Open Phase 0 actions
 
-1. Trace Veilid call and reply delivery across endpoints before another baseline series. Repeat the route self-test on the intended hosts.
+1. Resolve the keyed Veilid readiness gate. Repeat the route self-test on the intended hosts before a baseline series.
 2. Measure address exposure to relay operators and Veilid route hops for the intended policies. If a policy requires relay-only transfer, enforce it across reconnects.
 3. Check release packaging and dependency readiness before selecting packages for Phase 1.
