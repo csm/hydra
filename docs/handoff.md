@@ -2,13 +2,21 @@
 
 Updated December 12, 2026.
 
-Hydra selected Iroh for control messages and artifact transfer. Phase 0 passed the control-plane and artifact recovery gates on the tested Mac–EC2 topology. The signed protocol, filesystem artifact cache, coordinator, and worker already run locally. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
+**Phase 0 is complete.** Hydra selected Iroh for control messages and artifact transfer. Phase 0 passed the control-plane and artifact recovery gates on the tested Mac–EC2 topology. The project owner chose the license, the distribution format, and the operator policy on December 12, 2026. The signed protocol, filesystem artifact cache, coordinator, and worker already run locally. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
 
 ## Next work
 
-1. Build the distributed Phase 1 network adapter in `crates/` around signed project records, request/reply, gossip, and replaceable address lookup. Verify that workers on separate machines can discover a project, obtain tasks, submit verified artifacts, and retry interrupted work. [Phase 1 run guide](phase-1.md) · [Design](../DESIGN.md)
-2. Define operator logging and retention before enrolling real participants. Use the measured self-hosted exposure as the deployment baseline. Public n0 relay log retention is still unverified. [Operator measurements](handoff-history.md#iroh-separate-network-privacy-and-relay-only-recovery--december-12-2026)
-3. Choose the repository license and distribution format. Prepare notices and license texts for the packages and features that ship. [Packaging review](handoff-history.md#dependency-and-package-review--december-12-2026)
+1. Build the distributed Phase 1 network adapter in `crates/` around signed project records, request/reply, gossip, and replaceable address lookup. Verify that workers on separate machines can discover a project, obtain tasks, submit verified artifacts, and retry interrupted work. Include the probe follow-ups: bound `Endpoint::close`, reuse connections for calls, and persist replay state. [Phase 1 run guide](phase-1.md) · [Design](../DESIGN.md)
+2. Run participant traffic only through self-hosted relay and lookup services that follow the [operator policy](operator-policy.md). Verify n0 public-service retention before recommending those services for participants.
+3. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
+
+## Phase 0 close-out · December 12, 2026
+
+- **License.** MIT OR Apache-2.0 covers the code, the protocol specification, and the documentation. The repository now has `LICENSE-MIT`, `LICENSE-APACHE`, and a README. Every manifest, including the spikes, declares the license expression. Inbound contributions use the same license, with no CLA or DCO.
+- **Distribution.** Phase 1 ships as source from tagged Git commits. The root and workspace crates set `publish = false`, so the path-only dependencies are not a blocker. No notices bundle is needed until Hydra ships binaries. [Distribution and notices](distribution.md)
+- **Operator policy.** The approved policy limits identifying relay and lookup logs to 7 days and raw experiment evidence to 30 days after results are recorded. It keeps trace logging off outside declared diagnostic windows, requires Mainline to be off on lookup servers, and keeps n0 public services to synthetic controls only. [Operator policy](operator-policy.md)
+
+[Close-out checks](handoff-history.md#phase-0-close-out--december-12-2026)
 
 ## Iroh separate-network privacy and relay-only recovery · December 12, 2026
 
@@ -28,7 +36,7 @@ Two local workers completed distinct tasks, and the coordinator demonstrated sta
 
 ## Dependency and package review
 
-The transfer graph includes MPL-2.0 `attohttpc` 0.30.1 and reaches a declared Rust 1.95 minimum. Path-only workspace dependencies block building the package archive, and package listing now excludes machine-local Markdown files. [Dependency and packaging details](handoff-history.md#dependency-and-package-review--december-12-2026)
+The transfer graph includes MPL-2.0 `attohttpc` 0.30.1 and reaches a declared Rust 1.95 minimum. Package listing excludes machine-local Markdown files. [Dependency and packaging details](handoff-history.md#dependency-and-package-review--december-12-2026)
 
 The workspace and both Iroh probes passed formatting, locked offline builds and tests, and all-targets Clippy. The recovery harness passed Python compilation and mock checks for forwarding the relay policy and CA and rejecting direct-path evidence. [Verification commands](handoff-history.md#verification-and-next-action)
 

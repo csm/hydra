@@ -2,6 +2,19 @@
 
 See the [current handoff](handoff.md) for project status and next steps. Entries here record the results and follow-up plans at the time of each run.
 
+## Phase 0 close-out · December 12, 2026
+
+The project owner chose MIT OR Apache-2.0 for the code, specification, and documentation, and chose source from tagged Git commits as the Phase 1 distribution format. The owner also approved the [operator logging and retention policy](operator-policy.md). That policy sets a 7-day limit for identifying service logs and a 30-day limit for raw evidence. The repository gained `LICENSE-MIT`, `LICENSE-APACHE`, `README.md`, [distribution.md](distribution.md), and license fields in every manifest. The root and workspace crates set `publish = false`. The Apache-2.0 text matches the copy in the `anyhow` 1.0.105 and `serde` 1.0.230 crate sources (SHA-256 prefix `62c7a1e35f564068`).
+
+### Checks
+
+The checks ran on an arm64 Mac with macOS 26.5.2 and Rust 1.97.1.
+
+- `cargo fmt --check`, `cargo build --locked --offline`, `cargo test --locked --offline --workspace` (12 passed), and `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` passed in the root workspace.
+- `cargo build --locked --offline` passed for `spikes/iroh` and `spikes/iroh-control`. `cargo metadata` reported `MIT OR Apache-2.0` for all five packages. The lockfiles did not change.
+- `cargo package --list --locked --allow-dirty` listed `LICENSE-APACHE`, `LICENSE-MIT`, and `README.md`, excluded `*.local.md`, and produced no metadata warnings.
+- The spikes' Clippy and tests were not rerun, because only their manifest metadata changed. The archived Veilid spike was not rebuilt.
+
 ## Iroh separate-network privacy and relay-only recovery · December 12, 2026
 
 The Mac ran macOS 26.5.2 on arm64. A `t3.nano` peer with standard credits and a `t3.medium` build and service host with unlimited credits ran Ubuntu 24.04.5 LTS on x86-64 in `us-west-2`, kernel `7.0.0-1021-aws`. The Mac and peer had distinct public IPv4 egress. Rust 1.97.1 built the probes from the working tree based on `9c37ac3`. The source SHA-256 prefixes were `242f9950f0f5268a` for control and `5d25e264517bbd63` for transfer. Control used `iroh` 1.5.0 and `iroh-gossip` 0.103.0. Transfer used `iroh` 1.0.0 and `iroh-blobs` 0.105.0.

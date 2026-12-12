@@ -146,6 +146,8 @@ crates/
   cli/            # Project and worker administration
 ```
 
+The reference implementation, protocol specification and documentation are licensed under MIT OR Apache-2.0. Phase 1 is distributed as source from tagged Git commits. Prepare per-binary dependency notices before any binary release (see `docs/distribution.md`). Network service operators follow `docs/operator-policy.md`.
+
 Keep protocol types independent of networking and runtime libraries. Begin with a small number of modules or crates, extracting boundaries as implementation experience warrants. Version the wire format, specify canonical signing encodings, and use integration tests with simulated disconnections and duplicate messages. Instrument queue latency, task completion, transfer volume, cache hit rate, useful compute utilization and failure recovery.
 
 ## Development roadmap
