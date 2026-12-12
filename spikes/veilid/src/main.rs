@@ -6,8 +6,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use veilid_core::{
-    CRYPTO_KIND_VLD0, DHTSchema, PublicKey, RecordKey, Signature, Target, VeilidAPIError,
-    VeilidConfig, VeilidUpdate, api_startup,
+    CRYPTO_KIND_VLD0, DHTSchema, PublicKey, RecordKey, Signature, Target, VeilidAPI,
+    VeilidAPIError, VeilidConfig, VeilidUpdate, api_startup,
 };
 
 // Do not print arbitrary API error strings: they can contain route or network identifiers.
@@ -168,6 +168,140 @@ fn parse_payload(data: &[u8]) -> Result<Payload, &'static str> {
     Ok(p)
 }
 
+// Summaries of `debug entries` and `debug dialinfo` output. Raw debug text can
+// contain node identifiers and socket addresses, so stdout only reports counts.
+// Full text goes to a mode-0600 file inside the private storage directory.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EntrySummary {
+    header_total: usize,
+    parsed: usize,
+    relay_selected: usize,
+    relay_eligible: usize,
+    relaying_for_us: usize,
+    relay_capable: usize,
+    states: Vec<(String, usize)>,
+}
+
+// Bracket groups of one entry line, in order: state, relay tag, capabilities.
+fn bracket_groups(line: &str) -> Vec<&str> {
+    let mut groups = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find(']') {
+            groups.push(&after[..close]);
+            rest = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+    groups
+}
+
+fn summarize_entries(output: &str) -> EntrySummary {
+    let mut summary = EntrySummary::default();
+    for line in output.lines() {
+        let trimmed = line.trim_start();
+        if let Some(count) = trimmed.strip_prefix("Entries:") {
+            summary.header_total = count.trim().parse().unwrap_or(0);
+            continue;
+        }
+        // Per-state histogram lines look like `  Reliable: 12 (30.0%)`.
+        if line.starts_with("  ")
+            && !line.starts_with("   ")
+            && trimmed.contains(": ")
+            && trimmed.ends_with("%)")
+        {
+            let mut parts = trimmed.rsplitn(2, " (");
+            let pair = parts.next();
+            let name = parts.next();
+            if let (Some(name), Some(_)) = (name, pair)
+                && let Some((name, count)) = name.split_once(": ")
+                && let Ok(count) = count.trim().parse()
+            {
+                summary.states.push((name.to_string(), count));
+            }
+        }
+        // Entry lines start with four spaces: `<node-id> [state][tag] ... [caps]`.
+        if !line.starts_with("    ") {
+            continue;
+        }
+        let groups = bracket_groups(trimmed);
+        if groups.len() < 3 {
+            continue;
+        }
+        let tag: Vec<char> = groups[1].chars().collect();
+        if tag.len() != 2 {
+            continue;
+        }
+        summary.parsed += 1;
+        if tag[0] == 'R' {
+            summary.relay_selected += 1;
+        } else if tag[0] == 'r' {
+            summary.relay_eligible += 1;
+        }
+        if tag[1] == '>' {
+            summary.relaying_for_us += 1;
+        }
+        if groups[groups.len() - 1].split(',').any(|c| c == "RLAY") {
+            summary.relay_capable += 1;
+        }
+    }
+    summary
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DialInfoSummary {
+    // (routing domain, published dial details, listed relays)
+    domains: Vec<(String, usize, usize)>,
+}
+
+fn summarize_dialinfo(output: &str) -> DialInfoSummary {
+    let mut summary = DialInfoSummary::default();
+    let mut in_details = false;
+    let mut in_relays = false;
+    for line in output.lines() {
+        if !line.starts_with(|c: char| c.is_whitespace()) && line.ends_with(':') {
+            let domain = line.trim_end_matches(':');
+            if !domain.is_empty() && !domain.contains(' ') {
+                summary.domains.push((domain.to_string(), 0, 0));
+            }
+            in_details = false;
+            in_relays = false;
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed == "Dial Info Details:" {
+            in_details = true;
+            in_relays = false;
+            continue;
+        }
+        if trimmed == "Routing Domain Relays:" {
+            in_details = false;
+            in_relays = true;
+            continue;
+        }
+        if trimmed == "Routing Domain Details:" || trimmed.starts_with("Routing Domain State:") {
+            in_details = false;
+            in_relays = false;
+            continue;
+        }
+        // Numbered items are `{:>2}: ...`, indented by the section formatter.
+        let numbered = trimmed
+            .split_once(':')
+            .map(|(n, _)| n.trim().chars().all(|c| c.is_ascii_digit()) && !n.trim().is_empty())
+            .unwrap_or(false);
+        if numbered && let Some(entry) = summary.domains.last_mut() {
+            if in_details {
+                entry.1 += 1;
+            } else if in_relays {
+                entry.2 += 1;
+            }
+        }
+    }
+    summary
+}
+
 fn call_token(message: &[u8]) -> Option<&str> {
     if message.len() > 128 {
         return None;
@@ -190,6 +324,70 @@ fn event(message: &str) {
     println!("{} {message}", timestamp());
 }
 
+// Runs after the readiness gate. Collects relay eligibility and published peer
+// information through the Veilid debug interface. Raw output may contain node
+// identifiers and socket addresses, so it is written to a mode-0600 file in the
+// private storage directory and only counts reach stdout.
+async fn run_inspect(api: &VeilidAPI, storage: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    let mut raw = String::new();
+    let mut entries_summary = EntrySummary::default();
+    let mut dialinfo_summary = DialInfoSummary::default();
+    let mut peerinfo_bytes = 0usize;
+    let mut nodeinfo_bytes = 0usize;
+    for command in ["entries", "dialinfo", "peerinfo", "nodeinfo"] {
+        let start = Instant::now();
+        match api.debug(command.to_string()).await {
+            Ok(text) => {
+                event(&format!(
+                    "inspect {command} bytes={} elapsed_ms={}",
+                    text.len(),
+                    start.elapsed().as_millis()
+                ));
+                if command == "entries" {
+                    entries_summary = summarize_entries(&text);
+                } else if command == "dialinfo" {
+                    dialinfo_summary = summarize_dialinfo(&text);
+                } else if command == "peerinfo" {
+                    peerinfo_bytes = text.len();
+                } else {
+                    nodeinfo_bytes = text.len();
+                }
+                raw.push_str(&format!("=== {command} ===\n{text}\n"));
+            }
+            Err(e) => event(&format!(
+                "inspect {command} error_kind={} elapsed_ms={}",
+                error_kind(&e),
+                start.elapsed().as_millis()
+            )),
+        }
+    }
+    let path = storage.join(format!("inspect-raw-{}.txt", timestamp()));
+    std::fs::write(&path, raw)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    event(&format!(
+        "inspect entries header_total={} parsed={} relay_selected={} relay_eligible={} relaying_for_us={} relay_capable={}",
+        entries_summary.header_total,
+        entries_summary.parsed,
+        entries_summary.relay_selected,
+        entries_summary.relay_eligible,
+        entries_summary.relaying_for_us,
+        entries_summary.relay_capable
+    ));
+    for (state, count) in &entries_summary.states {
+        event(&format!("inspect entry_state state={state} count={count}"));
+    }
+    for (domain, details, relays) in &dialinfo_summary.domains {
+        event(&format!(
+            "inspect dialinfo domain={domain} details={details} relays={relays}"
+        ));
+    }
+    event(&format!(
+        "inspect peerinfo_bytes={peerinfo_bytes} nodeinfo_bytes={nodeinfo_bytes} raw_file_stored=true"
+    ));
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -200,13 +398,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
             args.len()
         };
     if positional_len < 3
-        || (args[1] != "publish" && args[1] != "watch" && args[1] != "attach")
+        || (args[1] != "publish"
+            && args[1] != "watch"
+            && args[1] != "attach"
+            && args[1] != "inspect")
         || (args[1] == "watch" && positional_len != 4)
-        || ((args[1] == "publish" || args[1] == "attach") && positional_len != 3)
+        || ((args[1] == "publish" || args[1] == "attach" || args[1] == "inspect")
+            && positional_len != 3)
         || (args[1] == "attach" && positional_len == args.len())
     {
         eprintln!(
-            "Usage: hydra-veilid-spike publish STORAGE_DIR [--private-config PATH] | watch STORAGE_DIR RECORD_KEY [--private-config PATH] | attach STORAGE_DIR --private-config PATH"
+            "Usage: hydra-veilid-spike publish STORAGE_DIR [--private-config PATH] | watch STORAGE_DIR RECORD_KEY [--private-config PATH] | attach STORAGE_DIR --private-config PATH | inspect STORAGE_DIR [--private-config PATH]"
         );
         std::process::exit(2);
     }
@@ -332,6 +534,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             tokio::signal::ctrl_c().await?;
             return Ok(());
         }
+        if args[1] == "inspect" {
+            return run_inspect(&api, &storage).await;
+        }
         let rc = api.routing_context()?;
         if args[1] == "publish" {
             event("private_route_create started");
@@ -439,6 +644,36 @@ mod tests {
         assert!(public_socket("127.0.0.1:5150").is_err());
         assert!(public_socket("8.8.8.8:0").is_err());
         assert!(public_socket("8.8.8.8:5150").is_ok());
+    }
+
+    #[test]
+    fn inspect_summaries_count_relay_signals_without_identifiers() {
+        let entries = "Entries: 3\n  PublicInternet: summary\n   Live:\nVLD0 Bucket #0:\n    VLD0:AAA [Reliable][R-] 1ms [APPM,RLAY] lastq@1s seen@2s\n    VLD0:BBB [Unreliable][r>] 2ms [APPM] lastq@3s seen@4s\n    VLD0:CCC [Unreliable][--] ??? [APPM] lastq@??? seen@???\nVLD0 Filtered Total: 3\n  Reliable: 1 (33.3%)\n  Unreliable: 2 (66.7%)\n";
+        let summary = summarize_entries(entries);
+        assert_eq!(summary.header_total, 3);
+        assert_eq!(summary.parsed, 3);
+        assert_eq!(summary.relay_selected, 1);
+        assert_eq!(summary.relay_eligible, 1);
+        assert_eq!(summary.relaying_for_us, 1);
+        assert_eq!(summary.relay_capable, 1);
+        assert_eq!(
+            summary.states,
+            vec![("Reliable".to_string(), 1), ("Unreliable".to_string(), 2)]
+        );
+        // Malformed entry lines are skipped, never counted.
+        let bad = "Entries: 1\n    VLD0:DDD [Reliable] no-tag-here\n";
+        assert_eq!(summarize_entries(bad).parsed, 0);
+
+        let dialinfo = "PublicInternet:\n--------------------------------\n  Dial Info Details:\n     0: first detail\n     1: second detail\n  Routing Domain State:\n    some state\n  Routing Domain Relays:\n     0: a relay\n  Routing Domain Details:\n    None\nLocalNetwork:\n--------------------------------\n  Dial Info Details:\n  Routing Domain Relays:\n  Routing Domain Details:\n    None\n";
+        assert_eq!(
+            summarize_dialinfo(dialinfo),
+            DialInfoSummary {
+                domains: vec![
+                    ("PublicInternet".to_string(), 2, 1),
+                    ("LocalNetwork".to_string(), 0, 0),
+                ],
+            }
+        );
     }
 
     #[test]

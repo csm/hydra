@@ -1,5 +1,39 @@
 # Hydra handoff
 
+## Keyed Veilid readiness rerun · December 11, 2026
+
+Six EC2 hosts in `us-west-2` plus the Mac formed a keyed private network: one seed, four supporting servers (`t3.nano`), and one builder/probe host (`t3.small`). All hosts ran Ubuntu 24.04.5 LTS on x86-64 (kernel `7.0.0-1021-aws`); the Mac ran macOS 26.5.2 on arm64. All EC2 hosts had distinct public IPv4 addresses with static dial configuration and TCP/UDP port 5150 open between every pair. All servers ran `veilid-server` 0.5.8 from the stable `packages.veilid.net` APT repository. The seed served direct bootstrap with one pinned record. Peer and probe configurations listed the seed dial URLs plus the pinned keys and records, per the updated [private procedure](../spikes/veilid/README.md#inspect-relay-eligibility-and-published-peer-information). The Mac probe was the locked build from the inspect run. A Linux probe build on the builder host failed: the linker was OOM-killed (`signal 9`) on the 2 GiB `t3.small` while linking `veilid-core` in debug profile. Future Linux builds need swap space or a larger host. All runs used synthetic data only.
+
+**The keyed readiness gate failed on every host (no-go with mechanism).** The seed attached and served direct bootstrap. Packet capture on the seed showed sustained bidirectional envelope exchanges with all four peers (279-byte requests, 223-byte replies, about one per second per peer). The Mac reached `AttachedFull` but timed out the 120 s readiness gate with one observed peer and `public_ready=false`. Each server logged `Waiting for bootstrap...` and `No external bootstrap peers` indefinitely. The application baseline (`publish`/`watch`) was not attempted: no endpoint passed the gate, and the December runs already showed publishers stopping at readiness.
+
+The traces identify a cold-start deadlock in stock 0.5.8, not a transport fault:
+
+1. Dial-info confirmation is never attempted without at least two live connectivity-capable routing entries per crypto kind (`MIN_EXTERNAL_INFO_VALIDATIONS`). The seed held zero entries despite hundreds of inbound envelope exchanges; inbound traffic does not create routing entries.
+2. Entries gain connectivity capabilities only through validated signed peer information.
+3. Signed peer information requires some node to have published it, which requires confirmed dial info (step 1).
+4. The seed's direct-bootstrap answers carried the pinned record but zero peers, and `find_node` answers were empty, so no signed information ever entered the network.
+5. Pinned records alone supply unsigned peer information, which the gate rejects.
+
+This explains all four December private-network attempts from a single cause. A fully isolated keyed network cannot cold-start on stock 0.5.8: the first published peer information has nowhere to come from. Veilid's own bootstrap tests anchor the first node on public DNS before exercising the direct-bootstrap path.
+
+### Next action
+
+The keyed readiness gate is resolved as **no-go with mechanism**; open action 1 is closed. The control-plane choice is now the decision: patch or configure around the confirmation gate, bridge the first node through another network, or drop Veilid for the private control plane. That changes the project direction, so it needs an explicit decision before further transport work. Remaining Veilid evidence (relay counts, address exposure, recovery) stays unmeasured until some endpoint can publish.
+
+### Teardown
+
+Done: all six stacks (`phase0-keyed-build`, `phase0-keyed-seed`, `phase0-keyed-s1`–`s4`) deleted; CloudFormation lists no keyed stacks and no keyed instances remain. Approximate usage was six hosts for under two hours (five `t3.nano`, one `t3.small`). Three running instances from a separate `phase0-relay-*-r8` run were found during verification; the user later asked for them to be terminated, and all three stacks were deleted with nothing remaining. The local network password, private configs, bootstrap record, and raw logs stayed in `/tmp/hydra-keyed-net` (mode `0700`, files `0600`); the Mac probe state directories were removed.
+
+## Veilid inspect probe · December 11, 2026
+
+The Veilid probe gained an `inspect` subcommand for the open readiness-gate action. It attaches, waits up to 120 s for readiness, then queries the Veilid debug interface for routing-table entries, dial information, published peer information, and node information. Raw debug text can hold node identifiers and socket addresses, so it goes to a mode-`0600` file in the private storage directory. Stdout reports only sanitized counts: entry totals with relay-selected (`R`), relay-eligible (`r`), relaying-for-us (`>`), and `RLAY`-capable tallies plus per-state counts, and per-domain dial-detail and relay counts. The procedure is in [spikes/veilid/README.md](../spikes/veilid/README.md#inspect-relay-eligibility-and-published-peer-information).
+
+Local verification ran on macOS 26.5.2 on arm64 with Rust 1.97.1 and `veilid-core` 0.5.8. `cargo fmt --check`, `cargo build --locked --offline`, `cargo test --locked --offline`, and `cargo clippy --locked --offline --all-targets -- -D warnings` passed with five tests. A live single-host public-network run attached in about 5 s with 42 peers. It parsed 90 of 90 entries: 1 relay-selected, 26 relay-eligible, 0 relaying for this node, 87 relay-capable. Entry states were 60 `init` and 30 `urel`. Dial information showed 39 details with 3 relays on PublicInternet and 18 details with 0 relays on LocalNetwork. A count-only check of the `0600` raw file matched the reported tallies. The temporary state directory was removed.
+
+### Next action
+
+Approve and run the keyed-network rerun: one `inspect` per host on a topology with reachable relay candidates, then the application baseline (`publish`/`watch`) on the same hosts. Compare call delivery with the public network only after both endpoints publish peer information and hold relays. EC2 time and cost need user approval before launch.
+
 ## Private Veilid server spike · December 11, 2026
 
 The [private probe procedure](../spikes/veilid/README.md#run-a-private-veilid-network) uses a shared network password with signed inline bootstrap records. The private configuration clears the public bootstrap list. The probe uses TCP and UDP with UPnP disabled. The servers and probes use Veilid 0.5.8 and the existing private-route and DHT defaults.

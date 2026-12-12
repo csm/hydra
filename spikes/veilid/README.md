@@ -116,6 +116,25 @@ state_dir=$(mktemp -d "${TMPDIR:-/tmp}/hydra-veilid-private.XXXXXX")
 
 The `attach` command waits up to 120 seconds for Veilid readiness. At readiness or timeout, it reports the number of peers visible to the probe. Press Ctrl-C after the readiness check. Use fresh state for each publisher and reader. Append `--private-config private.json` to the `publish` and `watch` commands.
 
+### Inspect relay eligibility and published peer information
+
+After the readiness gate, run `inspect` on each probe host. The `--private-config` flag is optional, so the same command works on the public network and on a keyed private network.
+
+```sh
+state_dir=$(mktemp -d "${TMPDIR:-/tmp}/hydra-veilid-inspect.XXXXXX")
+./target/debug/hydra-veilid-spike inspect "$state_dir" [--private-config private.json]
+```
+
+List each server's dial URL in the `bootstrap` array of every probe and peer configuration (for example `tcp://SEED_PUBLIC_IPV4:5150` and `udp://SEED_PUBLIC_IPV4:5150`), in addition to `bootstrap_keys` and `bootstrap_records`. Without a dial URL the node never performs a direct bootstrap fetch, so it never receives the served records and peer list. The records alone only supply unsigned peer information, which the readiness gate does not accept.
+
+`inspect` attaches, waits up to 120 seconds for readiness, then queries the Veilid debug interface for routing-table entries, dial information, published peer information, and node information. Raw debug text can contain node identifiers and socket addresses, so it is written to a mode-`0600` file inside the private storage directory. Stdout reports only sanitized counts:
+
+- `inspect entries` with `header_total`, `parsed`, `relay_selected` (tag `R`), `relay_eligible` (tag `r`), `relaying_for_us` (tag `>`), and `relay_capable` (`RLAY` capability), plus per-state entry counts.
+- `inspect dialinfo` with per-routing-domain dial-detail and relay counts. A zero relay count on a domain means the probe has no relay assigned there.
+- `inspect peerinfo_bytes` and `nodeinfo_bytes` confirm the published peer information and node snapshot were captured to the raw file. Read the raw file on the host to check the signed peer information; do not copy addresses or node identifiers into shared evidence.
+
+Record the counts for every host before comparing call delivery across topologies. A private network with no relay-eligible peers cannot support nodes that need relayed routes; add peers with distinct reachable addresses and rerun `inspect` before the application baseline.
+
 On the private network, `public_ready` names the Veilid routing domain. The private probe uses the supplied bootstrap records and keys over TCP and UDP. It disables UPnP. Keep passwords, state, and raw logs private. Delete the temporary hosts after the run.
 
 ## Read the measurements
