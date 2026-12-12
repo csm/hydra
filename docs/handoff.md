@@ -6,10 +6,42 @@ Updated December 12, 2026.
 
 ## Next work
 
-1. Measure Phase 1 execution, bulk input throughput, and failure recovery across separate uplinks, including a link cut during a bulk transfer that resumes from retained bytes. This needs a host on a separate uplink, such as an EC2 instance, and the self-hosted relay and lookup services. [Phase 1 run guide](phase-1.md) · [Design](../DESIGN.md)
+1. Repeat the separate-uplink link-cut series with an automated harness that always restores the route, so a long outage tests recovery without a manual restart. Run a polling worker without `--once` for an outage longer than the worker's in-process retry budget of about 2 minutes, and include a second worker host to test lease expiry and reassignment across networks. [Results](#phase-1-separate-uplink-execution--december-12-2026) · [Cross-build guide](cross-build.md)
 2. Add bulk upload for large result outputs. Outputs still travel inline in the signed submission, which is limited to the 1 MiB RPC request size.
 3. Run participant traffic only through self-hosted relay and lookup services that follow the [operator policy](operator-policy.md). Verify n0 public-service retention before recommending those services for participants.
 4. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
+
+## Phase 1 separate-uplink execution · December 12, 2026
+
+**Remote execution, bulk input, and link-cut recovery passed between separate uplinks.** All 8 tasks were accepted with verified signed outputs. Two link cuts resumed from retained bytes without downloading them again.
+
+**Setup.**
+- **Coordinator:** the arm64 maintainer Mac (macOS 26.5.2, Rust 1.97.1, release build of `021becf`) on its home uplink.
+- **Worker:** a `t4g.nano` on its own public IPv4 in `us-west-2`, running Ubuntu 24.04.5 LTS, kernel `7.0.0-1021-aws`, 2 vCPU and 406 MiB of memory.
+- **Services:** a second `t4g.nano` ran `iroh-relay` 1.7.0 on HTTPS 443 with QUIC address discovery on UDP 7842, and `iroh-dns-server` 1.5.0 on HTTPS 8443. Both used a private CA certificate for the host's IP. Mainline was off, DNS stayed on loopback, and the services ran at the default log level. Their security group allowed those ports only from the Mac and worker `/32` addresses.
+- **Builds:** the hosts ran static musl binaries from `scripts/cross-build`, with `hydra` SHA-256 prefix `af97bc8c6706e3d4`. `cross-build push` copied them and verified the hashes on both hosts.
+- **Workload:** synthetic 128 MiB random inputs with the `Blake3` recipe and a 900 s lease.
+
+**Relay-only baselines (3 tasks).** Each worker run fetched the catalog, claimed a task, downloaded and verified the input, and submitted a result. The runs took 5.10, 4.67, and 10.47 s, which is about 210, 230, and 103 Mbit/s of payload including process start. The worker interface received about 153 MB for each 134 MB input. After the first run, the relay counters showed 138 MB relayed in each direction. So the bulk data used the relay path.
+
+**Process interruption.** A run stopped by `--interrupt-input-after 64 MiB` retained 67,153,432 bytes. The next run printed `resuming input … at offset 67153432`, received 75.8 MB, and its result was accepted after 18.5 s.
+
+**45 s link cut.** A blackhole route to the services host was added after 33,568,622 bytes were staged and removed 45.0 s later. SSH from the Mac stayed up. The bulk stream hit its 30 s idle timeout, and the first in-process retry resumed at 34,424,900 bytes. The result was verified 19.5 s after restoration in the same process. The run received 153.3 MB in total, so no retained bytes were downloaded again.
+
+**Long link cut.** The cut started after 33,572,879 bytes. The planned outage was 150 s, but the test harness failed. It read the interface from the route to the cut host, and the blackhole route left that lookup empty. The controller crashed and its restore thread stopped. The route was removed manually after 134.0 s. During the outage the worker process used all 3 retries: one idle timeout, then two 30 s open timeouts. It exited after 126.0 s with 34,719,681 bytes retained. A second process failed because the address lookup could not be reached. A third run, started manually 10.6 s after restoration, resumed at 34,719,681 bytes. Its result was verified 19.3 s after restoration. **This trial shows process-level resume, not unattended recovery.**
+
+**Direct path.** With `--path-policy any` on both peers, under a second project with 2 tasks, the runs took 4.84 and 4.81 s. The relay forwarded only 418,779 bytes in total, so the data used a hole-punched direct path. The similar throughput suggests that the Mac uplink limited both policies.
+
+**Operator view.** Over the session, the relay accepted 13 connections and sent 830,353,685 bytes. The lookup service recorded 4 pkarr publications and 14 successful HTTP requests. The one HTTP error was a manual probe.
+
+**Teardown.** Both coordinators and both services were stopped. `./scripts/ec2-test --name p1svc down` and `--name p1worker down` reported both stacks absent. AWS listed no running Hydra instances, and both security groups were gone. Both coordinator processes exited with empty stderr. Their wrapper shells reported status 1 because they also received the SIGINT. Raw evidence, the CA, and the per-run keys stayed in the session scratchpad and are not in the repository.
+
+## Cross-built Linux binaries for EC2 · December 12, 2026
+
+- `scripts/cross-build build` uses `cargo-zigbuild` 0.24.1 and zig 0.11.0 on the Mac to build static musl binaries for `amd64` and `arm64`. It builds `hydra` with the `network` feature, `iroh-relay` 1.7.0, and `iroh-dns-server` 1.5.0. The service crates come from the local Cargo registry cache. The script checks them against pinned SHA-256 values and the registry index. Each `target/dist/<arch>/manifest.json` records binary hashes, the Git commit and dirty flag, and the tool versions. [Cross-build guide](cross-build.md)
+- `scripts/cross-build check` runs the cross-built `local_execution` and `remote_execution` tests and the service `--help` commands in a Linux container with no network. `push` copies a dist directory to an `ec2-test` host and verifies it with `sha256sum -c`. It has since worked against two `t4g.nano` hosts.
+- `ec2-test` accepts `HYDRA_EC2_ARCH=arm64` with `t4g` sizes and the Ubuntu Server Minimal 24.04 arm64 AMI. The default stays `amd64` with `t3.nano`. A family that does not match the architecture is rejected. Parameter checks ran against a mocked AWS call. No AWS resources were created.
+- The arm64 maintainer Mac used macOS 26.5.2, Rust 1.97.1, and Colima Docker 24.0.9. An offline `build` for both architectures took about 82 s. The `arm64` check passed natively in a Debian 13 `python:3.13-slim` container, with 1 local and 3 remote execution tests. The `amd64` check passed under emulation in about 6 s.
 
 ## Phase 1 resumable bulk input · December 12, 2026
 

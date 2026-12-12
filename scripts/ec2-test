@@ -18,6 +18,16 @@ STACK_TAGS = {"Project": "hydra", "Purpose": "phase0-separated-host-test"}
 AWS_CREDENTIALS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
 
 
+AMI_PARAMETERS = {
+    "amd64": "/aws/service/canonical/ubuntu/server-minimal/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
+    "arm64": "/aws/service/canonical/ubuntu/server-minimal/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id",
+}
+INSTANCE_TYPES = {
+    "amd64": (r"t3a?\.(nano|micro|small|medium|large|xlarge|2xlarge)", "t3.nano", "an x86 T3 or T3a"),
+    "arm64": (r"t4g\.(nano|micro|small|medium|large|xlarge|2xlarge)", "t4g.nano", "an Arm T4g"),
+}
+
+
 class WorkflowError(Exception):
     """A test host action could not complete."""
 
@@ -44,6 +54,18 @@ def load_settings():
             value = value[1:-1]
         settings[key] = value
     return settings
+
+
+def select_platform(arch, instance_type):
+    """Return (arch, instance type, AMI parameter path) after checking that they agree."""
+    arch = arch or "amd64"
+    if arch not in INSTANCE_TYPES:
+        raise WorkflowError("Set HYDRA_EC2_ARCH to amd64 or arm64.")
+    pattern, default, label = INSTANCE_TYPES[arch]
+    instance_type = instance_type or default
+    if not re.fullmatch(pattern, instance_type):
+        raise WorkflowError(f"Choose {label} size for HYDRA_EC2_INSTANCE_TYPE when HYDRA_EC2_ARCH is {arch}.")
+    return arch, instance_type, AMI_PARAMETERS[arch]
 
 
 class TestHost:
@@ -112,9 +134,9 @@ class TestHost:
                 peer_cidr = str(peer)
             except ValueError:
                 raise WorkflowError("Set HYDRA_EC2_VEILID_PEER_CIDR to a peer IPv4 address with /32.") from None
-        instance_type = self.setting("HYDRA_EC2_INSTANCE_TYPE", "t3.nano")
-        if not re.fullmatch(r"t3a?\.(nano|micro|small|medium|large|xlarge|2xlarge)", instance_type):
-            raise WorkflowError("Choose an x86 T3 or T3a size for HYDRA_EC2_INSTANCE_TYPE.")
+        _, instance_type, image_parameter = select_platform(
+            self.setting("HYDRA_EC2_ARCH"), self.setting("HYDRA_EC2_INSTANCE_TYPE"),
+        )
 
         subnet_id = self.setting("HYDRA_EC2_SUBNET_ID")
         selector = ["--subnet-ids", subnet_id] if subnet_id else [
@@ -132,6 +154,7 @@ class TestHost:
             "SshCidr": str(cidr),
             "VeilidPeerCidr": peer_cidr,
             "InstanceType": instance_type,
+            "ImageId": image_parameter,
         }
 
     def wait(self, action, stack_id):
@@ -188,7 +211,8 @@ class TestHost:
         self.wait("delete", stack_id)
         self.show(None)
 
-    def ssh(self, stack, remote_command):
+    def address(self, stack):
+        """Return (instance ID, public IPv4 address) of a running host."""
         if stack is None or stack["StackStatus"] != "CREATE_COMPLETE":
             raise WorkflowError("Run up and wait for the stack to finish before connecting.")
         if not os.environ.get("SSH_AUTH_SOCK"):
@@ -200,8 +224,12 @@ class TestHost:
         address = instance.get("PublicIpAddress")
         if instance["State"]["Name"] != "running" or not address:
             raise WorkflowError(f"{instance_id} must be running with a public IPv4 address.")
-        command = [
-            "ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ForwardAgent=no",
+        return instance_id, address
+
+    def ssh_options(self, instance_id):
+        """Return the `-o` options shared by ssh and scp."""
+        options = [
+            "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ForwardAgent=no",
             "-o", "IdentityFile=none", "-o", "StrictHostKeyChecking=accept-new",
             "-o", f"HostKeyAlias=hydra-ec2-{self.region}-{instance_id}",
             "-o", "ConnectTimeout=10",
@@ -213,8 +241,12 @@ class TestHost:
                 first_line = stream.readline(1024)
             if not first_line.startswith((b"ssh-", b"ecdsa-", b"sk-")):
                 raise WorkflowError("HYDRA_EC2_SSH_PUBLIC_KEY must identify an OpenSSH public key.")
-            command.extend(["-o", "IdentitiesOnly=yes", "-i", str(public_key)])
-        command.append(f"ubuntu@{address}")
+            options.extend(["-o", "IdentitiesOnly=yes", "-i", str(public_key)])
+        return options
+
+    def ssh(self, stack, remote_command):
+        instance_id, address = self.address(stack)
+        command = ["ssh", *self.ssh_options(instance_id), f"ubuntu@{address}"]
         if remote_command:
             command.append(shlex.join(remote_command))
         os.execvp(command[0], command)

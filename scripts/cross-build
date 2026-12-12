@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Cross-build static Linux binaries for Hydra test hosts on the Mac."""
+
+import argparse
+import glob
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+
+
+ROOT = Path(__file__).resolve().parent.parent
+CROSS = ROOT / "target" / "cross"
+DIST = ROOT / "target" / "dist"
+EC2_TEST = ROOT / "scripts" / "ec2-test"
+
+ARCHES = {
+    "amd64": {"triple": "x86_64-unknown-linux-musl", "machine": "x86-64", "uname": "x86_64",
+              "platform": "linux/amd64"},
+    "arm64": {"triple": "aarch64-unknown-linux-musl", "machine": "ARM aarch64", "uname": "aarch64",
+              "platform": "linux/arm64"},
+}
+
+# Pinned service crates. The SHA-256 values are the registry checksums for these versions.
+SERVICES = {
+    "iroh-relay": {
+        "version": "1.7.0",
+        "sha256": "36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa",
+        "cargo_args": ["--features", "server", "--bin", "iroh-relay"],
+    },
+    "iroh-dns-server": {
+        "version": "1.5.0",
+        "sha256": "2351644d7219ac82898baf1f09bb1e12a392b5b57bcb71c110bb625406f8354f",
+        "cargo_args": ["--bin", "iroh-dns-server"],
+    },
+}
+BINARIES = ("hydra", "iroh-relay", "iroh-dns-server")
+TEST_TARGETS = ("local_execution", "remote_execution")
+CHECK_IMAGE = "python:3.13-slim"
+REMOTE_DIR = "hydra-bin"
+
+EXIT_FAILURE = 1
+
+
+class CrossBuildError(Exception):
+    """A cross-build action could not complete."""
+
+
+def run(command, *, cwd=None, timeout=1800, capture=True, input=None):
+    """Run a command and return its stdout. Raise CrossBuildError on failure."""
+    print("+", " ".join(str(part) for part in command), flush=True)
+    try:
+        result = subprocess.run(
+            [str(part) for part in command], cwd=cwd, timeout=timeout, input=input,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+        )
+    except FileNotFoundError:
+        raise CrossBuildError(f"{command[0]} is not installed or not on PATH.") from None
+    except subprocess.TimeoutExpired:
+        raise CrossBuildError(f"{command[0]} timed out after {timeout} seconds.") from None
+    if result.returncode != 0:
+        detail = ""
+        if capture:
+            detail = " " + (result.stderr or result.stdout).decode(errors="replace")[-2000:].strip()
+        raise CrossBuildError(f"{command[0]} exited with status {result.returncode}.{detail}")
+    return result.stdout.decode(errors="replace") if capture else ""
+
+
+def tool_version(command):
+    return run(command, timeout=30).strip().splitlines()[0]
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def select_arches(value):
+    return list(ARCHES) if value == "all" else [value]
+
+
+def cargo_home():
+    return Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+
+
+def find_crate(name, version):
+    pattern = str(cargo_home() / "registry" / "cache" / "*" / f"{name}-{version}.crate")
+    matches = sorted(glob.glob(pattern))
+    return Path(matches[0]) if matches else None
+
+
+def index_checksum(name, version):
+    """Return the registry index checksum for a crate version, or None.
+
+    Cargo keeps one cache file per crate under registry/index/*/.cache/. The file holds a
+    short header, then NUL-separated entries. Each entry is a version string followed by
+    one JSON line. This reads the JSON lines and matches name and version exactly.
+    """
+    if len(name) < 4:
+        return None
+    pattern = str(cargo_home() / "registry" / "index" / "*" / ".cache" / name[:2] / name[2:4] / name)
+    for path in sorted(glob.glob(pattern)):
+        for part in Path(path).read_bytes().split(b"\0"):
+            if not part.startswith(b"{"):
+                continue
+            try:
+                entry = json.loads(part)
+            except ValueError:
+                continue
+            if entry.get("name") == name and entry.get("vers") == version and entry.get("cksum"):
+                return entry["cksum"]
+    return None
+
+
+def fetch_crate(name, version):
+    destination = CROSS / "crates" / f"{name}-{version}.crate"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://static.crates.io/crates/{name}/{name}-{version}.crate"
+    print(f"Downloading {url}", flush=True)
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, open(destination, "wb") as out:
+            shutil.copyfileobj(response, out)
+    except OSError as error:
+        raise CrossBuildError(f"Could not download {name} {version}. {error}") from None
+    return destination
+
+
+def locate_crate(name, spec, online):
+    version = spec["version"]
+    path = find_crate(name, version)
+    if path is None:
+        if not online:
+            raise CrossBuildError(
+                f"{name}-{version}.crate is not in the Cargo registry cache. "
+                "Run with --online to download it."
+            )
+        path = fetch_crate(name, version)
+    actual = sha256_file(path)
+    if actual != spec["sha256"]:
+        raise CrossBuildError(f"{path.name} SHA-256 {actual} does not match the pinned value.")
+    indexed = index_checksum(name, version)
+    if indexed is None:
+        print(f"Note: no registry index entry for {name} {version}. Used the pinned SHA-256 only.")
+    elif indexed != actual:
+        raise CrossBuildError(f"{path.name} SHA-256 {actual} does not match the registry index {indexed}.")
+    return path
+
+
+def extract_crate(crate, name, version):
+    source_root = CROSS / "src"
+    source_root.mkdir(parents=True, exist_ok=True)
+    source = source_root / f"{name}-{version}"
+    if source.exists():
+        shutil.rmtree(source)
+    with tarfile.open(crate, "r:gz") as archive:
+        prefix = f"{name}-{version}/"
+        for member in archive.getmembers():
+            if not member.name.startswith(prefix) or ".." in Path(member.name).parts:
+                raise CrossBuildError(f"{crate.name} contains an unexpected path {member.name}.")
+            if not (member.isfile() or member.isdir()):
+                raise CrossBuildError(f"{crate.name} contains a link or special file {member.name}.")
+        archive.extractall(source_root, filter="data")
+    if not (source / "Cargo.lock").is_file():
+        raise CrossBuildError(f"{name} {version} has no Cargo.lock, so --locked cannot work.")
+    # The sources sit inside the Hydra repository tree. An empty [workspace] table keeps cargo
+    # from treating them as members of the Hydra workspace. Cargo.lock stays unchanged.
+    manifest = source / "Cargo.toml"
+    manifest.write_text(manifest.read_text(encoding="utf-8") + "\n[workspace]\n", encoding="utf-8")
+    return source
+
+
+def cargo_flags(online):
+    return ["--release", "--locked"] + ([] if online else ["--offline"])
+
+
+def file_description(path, arch):
+    description = run(["file", "-b", path], timeout=30).strip()
+    info = ARCHES[arch]
+    if not description.startswith("ELF"):
+        raise CrossBuildError(f"{path} is not an ELF file: {description}")
+    if info["machine"] not in description:
+        raise CrossBuildError(f"{path} is not built for {info['machine']}: {description}")
+    if "statically linked" not in description and "static-pie linked" not in description:
+        raise CrossBuildError(f"{path} is not statically linked: {description}")
+    return description
+
+
+def git_state():
+    commit = run(["git", "-C", ROOT, "rev-parse", "HEAD"], timeout=30).strip()
+    dirty = bool(run(["git", "-C", ROOT, "status", "--porcelain"], timeout=30).strip())
+    return commit, dirty
+
+
+def toolchain_versions():
+    return {
+        "rustc": tool_version(["rustc", "--version"]),
+        "cargo-zigbuild": tool_version(["cargo-zigbuild", "--version"]),
+        "zig": tool_version(["zig", "version"]),
+    }
+
+
+def build_arch(arch, online, crates, versions):
+    info = ARCHES[arch]
+    triple = info["triple"]
+    flags = cargo_flags(online)
+    started = time.monotonic()
+    run(["cargo", "zigbuild", *flags, "--features", "network", "--target", triple], cwd=ROOT)
+    built = {"hydra": ROOT / "target" / triple / "release" / "hydra"}
+    for name, spec in SERVICES.items():
+        source = crates[name]
+        run(["cargo", "zigbuild", *flags, *spec["cargo_args"], "--target", triple,
+             "--target-dir", CROSS / "services"], cwd=source)
+        built[name] = CROSS / "services" / triple / "release" / name
+
+    out = DIST / arch
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    binaries = {}
+    for name in BINARIES:
+        if not built[name].is_file():
+            raise CrossBuildError(f"Expected build output {built[name]} is missing.")
+        staged = out / name
+        shutil.copy2(built[name], staged)
+        staged.chmod(0o755)
+        binaries[name] = {
+            "sha256": sha256_file(staged),
+            "size": staged.stat().st_size,
+            "target": triple,
+            "file": file_description(staged, arch),
+        }
+    commit, dirty = git_state()
+    manifest = {
+        "arch": arch,
+        "target": triple,
+        "binaries": binaries,
+        "crates": {name: spec["version"] for name, spec in SERVICES.items()},
+        "hydra": {"commit": commit, "dirty": dirty},
+        "toolchain": versions,
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"Built {arch} in {time.monotonic() - started:.0f} s. Output {out}", flush=True)
+    return out
+
+
+def command_build(args):
+    versions = toolchain_versions()
+    arches = select_arches(args.arch)
+    crates = {}
+    for name, spec in SERVICES.items():
+        crate = locate_crate(name, spec, args.online)
+        crates[name] = extract_crate(crate, name, spec["version"])
+    outputs = [build_arch(arch, args.online, crates, versions) for arch in arches]
+    print("\nDist directories")
+    for out in outputs:
+        print(out)
+        for name in (*BINARIES, "manifest.json"):
+            print(f"  {out / name}")
+
+
+def build_test_executables(arch, online):
+    """Build the integration tests and return {target name: executable path}."""
+    triple = ARCHES[arch]["triple"]
+    output = run(
+        ["cargo", "zigbuild", *cargo_flags(online), "--features", "network", "--tests",
+         "--message-format=json", "--target", triple],
+        cwd=ROOT,
+    )
+    found = {}
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        message = json.loads(line)
+        target = message.get("target", {})
+        if (message.get("reason") == "compiler-artifact" and message.get("executable")
+                and "test" in target.get("kind", []) and target.get("name") in TEST_TARGETS):
+            found[target["name"]] = Path(message["executable"])
+    missing = [name for name in TEST_TARGETS if name not in found]
+    if missing:
+        raise CrossBuildError(f"The build did not produce test executables for {', '.join(missing)}.")
+    return found
+
+
+def check_script(tests):
+    lines = ["set -eu", "tar -xf - -C /", "cd /tmp"]
+    for name in sorted(tests):
+        lines += [f'echo "== {name}"', f"/hydra-check/tests/{name}"]
+    for name in ("iroh-relay", "iroh-dns-server"):
+        lines += [f'echo "== {name} --help"', f"/hydra-check/bin/{name} --help | head -n 3"]
+    return "\n".join(lines)
+
+
+def docker_command(arch, script):
+    return ["docker", "run", "--rm", "-i", "--network", "none",
+            "--platform", ARCHES[arch]["platform"], CHECK_IMAGE, "sh", "-c", script]
+
+
+def check_archive(arch, tests):
+    """Return a tar stream. Tests go under /hydra-check. hydra goes at its embedded Mac path."""
+    import io
+    triple = ARCHES[arch]["triple"]
+    hydra = ROOT / "target" / triple / "release" / "hydra"
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, path in tests.items():
+            archive.add(path, arcname=f"hydra-check/tests/{name}")
+        archive.add(hydra, arcname=str(hydra).lstrip("/"))
+        for name in ("iroh-relay", "iroh-dns-server"):
+            source = DIST / arch / name
+            if not source.is_file():
+                raise CrossBuildError(f"{source} is missing. Run build first.")
+            archive.add(source, arcname=f"hydra-check/bin/{name}")
+    return stream.getvalue()
+
+
+def command_check(args):
+    for arch in select_arches(args.arch):
+        started = time.monotonic()
+        tests = build_test_executables(arch, args.online)
+        archive = check_archive(arch, tests)
+        timeout = 3600 if arch == "amd64" else 900
+        print(f"Running {arch} tests in {CHECK_IMAGE} on {ARCHES[arch]['platform']}", flush=True)
+        output = run(docker_command(arch, check_script(tests)), input=archive, timeout=timeout)
+        print(output, end="")
+        print(f"Check {arch} passed in {time.monotonic() - started:.0f} s.", flush=True)
+
+
+def load_ec2_test():
+    loader = importlib.machinery.SourceFileLoader("ec2_test", str(EC2_TEST))
+    spec = importlib.util.spec_from_loader("ec2_test", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def read_manifest(arch):
+    path = DIST / arch / "manifest.json"
+    if not path.is_file():
+        raise CrossBuildError(f"{path} is missing. Run build --arch {arch} first.")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for name in BINARIES:
+        actual = sha256_file(DIST / arch / name)
+        if actual != manifest["binaries"][name]["sha256"]:
+            raise CrossBuildError(f"{DIST / arch / name} does not match its manifest. Run build again.")
+    return manifest
+
+
+def ssh_command(options, address, remote_command):
+    return ["ssh", *options, f"ubuntu@{address}", remote_command]
+
+
+def scp_command(options, address, files):
+    return ["scp", *options, *[str(path) for path in files], f"ubuntu@{address}:{REMOTE_DIR}/"]
+
+
+def checksum_lines(manifest):
+    return "".join(f"{manifest['binaries'][name]['sha256']}  {name}\n" for name in BINARIES)
+
+
+def command_push(args):
+    if not os.environ.get("SSH_AUTH_SOCK"):
+        raise CrossBuildError("Load the Mac SSH agent environment before pushing.")
+    ec2 = load_ec2_test()
+    try:
+        host = ec2.TestHost(args.region, args.name, ec2.load_settings())
+        instance_id, address = host.address(host.stack())
+        options = host.ssh_options(instance_id)
+    except ec2.WorkflowError as error:
+        raise CrossBuildError(str(error)) from None
+
+    arch = args.arch
+    if arch == "auto":
+        machine = run(ssh_command(options, address, "uname -m"), timeout=60).strip()
+        arch = next((key for key, info in ARCHES.items() if info["uname"] == machine), None)
+        if arch is None:
+            raise CrossBuildError(f"Remote architecture {machine} is not supported.")
+        print(f"Remote architecture {machine}, using {arch}.")
+    manifest = read_manifest(arch)
+    files = [DIST / arch / name for name in (*BINARIES, "manifest.json")]
+
+    run(ssh_command(options, address, f"mkdir -p {REMOTE_DIR}"), timeout=60)
+    run(scp_command(options, address, files), timeout=600)
+    verify = f"cd {REMOTE_DIR} && chmod 755 {' '.join(BINARIES)} && sha256sum -c -"
+    print(run(ssh_command(options, address, verify), timeout=120, input=checksum_lines(manifest).encode()), end="")
+    print(f"Pushed {arch} binaries to ~/{REMOTE_DIR}/ on {address}.")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    choices = [*ARCHES, "all"]
+
+    build = actions.add_parser("build", help="build and stage hydra, iroh-relay and iroh-dns-server")
+    build.add_argument("--arch", choices=choices, default="all", help="target architecture (default all)")
+    build.add_argument("--online", action="store_true", help="allow network access to fetch crates")
+
+    check = actions.add_parser("check", help="run the cross-built tests and --help in Docker")
+    check.add_argument("--arch", choices=choices, default="all", help="target architecture (default all)")
+    check.add_argument("--online", action="store_true", help="allow network access to fetch crates")
+
+    push = actions.add_parser("push", help="copy binaries to ~/hydra-bin on an ec2-test host")
+    push.add_argument("--name", required=True, help="ec2-test host name")
+    push.add_argument("--region", default="us-west-2", help="AWS region (default us-west-2)")
+    push.add_argument("--arch", choices=["auto", *ARCHES], default="auto",
+                      help="binary architecture (default auto, detected with uname -m)")
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.action == "push":
+        if not re.fullmatch(r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+", args.region):
+            parser.error("--region must be an AWS region name")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,117}", args.name):
+            parser.error("--name must start with a letter and use up to 118 letters, digits, or hyphens")
+    handler = {"build": command_build, "check": command_check, "push": command_push}[args.action]
+    try:
+        handler(args)
+    except (CrossBuildError, OSError, KeyboardInterrupt) as error:
+        print(f"{parser.prog}: {str(error) or 'Interrupted.'}", file=sys.stderr)
+        return EXIT_FAILURE
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

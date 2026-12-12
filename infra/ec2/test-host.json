@@ -18,6 +18,7 @@
     },
     "InstanceType": { "Type": "String", "Default": "t3.nano" },
     "ImageId": {
+      "Description": "SSM parameter path for the Ubuntu AMI; scripts/ec2-test passes the amd64 or arm64 path",
       "Type": "AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>",
       "Default": "/aws/service/canonical/ubuntu/server-minimal/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
     }

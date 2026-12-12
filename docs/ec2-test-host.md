@@ -16,7 +16,8 @@ Set the Hydra settings in your shell or copy `.env.example` to `.env` in the rep
 - `HYDRA_EC2_SSH_CIDR`: the Mac's single public IPv4 address in `/32` CIDR notation.
 - Set `HYDRA_EC2_VEILID_PEER_CIDR` to one peer public IPv4 `/32` to allow inbound TCP and UDP port 5150. Leave it unset for SSH-only ingress.
 - `HYDRA_EC2_SUBNET_ID`: optional subnet ID. Without it, the script uses a subnet in the default VPC. The subnet must be public.
-- `HYDRA_EC2_INSTANCE_TYPE` selects the size. The default is `t3.nano` with 512 MiB of memory and standard CPU credits. It runs prebuilt x86 Linux probes on Ubuntu Server Minimal 24.04 LTS. If the experiment needs more memory, select the smallest adequate T3 or T3a size. [Amazon EC2 T3 specifications](https://aws.amazon.com/ec2/instance-types/t3/)
+- `HYDRA_EC2_ARCH` selects `amd64` (default) or `arm64`. The `arm64` setting uses the Ubuntu Server Minimal 24.04 arm64 AMI and needs a `t4g` size. The default size is `t3.nano` for `amd64` and `t4g.nano` for `arm64`. The script rejects an instance type that does not match the architecture.
+- `HYDRA_EC2_INSTANCE_TYPE` selects the size. The default `t3.nano` or `t4g.nano` has 512 MiB of memory and standard CPU credits. It runs prebuilt static Linux binaries on Ubuntu Server Minimal 24.04 LTS. If the experiment needs more memory, select the smallest adequate size in the same family. [Amazon EC2 T3 specifications](https://aws.amazon.com/ec2/instance-types/t3/)
 - `HYDRA_EC2_SSH_PUBLIC_KEY`: optional path to a local public key. SSH uses it to select an identity from the agent.
 
 ## Run an experiment
@@ -39,14 +40,16 @@ For a remote command, run `./scripts/ec2-test ssh uname -a`. Use the same region
 
 SSH uses the existing Mac agent with agent forwarding disabled. On first use, SSH records the host key under an alias based on the instance ID.
 
-To copy prebuilt Linux probes, stream a tar archive over the same SSH connection. Run this example from the repository root after placing both binaries in `/path/to/linux-binaries`.
+Build the Linux binaries on the Mac with `./scripts/cross-build`, then copy them with `./scripts/cross-build push --name NAME`. See [Cross-build Linux binaries](cross-build.md). EC2 hosts never compile.
+
+To copy other prebuilt Linux probes, stream a tar archive over the same SSH connection. Run this example from the repository root after placing both binaries in `/path/to/linux-binaries`.
 
 ```sh
 tar -C /path/to/linux-binaries -cf - hydra-veilid-spike hydra-iroh-spike |
   ./scripts/ec2-test ssh tar -xf -
 ```
 
-Ubuntu Server Minimal omits `iptables` and `ping`. Install `iptables` and `iputils-ping` before running a namespace recovery harness. To build Rust probes on EC2, use a `t3.medium` (4 GiB). Standard credits throttle a long build, so switch the build host to unlimited credits with `aws ec2 modify-instance-credit-specification`, and delete it after the build.
+Ubuntu Server Minimal omits `iptables` and `ping`. Install `iptables` and `iputils-ping` before running a namespace recovery harness.
 
 If you change the launch settings, run `down` for the old host before you run `up` again.
 
