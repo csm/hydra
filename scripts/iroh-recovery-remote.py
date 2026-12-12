@@ -88,7 +88,11 @@ try:
     def start(index):
         global receiver
         log = open(root / ('receiver-%d.log' % index), 'wb')
-        receiver = subprocess.Popen(['sudo', 'ip', 'netns', 'exec', ns, 'sudo', '-u', cfg['user'], cfg['probe'], '--public-network', 'receive', cfg['ticket'], str(output), str(store)], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        receiver = subprocess.Popen(
+            ['sudo', 'ip', 'netns', 'exec', ns, 'sudo', '-u', cfg['user'],
+             cfg['probe'], *cfg['network_args'], 'receive', cfg['ticket'], str(output), str(store)],
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+        )
         log.close()
         event('receiver_started', attempt=index)
 
@@ -143,6 +147,13 @@ try:
     matches = re.findall(r'\bverified_blake3=([0-9a-f]{64})(?:\s|$)', successful_log)
     if matches != [cfg['hash']]:
         raise TrialFailure('receiver did not verify the source BLAKE3')
+    if cfg['path_policy'] == 'relay-only':
+        evidence = '\n'.join(path.read_text() for path in sorted(root.glob('receiver-*.log')))
+        selected = set(re.findall(r'^receiver_selected_path=(\w+)', evidence, re.M))
+        lagged = 'path_observation=lagged' in evidence
+        event('receiver_paths', selected=sorted(selected), lagged=lagged)
+        if 'relay' not in selected or 'direct' in selected or lagged:
+            raise TrialFailure('receiver path evidence did not confirm relay-only operation')
     if time.monotonic() > deadline:
         raise TrialFailure('125 second recovery deadline exceeded during hash evidence check')
     event('success', recovery_seconds=time.monotonic()-restored, retried=retried, hash=cfg['hash'])

@@ -25,6 +25,13 @@ For a host on a separate uplink, use the [EC2 test host workflow](ec2-test-host.
 
 Use the same payload and deadlines across comparable runs. Record failed attempts and timeouts as well as successes. Use path events or network measurements to identify direct or relayed paths.
 
+## Measure operator exposure
+
+1. Run the control probe with a self-hosted lookup and relay. Use the test configuration in the [control probe README](../spikes/iroh-control/README.md#self-hosted-local-lookup) on loopback. Use restricted HTTPS listeners for a remote trial.
+2. Observe the lookup listener or its TLS-terminating proxy. Record whether the operator receives the client source socket, the endpoint ID in `PUT` and `GET` paths, and the address types in the signed packet. Query `_iroh.<z32-endpoint-id>.<origin>` for `TXT` on the self-hosted DNS listener to inspect a published record. Check the request source separately from the address fields in the packet.
+3. Run the relay with `RUST_LOG=iroh_relay=trace` on a dedicated test instance. Compare the peer socket and authenticated endpoint in the connection trace. Record packet and byte counter deltas from the metrics listener. Record timing and sizes separately from application fields.
+4. Run `any` and `relay-only` as distinct trials. In relay-only mode interrupt the path, restore it, and record fresh verified fetches or artifacts, selected path classes on both sides, and relay connections after restoration. Keep identifiers, tickets and raw traces in private evidence directories.
+
 ## Single-host smoke run
 
 1. Run the Iroh control-plane probe on one host using its README.
@@ -95,6 +102,8 @@ Run the harness from the repository root. Replace `RECOVERY` with the name of th
 The harness runs five serial trials with a synthetic 128 MiB file. Each trial uses a fresh receiver store. The receiver link goes down after its interface receives at least 8 MiB and before the receiver publishes output. The EC2 host times the outage with its monotonic clock. A separate SSH connection observes the interface during the outage.
 
 Each trial requires an outage of 20.0–20.5 seconds and a verified output within 125 seconds after link restoration. If the first receiver exits with an error, the harness can retry once in the same store before the same deadline. The default gate requires four successful trials. A cleanup failure stops the series.
+
+For relay-only trials, stage probes that support `--path-policy relay-only` and add that option to the harness command. Add `--relay-url https://relay.example` to pin both probes to a self-hosted relay. If the relay certificate uses a private CA, stage its PEM certificate on both hosts and add `--local-relay-ca /absolute/mac/ca.pem --remote-relay-ca /absolute/linux/ca.pem`. The harness passes the same policy to both hosts and to a receiver retry. Relay-only trials also require relay path evidence from both hosts and fail if either reports a direct path or lost path events.
 
 Use `summary.json` and `events.jsonl` for trial outcomes. Keep the evidence directories private because the sender log contains a ticket. Collect any required receiver logs from the EC2 evidence directory before you delete the stack. Remove peer addresses and tickets from shared evidence.
 

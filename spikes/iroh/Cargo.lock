@@ -1204,6 +1204,7 @@ dependencies = [
  "futures-lite",
  "iroh",
  "iroh-blobs",
+ "rustls-pki-types",
  "tempfile",
  "tokio",
 ]

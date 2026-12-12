@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use futures_lite::StreamExt;
 use iroh::{
     Endpoint, EndpointId, PublicKey, SecretKey, Signature,
+    address_lookup::{AddrFilter, PkarrPublisher, PkarrResolver},
     endpoint::{Connection, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
@@ -263,8 +264,10 @@ async fn main() -> Result<()> {
             .parse()?;
         builder = builder
             .clear_address_lookup()
-            .address_lookup(iroh::address_lookup::PkarrPublisher::builder(url.clone()))
-            .address_lookup(iroh::address_lookup::PkarrResolver::builder(url));
+            .address_lookup(
+                PkarrPublisher::builder(url.clone()).addr_filter(AddrFilter::relay_only()),
+            )
+            .address_lookup(PkarrResolver::builder(url));
     } else if a.pkarr_url.is_some() {
         bail!("--pkarr-url requires --lookup self-hosted");
     }

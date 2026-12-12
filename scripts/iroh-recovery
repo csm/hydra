@@ -19,11 +19,29 @@ p.add_argument('--remote-probe', required=True, help='absolute path to staged Li
 p.add_argument('--remote-dir', required=True, help='new absolute directory on EC2, owned by ubuntu')
 p.add_argument('--output', required=True, help='new private local evidence directory')
 p.add_argument('--attempts', type=int, default=5)
+p.add_argument('--path-policy', choices=('any', 'relay-only'), default='any')
+p.add_argument('--relay-url', help='pin both probes to this relay in relay-only trials')
+p.add_argument('--local-relay-ca', help='absolute path to the relay CA PEM on the Mac')
+p.add_argument('--remote-relay-ca', help='absolute path to the staged relay CA PEM on EC2')
 a = p.parse_args()
 if a.attempts < 1 or any(not Path(v).is_absolute() for v in (a.local_probe, a.remote_probe, a.remote_dir, a.output)):
     p.error('attempts must be positive and paths must be absolute')
 if not a.remote_dir.startswith('/home/ubuntu/') or '..' in Path(a.remote_dir).parts:
     p.error('remote-dir must be a new path under /home/ubuntu')
+if a.relay_url and a.path_policy != 'relay-only':
+    p.error('--relay-url requires --path-policy relay-only')
+if a.local_relay_ca or a.remote_relay_ca:
+    if not (a.relay_url and a.relay_url.startswith('https://') and a.local_relay_ca
+            and a.remote_relay_ca and Path(a.local_relay_ca).is_absolute()
+            and Path(a.remote_relay_ca).is_absolute()):
+        p.error('a private relay CA requires an HTTPS --relay-url and both absolute CA paths')
+network_args = ['--public-network']
+if a.path_policy == 'relay-only':
+    network_args += ['--path-policy', a.path_policy]
+    if a.relay_url:
+        network_args += ['--relay-url', a.relay_url]
+local_network_args = network_args + (['--relay-ca', a.local_relay_ca] if a.local_relay_ca else [])
+remote_network_args = network_args + (['--relay-ca', a.remote_relay_ca] if a.remote_relay_ca else [])
 out = Path(a.output)
 out.mkdir(mode=0o700, parents=True, exist_ok=False)
 os.chmod(out, 0o700)
@@ -41,8 +59,11 @@ for attempt in range(1, a.attempts + 1):
     trial = out / ('attempt-%d' % attempt)
     trial.mkdir(mode=0o700)
     sender_log = (trial / 'sender.log').open('w+')
-    sender = subprocess.Popen([a.local_probe, '--public-network', 'send', str(artifact), str(trial / 'store')], stdout=sender_log, stderr=subprocess.STDOUT, start_new_session=True)
-    result = {'attempt': attempt, 'success': False, 'ssh_during_outage': False}
+    sender = subprocess.Popen(
+        [a.local_probe, *local_network_args, 'send', str(artifact), str(trial / 'store')],
+        stdout=sender_log, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    result = {'attempt': attempt, 'path_policy': a.path_policy, 'success': False, 'ssh_during_outage': False}
     remote = None
     watchdog = None
     try:
@@ -63,7 +84,11 @@ for attempt in range(1, a.attempts + 1):
             raise RuntimeError('sender did not publish ticket and hash within 45 seconds')
         if digest != fixture_hash:
             raise RuntimeError('sender hash does not match independent b3sum')
-        config = dict(directory=a.remote_dir + '/attempt-%d' % attempt, probe=a.remote_probe, user='ubuntu', ticket=ticket, hash=digest)
+        config = dict(
+            directory=a.remote_dir + '/attempt-%d' % attempt, probe=a.remote_probe,
+            user='ubuntu', ticket=ticket, hash=digest, network_args=remote_network_args,
+            path_policy=a.path_policy,
+        )
         remote = subprocess.Popen(ssh + ['python3', '-u', '-c', remote_source], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=(trial / 'remote-stderr.log').open('w'), text=True, bufsize=1)
         remote.stdin.write(json.dumps(config) + '\n')
         remote.stdin.close()
@@ -92,6 +117,15 @@ for attempt in range(1, a.attempts + 1):
         result['remote_exit'] = remote.wait(timeout=15)
         result['success'] = bool(result.get('event') == 'success' and result['remote_exit'] == 0 and result['ssh_during_outage'] and any(e.get('event') == 'cleanup' and not e.get('errors') for e in events))
         result['events'] = events
+        if a.path_policy == 'relay-only':
+            sender_evidence = (trial / 'sender.log').read_text()
+            selected = set(re.findall(r'^sender_selected_path=(\w+)', sender_evidence, re.M))
+            lagged = 'path_observation=lagged' in sender_evidence
+            result['sender_paths'] = sorted(selected)
+            result['sender_paths_lagged'] = lagged
+            if result['success'] and ('relay' not in selected or 'direct' in selected or lagged):
+                result['success'] = False
+                result['error'] = 'sender path evidence did not confirm relay-only operation'
     except Exception as exc:
         result['error'] = str(exc)
     finally:
