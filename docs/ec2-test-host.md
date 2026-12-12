@@ -46,6 +46,8 @@ tar -C /path/to/linux-binaries -cf - hydra-veilid-spike hydra-iroh-spike |
   ./scripts/ec2-test ssh tar -xf -
 ```
 
+Ubuntu Server Minimal omits `iptables` and `ping`. Install `iptables` and `iputils-ping` before running a namespace recovery harness. To build Rust probes on EC2, use a `t3.medium` (4 GiB). Standard credits throttle a long build, so switch the build host to unlimited credits with `aws ec2 modify-instance-credit-specification`, and delete it after the build.
+
 If you change the launch settings, run `down` for the old host before you run `up` again.
 
 ## Network and teardown
@@ -57,6 +59,12 @@ If an EC2 peer's public address becomes available after creation, add temporary 
 ```sh
 aws --region us-west-2 ec2 authorize-security-group-ingress --group-id sg-REPLACE --protocol tcp --port 5150 --cidr PEER_IPV4/32
 aws --region us-west-2 ec2 authorize-security-group-ingress --group-id sg-REPLACE --protocol udp --port 5150 --cidr PEER_IPV4/32
+```
+
+For a self-hosted Iroh lookup server, allow HTTPS only from each participating host's `/32`:
+
+```sh
+aws --region us-west-2 ec2 authorize-security-group-ingress --group-id sg-REPLACE --protocol tcp --port 443 --cidr PEER_IPV4/32
 ```
 
 These rules last until you revoke them or delete the stack. Skip this step for the peer that you specified at creation. Record the network policy with each result because it affects exposure and direct-path measurements.

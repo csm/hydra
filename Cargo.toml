@@ -6,7 +6,7 @@ rust-version = "1.89"
 
 [workspace]
 members = ["crates/artifacts", "crates/protocol"]
-exclude = ["spikes/iroh", "spikes/veilid"]
+exclude = ["spikes/iroh", "spikes/iroh-control", "spikes/veilid"]
 resolver = "3"
 
 [dependencies]

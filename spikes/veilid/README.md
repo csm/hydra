@@ -1,5 +1,7 @@
 # Veilid control-plane probe
 
+> **Archived.** The project dropped Veilid as the control plane on December 11, 2026. A keyed private Veilid 0.5.8 network could not cold-start, and the public-network runs missed the baseline gate. The probe and procedures remain as a record. See the [handoff](../../docs/handoff.md) and the [Iroh control-plane probe](../iroh-control/README.md).
+
 The publisher writes a changing DHT record and includes a private-route descriptor. The reader opens the record with a shared key. It requests watch notifications, forces reads, and measures private-route calls.
 
 ## Run on two machines

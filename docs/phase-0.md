@@ -1,8 +1,12 @@
 # Phase 0 experiment procedure
 
-Phase 0 evaluates Veilid for control messages and Iroh for artifact transfers. Each probe measures one part of the proposed Hydra architecture.
+Phase 0 evaluates Iroh for control messages and artifact transfers. Each probe measures one part of the proposed Hydra architecture.
 
-Use the [Veilid probe README](../spikes/veilid/README.md) and [Iroh probe README](../spikes/iroh/README.md) for build, configuration, commands, and expected output. Use public or synthetic data only. Record results in [handoff.md](handoff.md).
+Use the [Iroh control-plane probe README](../spikes/iroh-control/README.md) and [Iroh transfer probe README](../spikes/iroh/README.md) for build, configuration, commands, and expected output.
+
+The [Veilid probe](../spikes/veilid/README.md) is archived. The project dropped Veilid as the control plane on December 11, 2026. Earlier results in the handoff used it.
+
+Use public or synthetic data only. Record results in [handoff.md](handoff.md).
 
 For a host on a separate uplink, use the [EC2 test host workflow](ec2-test-host.md).
 
@@ -23,7 +27,7 @@ Use the same payload and deadlines across comparable runs. Record failed attempt
 
 ## Single-host smoke run
 
-1. Run the Veilid probe on one host using its README.
+1. Run the Iroh control-plane probe on one host using its README.
 2. Record discovery, message, and watch outcomes, timestamps, and errors.
 3. Run the Iroh probe on one host using its README.
 4. Record the transfer size, duration, expected hash, received hash, and errors.
@@ -35,7 +39,7 @@ A smoke run establishes local operation. Use separate-network runs to assess NAT
 
 Use at least two separate machines. If available, use three or four machines and a non-CUDA system. If practical, include different networks. Record any missing coverage.
 
-1. Run the Veilid probe across the machines using its README.
+1. Run the Iroh control-plane probe across the machines using its README.
 2. Record discovery success and elapsed time for each attempt.
 3. Exchange control messages in each direction supported by the probe.
 4. Record message success, round-trip time, payload size, deadlines, and errors.
@@ -98,7 +102,7 @@ Use `summary.json` and `events.jsonl` for trial outcomes. Keep the evidence dire
 
 For each run, retain sanitized logs, timestamps, commands, exit status, hashes, and the network description. Record the number of attempts, successes, failures, and timeouts. Summarize latency, throughput, and recovery time with the sample count and range. Record dependency licenses, API limitations, payload limits, and relay requirements with sources or direct observations. Distinguish observed facts from assumptions.
 
-Record a separate **go**, **no-go**, or **inconclusive** decision for each candidate. State numerical thresholds before the runs and record their rationale. A Veilid go requires repeated separate-machine discovery, message exchange, and watch evidence. It also requires a usable recovery path and a forced read after interruption. An Iroh go requires repeated separate-machine transfers with matching hashes and a usable recovery path. Record recovery time and any manual steps for each candidate. Dependency licenses and operational requirements must be acceptable for the project.
+Record a separate **go**, **no-go**, or **inconclusive** decision for each candidate. State numerical thresholds before the runs and record their rationale. A control-plane go requires repeated separate-machine discovery, message exchange, and watch evidence. It also requires a usable recovery path and a forced read after interruption. An artifact-transfer go requires repeated separate-machine transfers with matching hashes and a usable recovery path. Record recovery time and any manual steps for each candidate. Dependency licenses and operational requirements must be acceptable for the project.
 
 Privacy is a separate gate for each candidate and its intended use. Record evidence of direct or relay paths and address exposure against each participant's policy. Unknown exposure or relay behavior blocks a privacy claim. Use only paths that satisfy the participant's policy. Preserve that policy after a reconnect.
 

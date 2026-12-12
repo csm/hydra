@@ -32,13 +32,13 @@ Separate the system into three logical planes:
 
 | Plane | Responsibility | Proposed implementation |
 |---|---|---|
-| Control | Discovery, project metadata, task negotiation, leases, notifications | Veilid |
-| Data | Immutable models, datasets, checkpoints and results | Content-addressed storage; evaluate Iroh for bulk transfers |
+| Control | Discovery, project metadata, task negotiation, leases, notifications | Iroh endpoints with signed records, request/reply protocols and gossip |
+| Data | Immutable models, datasets, checkpoints and results | Content-addressed storage; Iroh blobs for bulk transfers |
 | Compute | Local execution, resource management, checkpointing | Rust daemon with pluggable ML backends |
 
 ```mermaid
 flowchart TD
-    P[Project manifests and signed releases] --> C[Veilid control plane]
+    P[Project manifests and signed releases] --> C[Iroh control plane]
     C --> S[Project scheduling and validation]
     S --> W1[Volunteer worker A]
     S --> W2[Volunteer worker B]
@@ -51,11 +51,13 @@ flowchart TD
 
 ### Networking
 
-Use Veilid as the initial control-plane substrate, subject to an early feasibility spike. Evaluate its DHT, record watches, application messaging, routing and embedded Rust API for project discovery, signed metadata and task coordination. The application must supply its own discovery indexes, authorization rules, consistency semantics and recovery protocols; a DHT is not a searchable database or a consensus system.
+Use Iroh for the control plane as well as bulk transfer, subject to a Phase 0 feasibility probe. Endpoints are addressed by public key and located through an address lookup service. Initially, Hydra uses a small self-hostable discovery service, Iroh's DNS and pkarr server, with optional self-hosted relays. Full decentralization is preferred but must not block a working network. The discovery service maps endpoint identifiers to addresses only. It is not trusted for content: project records are signed by the project key and verified by readers, so the service can withhold or serve stale addresses but cannot forge records. Keep address lookup behind an interface so that decentralized lookup, such as a Mainline DHT, can replace or supplement the service later. Projects publish signed, sequenced records that readers fetch over an application protocol, announce updates over a gossip topic derived from the project key, and exchange task messages over request/reply protocols. The application must supply its own discovery indexes, authorization rules, consistency semantics and recovery protocols; address lookup and gossip are not a searchable database or a consensus system.
 
-Use a separate bulk-transfer interface for large artifacts and tensor data. Iroh is a candidate for authenticated peer-to-peer streams and content-addressed blob transfer. HTTP mirrors, BitTorrent or other transports may be supported later. Avoid coupling the wire protocol to any single artifact transport.
+Veilid was the original control-plane candidate. Phase 0 dropped it in December 2026: on the public network it missed the baseline gate between separate networks, and a keyed private Veilid 0.5.8 network could not cold-start (see `docs/handoff.md`). Iroh does not provide Veilid's private routes, so participants' addresses are visible to direct peers and connection metadata to relay operators.
 
-Direct bulk transfers may expose network addresses that Veilid private routes would otherwise obscure. Make transport and privacy policies explicit, and never silently downgrade a participant's chosen privacy policy. Validate current library APIs, payload limits, relay behavior and licensing before committing to either dependency.
+Keep a separate bulk-transfer interface for large artifacts and tensor data. Iroh is the first implementation for authenticated peer-to-peer streams and content-addressed blob transfer. HTTP mirrors, BitTorrent or other transports may be supported later. Avoid coupling the wire protocol to any single artifact transport.
+
+Direct connections expose network addresses to peers, and relayed connections expose connection metadata to relay operators. Make transport and privacy policies explicit, and never silently downgrade a participant's chosen privacy policy. Validate current library APIs, payload limits, relay behavior and licensing before committing to a dependency.
 
 ### Projects and coordination
 
@@ -133,7 +135,7 @@ Proposed workspace boundaries (not mandatory initial crate boundaries):
 ```text
 crates/
   protocol/       # Versioned wire types, manifests, signatures
-  network/        # Veilid adapter and network abstraction
+  network/        # Iroh adapter and network abstraction
   artifacts/      # Content-addressed storage and transfers
   registry/       # Project discovery and metadata
   scheduler/      # Work catalogs, leases, acceptance
@@ -150,7 +152,7 @@ Keep protocol types independent of networking and runtime libraries. Begin with 
 
 | Phase | Deliverable | Exit criterion |
 |---|---|---|
-| 0: Feasibility | Veilid and bulk-transfer spikes on multiple machines | Measure discovery, messaging, transfer and reconnection; document dependency and privacy constraints |
+| 0: Feasibility | Control-plane and bulk-transfer spikes on multiple machines | Measure discovery, messaging, transfer and reconnection; document dependency and privacy constraints |
 | 1: Execution substrate | Project manifests, artifact cache, worker daemon and one scheduling authority | Workers discover a project, obtain tasks and submit verified artifacts; interrupted tasks can be retried |
 | 2: Batch inference | One supported small model and inference backend | Multiple heterogeneous machines complete a shared batch with validated, deduplicated results |
 | 3: Resilience | Replicated artifacts, coordinator recovery and fault injection | A designated coordinator can fail over without losing committed results or requiring manual task reconstruction |
@@ -177,15 +179,15 @@ Measure completion time, network overhead, cache effectiveness, result acceptanc
 - **Economics:** Spare hardware is not free compute. Electricity, cooling, hardware wear and bandwidth costs affect willingness to contribute.
 - **Availability:** Content addressing alone does not keep artifacts online. Long-term preservation requires active replication and seeders.
 - **Governance:** Open infrastructure does not automatically make models publicly owned or legally redistributable. Licenses and project governance must establish those rights.
-- **Scale:** Veilid and the proposed application protocols must be benchmarked rather than assumed to support very large volunteer populations.
+- **Scale:** Iroh address lookup, gossip and the proposed application protocols must be benchmarked rather than assumed to support very large volunteer populations.
 
 ## Relevant prior art
 
 These are starting points for technical investigation, not dependencies or claims of current capabilities:
 
 - [BOINC](https://boinc.berkeley.edu/) — volunteer computing and work units.
-- [Veilid](https://veilid.com/) — decentralized application networking.
-- [Iroh](https://www.iroh.computer/) — peer-to-peer networking and bulk-transfer candidate.
+- [Veilid](https://veilid.com/) — decentralized application networking; evaluated and dropped in Phase 0.
+- [Iroh](https://www.iroh.computer/) — peer-to-peer networking for the control and data planes.
 - [Hivemind](https://github.com/learning-at-home/hivemind) — decentralized deep learning.
 - [Petals](https://github.com/bigscience-workshop/petals) — distributed model inference and fine-tuning.
 - [DiLoCo](https://arxiv.org/abs/2311.08105) — low-communication distributed optimization.

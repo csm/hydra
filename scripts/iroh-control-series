@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Run the Iroh control-plane baseline and recovery series between the Mac and one EC2 peer.
+
+Thresholds (fixed before the December 11, 2026 series):
+
+Baseline attempt, fresh publisher state and fresh reader:
+  - publisher prints event=ready within 30 s of start;
+  - reader's first verified fetch within 30 s of reader start;
+  - first valid watch callback within 35 s of the watch request;
+  - calls 1-5 all succeed, each with rtt_ms <= 3000;
+  - relay-only: no direct path in either log and no policy exit.
+  A configuration passes with at least 4/5 attempts.
+
+Recovery attempt (EC2 reader in a network namespace, Mac publisher):
+  - before the cut: a verified fetch, a watch callback and an ok call;
+  - 45 s outage of the reader link;
+  - within 90 s of restoration: a valid watch callback, a verified fetch of a
+    newer sequence than before the cut, and an ok call, all in the same process;
+  - relay-only: no direct path in either log.
+  The policy passes with at least 4/5 attempts.
+
+Evidence logs carry endpoint IDs, so keep the output directory private.
+Stdout carries no addresses or IDs.
+"""
+
+import argparse
+import json
+import pathlib
+import queue
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+REMOTE_HELPER = ROOT / 'scripts' / 'iroh-control-remote.py'
+
+
+def kv(line):
+    return dict(re.findall(r'(\w+)=(\S+)', line))
+
+
+class Series:
+    def __init__(self, a):
+        self.a = a
+        self.out = pathlib.Path(a.output)
+        self.out.mkdir(parents=True, exist_ok=False, mode=0o700)
+        self.events = open(self.out / 'events.jsonl', 'a')
+        self.results = []
+
+    def ssh_cmd(self, script):
+        return [str(ROOT / 'scripts' / 'ec2-test'), '--region', self.a.region, '--name', self.a.peer,
+                'ssh', 'bash', '-c', script]
+
+    def remote(self, script, **kw):
+        return subprocess.run(self.ssh_cmd(script), capture_output=True, text=True, **kw)
+
+    def record(self, **fields):
+        self.events.write(json.dumps(fields) + '\n')
+        self.events.flush()
+
+    def common(self, side, lookup, policy):
+        args = ['--public-network', '--path-policy', policy, '--timeout', str(self.a.op_timeout)]
+        if lookup == 'self-hosted':
+            ca = self.a.local_ca if side == 'mac' else self.a.remote_ca
+            args += ['--lookup', 'self-hosted', '--pkarr-url', self.a.pkarr_url, '--lookup-ca', ca]
+        return args
+
+    def probe(self, side):
+        return self.a.local_probe if side == 'mac' else self.a.remote_probe
+
+    def ensure_idle(self):
+        r = self.remote('pgrep -f hydra-iroh-control-spike || true')
+        local = subprocess.run(['pgrep', '-f', 'hydra-iroh-control-spike'], capture_output=True, text=True)
+        if r.stdout.strip() or local.stdout.strip():
+            self.remote('pkill -f hydra-iroh-control-spike || true')
+            subprocess.run(['pkill', '-f', 'hydra-iroh-control-spike'])
+            time.sleep(1)
+            self.record(event='stale_probe_killed')
+
+    def start_publisher(self, side, lookup, policy, tag):
+        args = self.common(side, lookup, policy) + ['--interval', '5', 'publish']
+        if side == 'mac':
+            state = self.out / ('state-' + tag)
+            cmd = [self.probe(side)] + args + [str(state)]
+        else:
+            state = '/home/ubuntu/ctl-state/' + tag
+            script = 'rm -rf %s && exec timeout %d %s' % (
+                shlex.quote(state), self.a.publisher_seconds,
+                ' '.join(shlex.quote(x) for x in [self.probe(side)] + args + [state]))
+            cmd = self.ssh_cmd(script)
+        log = open(self.out / ('publisher-%s.log' % tag), 'w')
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        q = queue.Queue()
+
+        def pump():
+            for line in proc.stdout:
+                log.write(line); log.flush()
+                q.put(line)
+            q.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        start = time.monotonic()
+        while time.monotonic() - start < 30:
+            try:
+                line = q.get(timeout=max(0.1, 30 - (time.monotonic() - start)))
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            if 'event=ready' in line:
+                f = kv(line)
+                return proc, f['endpoint'], f['project'], time.monotonic() - start
+        return proc, None, None, time.monotonic() - start
+
+    def stop_publisher(self, proc, side):
+        if side == 'ec2':
+            self.remote('pkill -f "hydra-iroh-control-spike.* publish" || true')
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        time.sleep(0.5)
+
+    def run_reader(self, side, lookup, policy, eid, prj, tag):
+        args = self.common(side, lookup, policy) + ['--interval', '5', 'read', eid, prj,
+                                                    '--calls', '5', '--duration', '15']
+        if side == 'mac':
+            cmd = [self.probe(side)] + args
+        else:
+            cmd = self.ssh_cmd('exec timeout 120 ' + ' '.join(shlex.quote(x) for x in [self.probe(side)] + args))
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=150)
+            out, code = r.stdout + r.stderr, r.returncode
+        except subprocess.TimeoutExpired as e:
+            out, code = (e.stdout or b'').decode() if isinstance(e.stdout, bytes) else (e.stdout or ''), 'timeout'
+        (self.out / ('reader-%s.log' % tag)).write_text(out)
+        return out, code
+
+    def baseline(self, direction, lookup, policy, attempt):
+        pub_side, read_side = ('mac', 'ec2') if direction == 'mac->ec2' else ('ec2', 'mac')
+        tag = '%s-%s-%s-%d' % (direction.replace('->', '-'), lookup, policy, attempt)
+        self.ensure_idle()
+        result = {'kind': 'baseline', 'direction': direction, 'lookup': lookup, 'policy': policy,
+                  'attempt': attempt, 'pass': False}
+        proc, eid, prj, ready_s = self.start_publisher(pub_side, lookup, policy, tag)
+        result['publisher_ready_s'] = round(ready_s, 3)
+        try:
+            if not eid:
+                result['reason'] = 'publisher not ready within 30 s'
+                return self.finish(result)
+            out, code = self.run_reader(read_side, lookup, policy, eid, prj, tag)
+        finally:
+            self.stop_publisher(proc, pub_side)
+        pub_log = (self.out / ('publisher-%s.log' % tag)).read_text()
+        lines = [kv(l) for l in out.splitlines()]
+        fetch = next((l for l in lines if l.get('event') == 'fetch' and l.get('outcome') == 'verified'), None)
+        watch = next((l for l in lines if l.get('event') == 'watch_callback' and 'since_watch_ms' in l), None)
+        calls = {int(l['call_id']): l for l in lines if l.get('event') == 'call'}
+        first5 = [calls.get(i) for i in range(1, 6)]
+        paths = sorted(set(re.findall(r'path=(\w+)', out + pub_log)))
+        result.update({
+            'reader_exit': code,
+            'fetch_ms': int(fetch['process_elapsed_ms']) if fetch else None,
+            'first_connect_ms': int(fetch['connect_ms']) if fetch else None,
+            'first_callback_since_watch_ms': int(watch['since_watch_ms']) if watch else None,
+            'call_rtt_ms': [int(c['rtt_ms']) if c and c.get('outcome') == 'ok' else None for c in first5],
+            'calls_ok_total': sum(1 for c in calls.values() if c.get('outcome') == 'ok'),
+            'calls_total': len(calls),
+            'callbacks': sum(1 for l in lines if l.get('event') == 'watch_callback' and 'since_watch_ms' in l),
+            'paths': paths,
+        })
+        reasons = []
+        if code != 0:
+            reasons.append('reader exit %s' % code)
+        if not fetch or int(fetch['process_elapsed_ms']) > 30000:
+            reasons.append('no verified fetch within 30 s')
+        if not watch or int(watch['since_watch_ms']) > 35000:
+            reasons.append('no callback within 35 s')
+        if any(r is None or r > 3000 for r in result['call_rtt_ms']):
+            reasons.append('calls 1-5 not all ok within 3 s')
+        if policy == 'relay-only' and 'direct' in paths:
+            reasons.append('direct path under relay-only')
+        result['pass'] = not reasons
+        if reasons:
+            result['reason'] = '; '.join(reasons)
+        return self.finish(result)
+
+    def recovery(self, policy, attempt):
+        tag = 'recovery-%s-%d' % (policy, attempt)
+        self.ensure_idle()
+        result = {'kind': 'recovery', 'policy': policy, 'attempt': attempt, 'pass': False}
+        proc, eid, prj, ready_s = self.start_publisher('mac', 'self-hosted', policy, tag)
+        result['publisher_ready_s'] = round(ready_s, 3)
+        try:
+            if not eid:
+                result['reason'] = 'publisher not ready within 30 s'
+                return self.finish(result)
+            run_seconds = self.a.cut_after + self.a.outage + 90 + 10
+            args = self.common('ec2', 'self-hosted', policy) + [
+                '--interval', '5', 'read', eid, prj, '--calls', '1', '--duration', str(run_seconds)]
+            cfg = {'dir': '/home/ubuntu/ctl-recovery/' + tag, 'probe': self.a.remote_probe, 'args': args,
+                   'cut_after': self.a.cut_after, 'outage': self.a.outage, 'run_seconds': run_seconds}
+            script = 'python3 /home/ubuntu/iroh-control-remote.py %s' % shlex.quote(json.dumps(cfg))
+            r = self.remote(script, timeout=run_seconds + 120)
+            out = r.stdout
+        finally:
+            self.stop_publisher(proc, 'mac')
+        (self.out / ('recovery-%s.log' % tag)).write_text(out + r.stderr)
+        helper = {}
+        reader = []
+        for line in out.splitlines():
+            if line.startswith('READER '):
+                reader.append(kv(line))
+            elif line.startswith('{'):
+                e = json.loads(line)
+                helper[e['event']] = e
+        pub_log = (self.out / ('publisher-%s.log' % tag)).read_text()
+        paths = sorted(set(re.findall(r'path=(\w+)', out + pub_log)))
+        if not {'reader_start', 'link_down', 'link_up'} <= helper.keys():
+            result['reason'] = 'helper did not complete: %s' % r.stderr.strip()[-200:]
+            return self.finish(result)
+        base = helper['reader_start']['t_ms']
+        down = helper['link_down']['t_ms'] - base
+        up = helper['link_up']['t_ms'] - base
+        t = lambda l: int(l.get('process_elapsed_ms', -1))
+        before = [l for l in reader if 0 <= t(l) < down]
+        after = [l for l in reader if t(l) >= up]
+        pre_fetch = [int(l['seq']) for l in before if l.get('event') == 'fetch' and l.get('outcome') == 'verified']
+        pre_cb = any(l.get('event') == 'watch_callback' and 'since_watch_ms' in l for l in before)
+        pre_call = any(l.get('event') == 'call' and l.get('outcome') == 'ok' for l in before)
+        last_seq = max(pre_fetch, default=0)
+        post_cb = next((l for l in after if l.get('event') == 'watch_callback' and 'since_watch_ms' in l), None)
+        post_fetch = next((l for l in after if l.get('event') == 'fetch' and l.get('outcome') == 'verified'
+                           and int(l['seq']) > last_seq), None)
+        post_call = next((l for l in after if l.get('event') == 'call' and l.get('outcome') == 'ok'), None)
+        rel = lambda l: (t(l) - up) / 1000 if l else None
+        result.update({
+            'outage_s': helper['link_up'].get('outage_s'),
+            'outage_ping_reachable': helper.get('outage_check', {}).get('reachable'),
+            'callback_after_s': rel(post_cb), 'fetch_after_s': rel(post_fetch), 'call_after_s': rel(post_call),
+            'missing_after_restore': int(post_cb['missing']) if post_cb else None,
+            'reader_exit': helper.get('reader_exit', {}).get('code'),
+            'paths': paths,
+        })
+        reasons = []
+        if not (pre_fetch and pre_cb and pre_call):
+            reasons.append('baseline before cut incomplete')
+        if helper.get('outage_check', {}).get('reachable'):
+            reasons.append('link still reachable during outage')
+        for name, l in (('callback', post_cb), ('fetch', post_fetch), ('call', post_call)):
+            if l is None or rel(l) > 90:
+                reasons.append('no %s within 90 s of restoration' % name)
+        if policy == 'relay-only' and 'direct' in paths:
+            reasons.append('direct path under relay-only')
+        result['pass'] = not reasons
+        if reasons:
+            result['reason'] = '; '.join(reasons)
+        return self.finish(result)
+
+    def finish(self, result):
+        self.record(**result)
+        self.results.append(result)
+        print(json.dumps(result), flush=True)
+        return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--region', default='us-west-2')
+    p.add_argument('--peer', required=True, help='ec2-test stack name of the EC2 peer')
+    p.add_argument('--local-probe', required=True)
+    p.add_argument('--remote-probe', required=True)
+    p.add_argument('--pkarr-url', required=True)
+    p.add_argument('--local-ca', required=True)
+    p.add_argument('--remote-ca', required=True)
+    p.add_argument('--output', required=True)
+    p.add_argument('--attempts', type=int, default=5)
+    p.add_argument('--op-timeout', type=int, default=10)
+    p.add_argument('--publisher-seconds', type=int, default=150)
+    p.add_argument('--cut-after', type=int, default=30)
+    p.add_argument('--outage', type=int, default=45)
+    p.add_argument('--only', choices=['baseline', 'recovery', 'all'], default='all')
+    a = p.parse_args()
+    s = Series(a)
+    if a.only in ('baseline', 'all'):
+        configs = [('self-hosted', 'any'), ('self-hosted', 'relay-only'), ('n0-dns', 'any')]
+        for attempt in range(1, a.attempts + 1):
+            for lookup, policy in configs:
+                for direction in ('mac->ec2', 'ec2->mac'):
+                    s.baseline(direction, lookup, policy, attempt)
+    if a.only in ('recovery', 'all'):
+        for policy in ('any', 'relay-only'):
+            for attempt in range(1, a.attempts + 1):
+                s.recovery(policy, attempt)
+    summary = {}
+    for r in s.results:
+        key = '%s %s %s %s' % (r['kind'], r.get('direction', 'ec2-reader'), r.get('lookup', 'self-hosted'), r['policy'])
+        summary.setdefault(key, [0, 0])
+        summary[key][0] += r['pass']
+        summary[key][1] += 1
+    (s.out / 'summary.json').write_text(json.dumps(summary, indent=1))
+    for k, (ok, n) in summary.items():
+        print('%s: %d/%d %s' % (k, ok, n, 'PASS' if ok >= 4 and n >= 5 else 'below gate'))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

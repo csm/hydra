@@ -1,5 +1,108 @@
 # Hydra handoff
 
+## Control-plane decision: drop Veilid · December 11, 2026
+
+**The project owner chose to drop Veilid as the control plane.** Iroh now carries both the control plane and artifact transfer. [DESIGN.md](../DESIGN.md) and the [Phase 0 procedure](phase-0.md) reflect the change. The [Veilid probe](../spikes/veilid/README.md) is archived and stays in the repository as a record.
+
+Before the decision, a source review of `veilid-core` 0.5.8 confirmed two separate cold-start blocks for an isolated keyed network:
+
+- **Dial-info confirmation.** `confirm_dial_info.rs` attempts confirmation only when the routing table holds at least `MIN_EXTERNAL_INFO_VALIDATIONS` (2) live entries with connectivity capabilities per crypto kind. Those capabilities come only from signed peer information, and no node can publish signed information before confirmation.
+- **Relay requirements.** Static dial information skips confirmation, which matches the earlier `NeedsRelays` observation. `RelayRequirements::new` starts from every address type and protocol (IPv4 and IPv6; UDP, TCP, WS, and WSS). It removes only the combinations that the node serves directly. A server with only IPv4 TCP and UDP therefore needs relays. It cannot find relay candidates until another node publishes, so it stays in `NeedsRelays`.
+
+The alternatives were a timeboxed patch or configuration workaround, bridging the first node through the public Veilid network, or pausing for packaging work. The decision rests on the Phase 0 evidence. Veilid missed the public-network baseline gate between separate networks (1/5 and 0/5 serial) and could not form a private network. Iroh passed 5/5 serial baselines in each direction and 5/5 recovery trials.
+
+### Consequences
+
+- Iroh has no equivalent of Veilid private routes. Direct peers see each other's addresses, and relay operators see connection metadata. The privacy gate must assess explicit per-participant path policies, such as relay-only, and enforce them across reconnects.
+- Address lookup: the project owner accepts a small, well-scoped central discovery server so that the network can start. Decentralization is preferred but must not block progress. The plan is to self-host Iroh's DNS and pkarr server, plus Iroh relays if needed. The server maps endpoint IDs to addresses and is untrusted for content, because the reader verifies every project record against the project key. Decentralized lookup, such as the Mainline DHT, stays a later option behind the lookup interface.
+- The control-plane probe needs `iroh-gossip` 0.103.0, which requires `iroh` ^1.4. The transfer probe stays pinned at `iroh` 1.0.0 until the versions converge.
+
+## Iroh control-plane separate-network series · December 11, 2026
+
+**The Iroh control plane passed every gate: 30/30 baseline attempts and 10/10 recovery attempts.** The series ran from 22:32:17 to 23:17:27 PST. The thresholds are in the header of [`scripts/iroh-control-series`](../scripts/iroh-control-series) and were fixed before the harness check. They carry over the Veilid baseline limits. A baseline attempt passes when the publisher is ready within 30 s, the reader verifies a fetch within 30 s, gets a watch callback within 35 s, and completes calls 1–5 within 3 s each. A recovery attempt passes when the reader recovers a callback, a newer verified fetch, and a call within 90 s after a 45 s outage. Relay-only attempts must also show no direct path. Each gate requires 4/5. All runs used synthetic records.
+
+### Setup
+
+- **Mac.** macOS 26.5.2 on arm64, Rust 1.97.1. Probe source SHA-256 `9ec3a44223cbb14c`, binary `be9389c5ec2e24e5`.
+- **EC2 peer.** `t3.nano`, Ubuntu 24.04.5 LTS on x86-64, kernel `7.0.0-1021-aws`, `us-west-2`, standard credits. The credit balance rose from 3.6 to 6.5 during the series. Inbound access was SSH from the Mac only.
+- **Lookup host.** A separate `t3.nano` with the same OS, running `iroh-dns-server` 1.5.0 (binary `fbcfdc3162797925`) under systemd. It served HTTPS on 443 in `manual` cert mode, with a private-CA certificate for its public IP. The security group allowed 443 only from the Mac's and the peer's `/32`. Its DNS listener stayed on loopback and mainline was off. The server logged no errors.
+- **Build host.** A `t3.medium` (4 GiB) built the Linux probe (`7de3116f3a15436d`, dev profile, `CARGO_PROFILE_DEV_DEBUG=0`) and the server. The build exhausted its CPU credits at 79% steal, so it was switched to unlimited credits and deleted after the build.
+- The probes used `--lookup-ca` with the private CA. A loopback check confirmed that the probe rejects the server without the CA. The n0-DNS control used n0's public lookup. All configurations used n0's public relays.
+- The hosts had distinct public IPv4 addresses. Stdout from both sides showed only path classes, never addresses.
+
+### Baseline (5 attempts per row, all passed)
+
+| Direction | Lookup, policy | Publisher ready | First verified fetch (connect) | First callback | Calls 1–5 RTT | Paths |
+|---|---|---:|---:|---:|---:|---|
+| Mac → EC2 | self-hosted, any | 0.34–0.37 s | 583–626 ms (89–127) | 2.78–2.81 s | 98–108 ms | direct, relay |
+| EC2 → Mac | self-hosted, any | 2.24–2.29 s | 593–611 ms (200–207) | 4.64–4.65 s | 73–106 ms | direct, relay |
+| Mac → EC2 | self-hosted, relay-only | 1.16–1.19 s | 1226–1353 ms (84–133) | 2.03–2.15 s | 96–103 ms | relay |
+| EC2 → Mac | self-hosted, relay-only | 2.92–2.97 s | 1399–1447 ms (199–212) | 3.81–3.85 s | 97–128 ms | relay |
+| Mac → EC2 | n0 DNS, any | 0.33–0.39 s | 713–772 ms (249–259) | 2.52–2.82 s | 75–108 ms | direct, relay |
+| EC2 → Mac | n0 DNS, any | 2.23–2.34 s | 1130–1220 ms (732–812) | 4.63–4.68 s | 72–106 ms | direct, relay, unknown |
+
+Every row completed 100/100 calls over the full 15 s reader runs. Callback latency is bounded by the 5 s publish interval. On the first connection, the self-hosted lookup connected 2.5–4× faster than n0 DNS.
+
+### Recovery (EC2 reader in a network namespace, Mac publisher, self-hosted lookup)
+
+| Policy | Outage | Callback after restore | Newer verified fetch | Call | Missed updates |
+|---|---:|---:|---:|---:|---|
+| any | 45.03 s | 2.8–3.0 s | 5.3–5.4 s | 0.2–0.3 s | 9 each |
+| relay-only | 45.03–45.04 s | 2.8–23.0 s | 5.9–22.7 s | 0.8–17.6 s | 9–13 |
+
+All 10 attempts recovered in the same reader process without a manual step. A ping from the namespace failed during every outage. Relay-only attempts never showed a direct path, so the policy held across reconnects. Relay-only recovery was slower and more variable, which suggests a delay in relay reconnection. Gossip does not replay updates sent during an outage; the forced fetch returned the current record each time.
+
+In the one-attempt harness check before the series, the reader in the "any" recovery attempt hung at shutdown after its run. The 30 s timeout wrapper ended it (exit 124). It did not recur in the series, where all 40 readers exited 0. The likely cause is `Endpoint::close` without a deadline.
+
+### Teardown
+
+`./scripts/ec2-test down` removed `phase0-ctl-build`, `phase0-ctl-lookup`, and `phase0-ctl-peer`. AWS reported all three instances terminated, and no running instances remained in `us-west-2`. Approximate usage: one `t3.medium` for about 40 minutes and two `t3.nano` for about 85 minutes. Evidence, the CA key, and the host addresses stayed in the private session scratchpad (`0700`), which a reboot can clear.
+
+### Local verification
+
+`cargo fmt --check`, `cargo build --locked`, `cargo test --locked` (1 test), and `cargo clippy --locked --all-targets -- -D warnings` passed for the probe. The root `cargo build --locked --offline --workspace` passed. `python3 -m py_compile` passed for both harness scripts. AWS CLI 2.34.19.
+
+### Decision and next action
+
+**Iroh is go for the Phase 0 control-plane baseline and recovery gates on this topology**, with a self-hosted lookup server and either path policy. Remaining Phase 0 items:
+
+1. Address exposure. Relay-operator and lookup-operator exposure is described but not measured. Assess whether n0 relays are acceptable or whether a self-hosted `iroh-relay` is needed (`--relay-url` exists but was not exercised).
+2. Release packaging and the license inventory (open action 3). The `iroh-control` README lists the non-MIT/Apache licenses.
+3. Probe follow-ups: bound `Endpoint::close`, reuse connections for calls, and persist replay state.
+
+Then start distributed Phase 1: a network adapter in `crates/` that uses this record, gossip, and lookup design.
+
+## Iroh control-plane probe · December 11, 2026
+
+The new [control-plane probe](../spikes/iroh-control/README.md) pins `iroh` 1.5.0 and `iroh-gossip` 0.103.0. A Terra subagent wrote it, and the review added stable publisher endpoint keys, separate connection timing, labeled rejection reasons, and a separate task for gossip callbacks. The source SHA-256 starts with `d476dfd2d7c89454`.
+
+- **Lookup.** `--lookup self-hosted --pkarr-url URL` uses Iroh's HTTP pkarr publisher and resolver against a self-hosted `iroh-dns-server` 1.5.0. `--lookup n0-dns` is the public control. `--relay-url` selects a self-hosted relay. The probe does not implement Mainline DHT lookup. The separate `iroh-mainline-address-lookup` crate remains a later option.
+- **Records.** The project key signs each sequenced record with domain separation and persists in a mode-`0600` state file. Readers reject stale or duplicate sequences, bad signatures, and wrong keys. Fetch uses the `hydra/control/0` ALPN. Watches use a gossip topic derived from the project key.
+- **Path policy.** `relay-only` removes IP transports from the endpoint. The probe exits if a custom-protocol connection reports a direct path or misses path events. Gossip connections fall under the same endpoint restriction but are not individually observed.
+
+### Local verification
+
+The checks ran on macOS 26.5.2 on arm64 with Rust 1.97.1. `cargo fmt --check`, `cargo build --locked`, `cargo test --locked` (1 test), and `cargo clippy --locked --all-targets -- -D warnings` passed for the probe. The root `cargo build --locked --offline --workspace` passed.
+
+Single-host smoke runs used synthetic records and two processes:
+
+| Lookup and policy | Result |
+|---|---|
+| Self-hosted `iroh-dns-server`, `any`, post-review | First verified fetch 196 ms (connect 90 ms). 18/18 calls OK. Callbacks for sequences 2–7 had no gaps. Paths were relayed first: calls 162–180 ms, publisher-to-callback about 40 ms. After about 11 s the paths switched to direct: calls 8–13 ms, publisher-to-callback 6 ms. A restarted publisher kept its endpoint ID. Stdout had no IP addresses. |
+| n0 DNS, `any` (Terra run) | First verified fetch 892 ms. The first five calls took 152–167 ms over relayed paths. Callbacks arrived. |
+| n0 DNS, `relay-only` (Terra run) | First verified fetch 824 ms. The first five calls took 169–175 ms. All observed paths were relayed. |
+
+### Gaps
+
+- No link-cut recovery test has run.
+- Each fetch and call opens a new connection, so call RTT includes connection setup.
+- Replay state stays in memory and is tracked separately for fetch and watch.
+- The self-hosted lookup has run only on loopback. A separate-network run needs a reachable, TLS-configured server.
+
+### Next action (done)
+
+Completed in the separate-network series above. Original plan: run the separate-network baseline and recovery series with the existing thresholds (4/5 per direction). Use the Mac and one EC2 receiver, with `iroh-dns-server` on a second EC2 host or the same host. Run both path policies, plus n0 DNS as a control. EC2 time needs user approval. The [EC2 workflow](ec2-test-host.md) opens only SSH, so the lookup server needs an HTTPS ingress rule. Build Linux binaries on a host with at least 4 GiB of memory or with swap.
+
 ## Keyed Veilid readiness rerun · December 11, 2026
 
 Six EC2 hosts in `us-west-2` plus the Mac formed a keyed private network: one seed, four supporting servers (`t3.nano`), and one builder/probe host (`t3.small`). All hosts ran Ubuntu 24.04.5 LTS on x86-64 (kernel `7.0.0-1021-aws`); the Mac ran macOS 26.5.2 on arm64. All EC2 hosts had distinct public IPv4 addresses with static dial configuration and TCP/UDP port 5150 open between every pair. All servers ran `veilid-server` 0.5.8 from the stable `packages.veilid.net` APT repository. The seed served direct bootstrap with one pinned record. Peer and probe configurations listed the seed dial URLs plus the pinned keys and records, per the updated [private procedure](../spikes/veilid/README.md#inspect-relay-eligibility-and-published-peer-information). The Mac probe was the locked build from the inspect run. A Linux probe build on the builder host failed: the linker was OOM-killed (`signal 9`) on the 2 GiB `t3.small` while linking `veilid-core` in debug profile. Future Linux builds need swap space or a larger host. All runs used synthetic data only.
@@ -393,6 +496,6 @@ The first sample includes instance startup and staging. The balance stayed below
 
 ## Open Phase 0 actions
 
-1. Resolve the keyed Veilid readiness gate. Repeat the route self-test on the intended hosts before a baseline series.
-2. Measure address exposure to relay operators and Veilid route hops for the intended policies. If a policy requires relay-only transfer, enforce it across reconnects.
+1. ~~Resolve the keyed Veilid readiness gate.~~ Closed: Veilid dropped on December 11, 2026. The Iroh control-plane series passed 30/30 baseline and 10/10 recovery attempts.
+2. Measure address exposure to relay operators and address lookup services for the intended policies. If a policy requires relay-only transfer, enforce it across reconnects.
 3. Check release packaging and dependency readiness before selecting packages for Phase 1.
