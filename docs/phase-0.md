@@ -68,6 +68,32 @@ Preserve remote management during network disruption, or use a local operator. R
 
 The forced read shows whether the current value converged after the interruption. Use watch callbacks as delivery evidence. Use the retained and requested byte counts as evidence of a partial resume.
 
+### Run the Iroh EC2 recovery trials
+
+Use a dedicated [EC2 test host](ec2-test-host.md). Install Python 3 and `b3sum` on the Mac. Build and stage the locked Iroh probe for each host. Make sure that the EC2 host has `ip`, `iptables`, Python 3, and passwordless `sudo`.
+
+On the dedicated EC2 host, enable IPv4 forwarding for the receiver namespace.
+
+```sh
+./scripts/ec2-test --region us-west-2 --name RECOVERY ssh sudo -n sysctl -w net.ipv4.ip_forward=1
+```
+
+Run the harness from the repository root. Replace `RECOVERY` with the name of the existing stack. Supply new evidence directories and absolute paths to both probes.
+
+```sh
+./scripts/iroh-recovery --region us-west-2 --name RECOVERY \
+  --local-probe "$PWD/spikes/iroh/target/debug/hydra-iroh-spike" \
+  --remote-probe /home/ubuntu/hydra-iroh-spike \
+  --remote-dir /home/ubuntu/iroh-recovery \
+  --output /private/tmp/hydra-iroh-recovery
+```
+
+The harness runs five serial trials with a synthetic 128 MiB file. Each trial uses a fresh receiver store. The receiver link goes down after its interface receives at least 8 MiB and before the receiver publishes output. The EC2 host times the outage with its monotonic clock. A separate SSH connection observes the interface during the outage.
+
+Each trial requires an outage of 20.0–20.5 seconds and a verified output within 125 seconds after link restoration. If the first receiver exits with an error, the harness can retry once in the same store before the same deadline. The default gate requires four successful trials. A cleanup failure stops the series.
+
+Use `summary.json` and `events.jsonl` for trial outcomes. Keep the evidence directories private because the sender log contains a ticket. Collect any required receiver logs from the EC2 evidence directory before you delete the stack. Remove peer addresses and tickets from shared evidence.
+
 ## Evidence and decision
 
 For each run, retain sanitized logs, timestamps, commands, exit status, hashes, and the network description. Record the number of attempts, successes, failures, and timeouts. Summarize latency, throughput, and recovery time with the sample count and range. Record dependency licenses, API limitations, payload limits, and relay requirements with sources or direct observations. Distinguish observed facts from assumptions.

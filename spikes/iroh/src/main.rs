@@ -4,10 +4,13 @@ use iroh::{Endpoint, endpoint::presets, protocol::Router};
 use iroh_blobs::{
     BlobFormat, BlobsProtocol, protocol::GetRequest, store::fs::FsStore, ticket::BlobTicket,
 };
-use std::{io::Read, path::Path, time::Instant};
+use std::{io::Read, path::Path, sync::OnceLock, time::Instant};
+
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    PROCESS_START.get_or_init(Instant::now);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !((args.len() == 4 && args[1] == "send") || (args.len() == 5 && args[1] == "receive"))
         || args[0] != "--public-network"
@@ -38,6 +41,7 @@ async fn send(file: &str, store_path: &str) -> Result<()> {
         .await
         .context("endpoint did not come online within 30 seconds")?;
     let ticket = BlobTicket::new(endpoint.addr(), tag.hash, tag.format);
+    log_ticket_addresses(&ticket);
     let router = Router::builder(endpoint)
         .accept(
             iroh_blobs::ALPN,
@@ -56,6 +60,7 @@ async fn send(file: &str, store_path: &str) -> Result<()> {
 
 async fn receive(ticket: &str, output: &str, store_path: &str) -> Result<()> {
     let ticket: BlobTicket = ticket.parse().context("invalid blob ticket")?;
+    log_ticket_addresses(&ticket);
     if ticket.format() != BlobFormat::Raw {
         bail!("only raw blob tickets are supported");
     }
@@ -95,8 +100,10 @@ async fn fetch_and_export(ticket: &BlobTicket, output: &Path, store: &FsStore) -
         let conn = endpoint
             .connect(ticket.addr().clone(), iroh_blobs::ALPN)
             .await?;
+        let observer = observe_paths(&conn, "receiver");
         let download = remote.execute_get(conn, local.missing()).await;
         endpoint.close().await;
+        observer.abort();
         let stats = download?;
         let seconds = stats.elapsed.as_secs_f64();
         println!(
@@ -150,27 +157,7 @@ impl iroh::protocol::ProtocolHandler for ObservedBlobs {
         &self,
         conn: iroh::endpoint::Connection,
     ) -> std::result::Result<(), iroh::protocol::AcceptError> {
-        let mut events = conn.path_events();
-        let initial = conn
-            .paths()
-            .iter()
-            .find(|p| p.is_selected())
-            .map(|p| category(p.remote_addr()))
-            .unwrap_or("unknown");
-        println!("sender_selected_path={initial}");
-        let observer = tokio::spawn(async move {
-            while let Some(event) = events.next().await {
-                match event {
-                    iroh::endpoint::PathEvent::Selected { remote_addr, .. } => {
-                        println!("sender_selected_path={}", category(&remote_addr))
-                    }
-                    iroh::endpoint::PathEvent::Lagged { .. } => {
-                        println!("sender_selected_path=unknown (events missed)")
-                    }
-                    _ => {}
-                }
-            }
-        });
+        let observer = observe_paths(&conn, "sender");
         let result = iroh::protocol::ProtocolHandler::accept(&self.0, conn).await;
         observer.abort();
         result
@@ -186,5 +173,90 @@ fn category(addr: &iroh::TransportAddr) -> &'static str {
         "direct"
     } else {
         "unknown"
+    }
+}
+
+// Counts describe only the addresses encoded in the ticket, not addresses
+// discovered later or metadata visible to a relay or discovery service.
+fn log_ticket_addresses(ticket: &BlobTicket) {
+    let (ipv4, ipv6, relay, other) = count_addresses(&ticket.addr().addrs);
+    println!(
+        "ticket_ipv4_addresses={ipv4} ticket_ipv6_addresses={ipv6} ticket_relay_addresses={relay} ticket_other_addresses={other}"
+    );
+}
+
+fn count_addresses<'a>(
+    addrs: impl IntoIterator<Item = &'a iroh::TransportAddr>,
+) -> (usize, usize, usize, usize) {
+    let (mut ipv4, mut ipv6, mut relay, mut other) = (0, 0, 0, 0);
+    for addr in addrs {
+        match addr {
+            iroh::TransportAddr::Ip(addr) if addr.is_ipv4() => ipv4 += 1,
+            iroh::TransportAddr::Ip(_) => ipv6 += 1,
+            iroh::TransportAddr::Relay(_) => relay += 1,
+            _ => other += 1,
+        }
+    }
+    (ipv4, ipv6, relay, other)
+}
+
+fn observe_paths(
+    conn: &iroh::endpoint::Connection,
+    side: &'static str,
+) -> tokio::task::JoinHandle<()> {
+    // Subscribe before taking the snapshot so a concurrent change is not missed.
+    let mut events = conn.path_events();
+    let initial = conn
+        .paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map(|p| category(p.remote_addr()))
+        .unwrap_or("unknown");
+    println!(
+        "{side}_selected_path={initial} path_observation=snapshot process_elapsed_ms={}",
+        elapsed_ms()
+    );
+    tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+            match event {
+                iroh::endpoint::PathEvent::Selected { remote_addr, .. } => {
+                    println!(
+                        "{side}_selected_path={} path_observation=event process_elapsed_ms={}",
+                        category(&remote_addr),
+                        elapsed_ms()
+                    )
+                }
+                iroh::endpoint::PathEvent::Lagged { .. } => {
+                    println!(
+                        "{side}_selected_path=unknown (events missed) path_observation=lagged process_elapsed_ms={}",
+                        elapsed_ms()
+                    )
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+fn elapsed_ms() -> u128 {
+    PROCESS_START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_address_counts_do_not_depend_on_address_values() {
+        let addrs = [
+            iroh::TransportAddr::Ip("192.0.2.1:1234".parse().unwrap()),
+            iroh::TransportAddr::Ip("[2001:db8::1]:1234".parse().unwrap()),
+            iroh::TransportAddr::Relay("https://example.com".parse().unwrap()),
+        ];
+        assert_eq!(count_addresses(&addrs), (1, 1, 1, 0));
+        assert_eq!(count_addresses(&[]), (0, 0, 0, 0));
     }
 }

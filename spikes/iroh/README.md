@@ -35,11 +35,14 @@ The receiver stages the export beside the destination. It uses a hard link to pu
 
 ## Read the measurements
 
-- The sender waits up to 30 seconds to come online. It reports the selected path as `direct`, `relay`, or `unknown`.
+- The sender waits up to 30 seconds to come online. Both endpoints report selected paths as `direct`, `relay`, or `unknown` for each connection. A retry that requests missing data reports the paths of its new connection.
 - `retained_bytes` counts local data before the request. A complete cache needs no network request.
 - `received_payload_bytes` and `protocol_other_bytes` count data the blob protocol reads in a completed request. Payload rate excludes wire overhead.
 - `download_seconds` includes cache lookup and network setup through connection close. Export and file hashing follow this measurement.
-- Path events identify the sender's selected path. Per-path byte counts require other instrumentation.
+- The `ticket_*_addresses` fields count IPv4, IPv6, relay, and other addresses in the ticket. The `ticket=` value contains the addresses. Keep it private. To identify public egress addresses, compare the addresses in the ticket privately with the host's observed egress addresses.
+- `path_observation=snapshot` gives the selected path at inspection. `event` gives a selection event. `lagged` means the record has missing events. The probe subscribes before it takes the snapshot. An event can occur before the snapshot and appear after it in the log.
+- `process_elapsed_ms` gives the monotonic time from entry into the current probe process to the log entry. Each process has its own clock origin. To compare a log entry with the outage, measure process start on the outage host and account for the time to start the probe.
+- Per-path byte counts and operator exposure require separate measurements. Discovery and connection setup can expose additional addresses.
 
 ## Interrupt and retry
 

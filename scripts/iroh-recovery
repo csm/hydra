@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Run serial, synthetic Iroh recovery trials on an existing EC2 test host."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument('--region', default='us-west-2')
+p.add_argument('--name', required=True, help='existing ec2-test stack name')
+p.add_argument('--local-probe', required=True, help='absolute path to Mac probe')
+p.add_argument('--remote-probe', required=True, help='absolute path to staged Linux probe')
+p.add_argument('--remote-dir', required=True, help='new absolute directory on EC2, owned by ubuntu')
+p.add_argument('--output', required=True, help='new private local evidence directory')
+p.add_argument('--attempts', type=int, default=5)
+a = p.parse_args()
+if a.attempts < 1 or any(not Path(v).is_absolute() for v in (a.local_probe, a.remote_probe, a.remote_dir, a.output)):
+    p.error('attempts must be positive and paths must be absolute')
+if not a.remote_dir.startswith('/home/ubuntu/') or '..' in Path(a.remote_dir).parts:
+    p.error('remote-dir must be a new path under /home/ubuntu')
+out = Path(a.output)
+out.mkdir(mode=0o700, parents=True, exist_ok=False)
+os.chmod(out, 0o700)
+ssh = [str(HERE / 'ec2-test'), '--region', a.region, '--name', a.name, 'ssh']
+remote_source = (HERE / 'iroh-recovery-remote.py').read_text()
+# Create a new private evidence root without accepting an existing directory.
+create_root = 'import os,sys; os.mkdir(sys.argv[1], 0o700); os.chmod(sys.argv[1], 0o700)'
+subprocess.run(ssh + ['python3', '-c', create_root, a.remote_dir], check=True, timeout=45)
+artifact = out / 'synthetic-128m.bin'
+with artifact.open('wb') as f:
+    f.truncate(128 * 1024 * 1024)
+fixture_hash = subprocess.run(['b3sum', str(artifact)], check=True, capture_output=True, text=True, timeout=45).stdout.split()[0]
+results = []
+for attempt in range(1, a.attempts + 1):
+    trial = out / ('attempt-%d' % attempt)
+    trial.mkdir(mode=0o700)
+    sender_log = (trial / 'sender.log').open('w+')
+    sender = subprocess.Popen([a.local_probe, '--public-network', 'send', str(artifact), str(trial / 'store')], stdout=sender_log, stderr=subprocess.STDOUT, start_new_session=True)
+    result = {'attempt': attempt, 'success': False, 'ssh_during_outage': False}
+    remote = None
+    watchdog = None
+    try:
+        until = time.monotonic() + 45
+        ticket = digest = None
+        while time.monotonic() < until:
+            sender_log.flush()
+            data = (trial / 'sender.log').read_text()
+            tm = re.search(r'^ticket=(\S+)', data, re.M)
+            hm = re.search(r'\bblake3=([0-9a-f]{64})\b', data)
+            if tm and hm:
+                ticket, digest = tm.group(1), hm.group(1)
+                break
+            if sender.poll() is not None:
+                break
+            time.sleep(.2)
+        if not ticket:
+            raise RuntimeError('sender did not publish ticket and hash within 45 seconds')
+        if digest != fixture_hash:
+            raise RuntimeError('sender hash does not match independent b3sum')
+        config = dict(directory=a.remote_dir + '/attempt-%d' % attempt, probe=a.remote_probe, user='ubuntu', ticket=ticket, hash=digest)
+        remote = subprocess.Popen(ssh + ['python3', '-u', '-c', remote_source], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=(trial / 'remote-stderr.log').open('w'), text=True, bufsize=1)
+        remote.stdin.write(json.dumps(config) + '\n')
+        remote.stdin.close()
+        watchdog = threading.Timer(300, remote.terminate)
+        watchdog.daemon = True
+        watchdog.start()
+        events = []
+        with (trial / 'events.jsonl').open('w') as evidence:
+            for line in remote.stdout:
+                evidence.write(line); evidence.flush()
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                events.append(e)
+                if e.get('event') == 'link_down':
+                    try:
+                        check = subprocess.run(ssh + ['sudo', 'ip', '-n', e['namespace'], '-j', 'link', 'show', 'dev', e['interface']], capture_output=True, text=True, timeout=12)
+                        state = json.loads(check.stdout) if check.returncode == 0 else []
+                        result['ssh_during_outage'] = bool(state and 'UP' not in state[0]['flags'])
+                    except (subprocess.TimeoutExpired, ValueError, KeyError):
+                        pass
+                if e.get('event') == 'success':
+                    result.update(e)
+        watchdog.cancel()
+        result['remote_exit'] = remote.wait(timeout=15)
+        result['success'] = bool(result.get('event') == 'success' and result['remote_exit'] == 0 and result['ssh_during_outage'] and any(e.get('event') == 'cleanup' and not e.get('errors') for e in events))
+        result['events'] = events
+    except Exception as exc:
+        result['error'] = str(exc)
+    finally:
+        if watchdog:
+            watchdog.cancel()
+        if remote and remote.poll() is None:
+            remote.terminate()
+            try: remote.wait(timeout=5)
+            except subprocess.TimeoutExpired: remote.kill(); remote.wait()
+        sender.terminate()
+        try: sender.wait(timeout=5)
+        except subprocess.TimeoutExpired: sender.kill(); sender.wait()
+        sender_log.close()
+    results.append(result)
+    (out / 'summary.json').write_text(json.dumps(results, indent=2) + '\n')
+    print('attempt %d: %s' % (attempt, 'PASS' if result['success'] else 'FAIL'), flush=True)
+    if remote and not any(e.get('event') == 'cleanup' and not e.get('errors') for e in result.get('events', [])):
+        print('stopping: remote cleanup failed or was not confirmed', flush=True)
+        break
+print('passed %d/%d; evidence: %s' % (sum(x['success'] for x in results), len(results), out))
+required = 4 if a.attempts == 5 else a.attempts
+sys.exit(0 if len(results) == a.attempts and sum(x['success'] for x in results) >= required else 1)

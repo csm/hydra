@@ -31,6 +31,9 @@ reader_state=$(mktemp -d "${TMPDIR:-/tmp}/hydra-veilid-reader.XXXXXX")
 - The publisher writes every 15 seconds. The reader forces a read every 20 seconds.
 - `watch_requested` reports the local request. `watch_callback` reports delivery. Compare its sequence and counter with the publisher's updates.
 - `app_call acknowledged` reports a matching echo and elapsed round-trip time from the reader's monotonic clock. The echo supplies delivery evidence.
+- `private_route_create` records the start, duration, and outcome of Veilid's allocation and reachability test. `route_test_failed` and `route_test_unavailable` are the two test errors that Veilid 0.5.8 identifies. A generic `try_again` leaves the internal stage unknown.
+- `route_import`, `app_call started`, `app_call received`, and `reply submitted` identify the last observed stage. The publisher records `reply submitted` when the local API accepts the reply. The reader records delivery as `app_call acknowledged`.
+- `route_change` counts dead local and remote routes. The remote count can include a route that the probe released during cleanup. Error categories omit raw library details.
 
 Press Ctrl-C to stop either process. If a publisher route dies, restart the publisher and give the reader the new record key. If the watch dies, restart the reader. The reader retries its first open and continues after route import or call errors.
 

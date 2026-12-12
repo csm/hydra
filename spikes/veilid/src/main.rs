@@ -5,8 +5,30 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use veilid_core::{
-    CRYPTO_KIND_VLD0, DHTSchema, RecordKey, Target, VeilidConfig, VeilidUpdate, api_startup,
+    CRYPTO_KIND_VLD0, DHTSchema, RecordKey, Target, VeilidAPIError, VeilidConfig, VeilidUpdate,
+    api_startup,
 };
+
+// Do not print arbitrary API error strings: they can contain route or network identifiers.
+fn error_kind(error: &VeilidAPIError) -> &'static str {
+    match error {
+        VeilidAPIError::TryAgain { message } if message == "allocated route failed to test" => {
+            "route_test_failed"
+        }
+        VeilidAPIError::TryAgain { message }
+            if message == "allocated route could not be tested" =>
+        {
+            "route_test_unavailable"
+        }
+        VeilidAPIError::TryAgain { .. } => "try_again",
+        VeilidAPIError::Timeout => "timeout",
+        VeilidAPIError::NoConnection { .. } => "no_connection",
+        VeilidAPIError::InvalidTarget { .. } => "invalid_target",
+        VeilidAPIError::NotInitialized => "not_initialized",
+        VeilidAPIError::Shutdown => "shutdown",
+        _ => "other",
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,26 +113,46 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 event("app_call dropped: responder queue full");
             }
         }
-        VeilidUpdate::RouteChange(_) => event("route_change (route may have died)"),
+        VeilidUpdate::RouteChange(r) => event(&format!(
+            "route_change dead_local={} dead_remote={}",
+            r.dead_routes.len(),
+            r.dead_remote_routes.len()
+        )),
         _ => {}
     });
     let api = api_startup(callback, config).await?;
     let reply_api = api.clone();
     let responder = tokio::spawn(async move {
         while let Some(call) = call_rx.recv().await {
-            if call.route_id().is_none() || call.message().len() > 128 {
+            if call.route_id().is_none() {
+                event("app_call rejected reason=not_private_route");
+                continue;
+            }
+            if call.message().len() > 128 {
+                event("app_call rejected reason=oversize");
                 continue;
             }
             let msg = call.message();
             let Some(token) = msg.strip_prefix(b"hydra-spike-v1:") else {
+                event("app_call rejected reason=prefix");
                 continue;
             };
             if token.is_empty() || !token.iter().all(u8::is_ascii_digit) {
+                event("app_call rejected reason=token");
                 continue;
             }
             event("app_call received");
-            if let Err(e) = reply_api.app_call_reply(call.id(), msg.to_vec()).await {
-                event(&format!("reply error={e}"));
+            let start = Instant::now();
+            match reply_api.app_call_reply(call.id(), msg.to_vec()).await {
+                Ok(()) => event(&format!(
+                    "reply submitted elapsed_ms={}",
+                    start.elapsed().as_millis()
+                )),
+                Err(e) => event(&format!(
+                    "reply error_kind={} elapsed_ms={}",
+                    error_kind(&e),
+                    start.elapsed().as_millis()
+                )),
             }
         }
     });
@@ -125,7 +167,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         event(&format!("public_ready elapsed_ms={}", start.elapsed().as_millis()));
         let rc = api.routing_context()?;
         if args[1] == "publish" {
-            let route = api.new_private_route().await?;
+            event("private_route_create started");
+            let start = Instant::now();
+            let route = match api.new_private_route().await {
+                Ok(route) => {
+                    event(&format!("private_route_create succeeded elapsed_ms={}", start.elapsed().as_millis()));
+                    route
+                }
+                Err(e) => {
+                    event(&format!("private_route_create error_kind={} elapsed_ms={}", error_kind(&e), start.elapsed().as_millis()));
+                    return Err("private route creation failed".into());
+                }
+            };
             let record = rc.create_dht_record(CRYPTO_KIND_VLD0, DHTSchema::dflt(1)?, None).await?;
             let key = record.key();
             event(&format!("record_key={key}"));
@@ -160,19 +213,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 event(&format!("refresh seq={} counter={} published_ms={}", value.seq(), payload.counter, payload.published_ms));
                                 match api.import_remote_private_route(payload.route) {
                                     Ok(route) => {
+                                        event("route_import succeeded");
                                         let msg = format!("hydra-spike-v1:{}", timestamp()).into_bytes();
                                         let start = Instant::now();
+                                        event("app_call started");
                                         match rc.app_call(Target::RouteId(route.clone()), msg.clone()).await {
                                             Ok(reply) if reply == msg => {
                                                 event(&format!("app_call acknowledged request_bytes={} rtt_ms={}",
                                                     msg.len(), start.elapsed().as_millis()));
                                             }
-                                            Ok(_) => event("app_call invalid response"),
-                                            Err(e) => event(&format!("app_call error={e}")),
+                                            Ok(_) => event(&format!("app_call invalid response elapsed_ms={}", start.elapsed().as_millis())),
+                                            Err(e) => event(&format!("app_call error_kind={} elapsed_ms={}", error_kind(&e), start.elapsed().as_millis())),
                                         }
-                                        if let Err(e) = api.release_private_route(route) { event(&format!("route release error={e}")); }
+                                        if let Err(e) = api.release_private_route(route) { event(&format!("route release error_kind={}", error_kind(&e))); }
                                     }
-                                    Err(e) => event(&format!("route import error={e}")),
+                                    Err(e) => event(&format!("route import error_kind={}", error_kind(&e))),
                                 }
                             }
                             Err(e) => event(&format!("refresh rejected: {e}")),
@@ -195,6 +250,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_test_errors_are_classified_without_exposing_details() {
+        assert_eq!(
+            error_kind(&VeilidAPIError::try_again("allocated route failed to test")),
+            "route_test_failed"
+        );
+        assert_eq!(
+            error_kind(&VeilidAPIError::try_again(
+                "allocated route could not be tested"
+            )),
+            "route_test_unavailable"
+        );
+        assert_eq!(
+            error_kind(&VeilidAPIError::try_again("sensitive detail")),
+            "try_again"
+        );
+    }
 
     #[test]
     fn payload_validation_rejects_untrusted_data() {

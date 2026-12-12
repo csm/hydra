@@ -1,5 +1,58 @@
 # Hydra handoff
 
+## Phase 0 transport checks · December 11, 2026
+
+`git pull --ff-only origin main` reported that `main` was current at `80b905a`. This run continues the open transport checks before distributed Phase 1.
+
+- The [Iroh recovery procedure](phase-0.md#run-the-iroh-ec2-recovery-trials) uses a host-timed outage and an independent SSH check. It checks the source hash with `b3sum` for comparison with the receiver output.
+- The Iroh probe reports address counts in each ticket. Both endpoints report selected paths and process-relative times. Tickets still disclose the addresses they contain.
+- The Veilid probe reports the start and result of private-route creation. Call and reply stages distinguish a local reply submission from a reader acknowledgment.
+
+### Local verification
+
+The checks ran on macOS 26.5.2 on arm64 with Rust 1.97.1 and Python 3.14.3.
+
+- `cargo fmt --all -- --check`, `cargo build --locked --offline --workspace`, `cargo test --locked --offline --workspace`, and `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` passed. The workspace ran 12 tests.
+- Both probe manifests passed formatting, locked offline builds, tests, and Clippy with `--all-targets -- -D warnings`. Iroh ran one test and Veilid ran two.
+- `python3 scripts/iroh-recovery-test.py` passed the mocked controller success and cleanup-failure cases. `python3 -m py_compile` passed for the controller, remote helper, and mock test.
+- A same-host Iroh public-network transfer verified the synthetic file. Each endpoint reported two path observations with an observation kind and elapsed time.
+
+### Iroh recovery on Mac and EC2
+
+The Mac ran macOS 26.5.2 on arm64. The EC2 receiver ran Ubuntu 24.04.5 LTS on an x86-64 `t3.nano` in `us-west-2`, with kernel `7.0.0-1021-aws`. The hosts reported different public IPv4 egress addresses. The security group allowed inbound SSH from the Mac and outbound traffic. The receiver used a separate IPv4 network namespace with outbound NAT.
+
+Both probe binaries used Rust 1.97.1, `iroh` 1.0.0, and `iroh-blobs` 0.105.0. The Mac used the instrumented source from this run. The EC2 receiver used the existing Linux binary from `5c03bff`. Its SHA-256 starts with `4a15b5a1578789c5`. The probes used `--public-network` throughout.
+
+| Attempt | Interface bytes at cut | Outage | Time from restoration to verified result |
+|---|---:|---:|---:|
+| 1 | 8,401,748 | 20.016 s | 83.762 s |
+| 2 | 8,518,828 | 20.016 s | 48.563 s |
+| 3 | 10,164,596 | 20.016 s | 46.845 s |
+| 4 | 9,402,508 | 20.016 s | 48.725 s |
+| 5 | 8,550,796 | 20.016 s | 46.562 s |
+
+**Iroh passed the recovery gate in 5/5 trials.** An independent SSH connection found the receiver link down in each trial. Each original receiver finished without a process retry. The harness restored the namespace default route in every trial. Each request read 128 MiB of payload and 524,232 other protocol bytes. All five outputs matched the source BLAKE3 hash `e66d34ca5a36dfa692903a66d66fd1d9c87bd553c32fbf7d3960542f4cda3257`.
+
+Each sender reported direct and relayed paths. All five tickets contained the Mac's observed public IPv4 address, two private or local IPv4 addresses, six IPv6 addresses, and one relay URL. Each ticket also contained one other IPv4 address. The remaining IPv4 address and the IPv6 addresses were unclassified. Relay-operator exposure and per-path byte counts remain unknown.
+
+### Veilid control-plane diagnostic
+
+After Iroh finished, the same EC2 host published and the Mac read one record. Both used the instrumented probe, Rust 1.97.1, and `veilid-core` 0.5.8. This was one targeted trial on the same public-network topology.
+
+- The EC2 publisher attached in 6.081 s. It allocated and tested its private route in 282 ms and published five updates.
+- The Mac reader attached in 5.013 s and opened the record in 867 ms. It received live callbacks for sequences 2, 3, and 4. The first arrived 63.499 s after the watch request, beyond the 35 s baseline limit.
+- All seven reader calls timed out after 5.005–5.174 s. The publisher logged two received calls and two local reply submissions. The logs lack a shared call identifier, so individual call and reply timing remains unknown.
+
+The targeted trial reproduced the acknowledgment failure after a successful publisher route test. Veilid remains **no-go on this topology**. The trial stopped both probes without a link cut. Veilid recovery and exposure along its routes remain unmeasured.
+
+### Teardown
+
+The host had no remaining Iroh namespaces or NAT rules after the trials. `./scripts/ec2-test --region us-west-2 --name phase0-recovery-p6u4 down` completed. AWS verified removal of the stack, instance, root disk, and security group.
+
+### Next action
+
+Resolve the control-plane choice before distributed Phase 1. If Veilid remains a candidate, trace individual calls across endpoints and repeat the baseline gate. Measure address exposure to infrastructure operators for the intended transport policies. Check the release packaging requirements before selecting dependencies.
+
 ## Phase 1 local execution · December 11, 2026
 
 `git pull --ff-only origin main` confirmed that `main` was current at `be74dfc` before development. The root Rust workspace now contains the signed protocol, filesystem artifact cache, local coordinator, and worker. The [local run guide](phase-1.md) gives the commands for a complete project.
@@ -227,7 +280,6 @@ The first sample includes instance startup and staging. The balance stayed below
 
 ## Open Phase 0 actions
 
-1. Run the Iroh recovery trials with a 20 s outage timed on the EC2 host. Check SSH independently while the receiver link is down.
-2. Diagnose the Veilid private-route self-test and acknowledgment failures before another baseline series.
-3. Measure address exposure for the intended policies. If a policy requires relay-only transfer, enforce it across reconnects.
-4. Check release packaging and dependency readiness before selecting packages for Phase 1.
+1. Trace Veilid call and reply delivery across endpoints before another baseline series. Repeat the route self-test on the intended hosts.
+2. Measure address exposure to relay operators and Veilid route hops for the intended policies. If a policy requires relay-only transfer, enforce it across reconnects.
+3. Check release packaging and dependency readiness before selecting packages for Phase 1.
