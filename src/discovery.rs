@@ -19,7 +19,7 @@ use serde::Serialize;
 use tokio::time::timeout;
 use url::Url;
 
-use crate::{print_json, read_key};
+use crate::{coordinator::Coordinator, print_json, read_key, remote};
 
 #[derive(Args)]
 pub(crate) struct Serve {
@@ -37,7 +37,7 @@ pub(crate) struct Fetch {
     publisher: EndpointId,
     /// File for durable replay protection. Its parent directory must exist.
     replay_state: PathBuf,
-    /// Socket printed by `serve-project --loopback`.
+    /// Socket printed by the publisher in loopback mode.
     #[arg(long, requires = "loopback")]
     loopback_peer: Option<SocketAddr>,
     #[command(flatten)]
@@ -45,7 +45,7 @@ pub(crate) struct Fetch {
 }
 
 #[derive(Args)]
-struct NetworkOptions {
+pub(crate) struct NetworkOptions {
     /// Bind only to localhost, with relays and lookup disabled.
     #[arg(long, conflicts_with_all = ["relay_url", "lookup_url", "ca", "path_policy"])]
     loopback: bool,
@@ -70,7 +70,12 @@ enum PathPolicy {
 }
 
 impl NetworkOptions {
-    async fn bind(self, key: Option<SecretKey>, limits: Limits) -> Result<Transport> {
+    async fn bind(
+        self,
+        key: Option<SecretKey>,
+        publish: bool,
+        limits: Limits,
+    ) -> Result<Transport> {
         for url in self
             .relay_url
             .iter()
@@ -102,7 +107,6 @@ impl NetworkOptions {
                 Ok(CaTlsConfig::embedded().with_extra_roots(roots))
             })
             .transpose()?;
-        let publish = key.is_some();
         let config = Config {
             policy,
             relays: self.relay_url.into_iter().collect(),
@@ -130,60 +134,100 @@ impl Serve {
             File::open(self.signed_catalog).context("open signed project catalog")?,
         )
         .context("read signed project catalog")?;
-        let endpoint_key = SecretKey::from_bytes(&read_key(&self.endpoint_key_file)?.to_bytes());
-        ensure!(
-            endpoint_key.public().as_bytes() != &self.project_key.0,
-            "use a separate key for the endpoint"
-        );
-        let limits = Limits::default();
-        let service = Catalog::new(self.project_key, &catalog, limits.max_response_bytes)?;
-        let handler = RpcHandler::new(limits, move |_, request: Vec<u8>| {
-            std::future::ready(service.respond(&request))
-        })?;
-        let loopback = self.network.loopback;
-        let transport = self.network.bind(Some(endpoint_key), limits).await?;
-        let endpoint = transport.endpoint();
-        let router = Router::builder(endpoint.clone())
-            .accept(ALPN, handler)
-            .spawn();
-        let outcome = async {
-            let loopback_addr = if loopback {
-                Some(
-                    endpoint
-                        .bound_sockets()
-                        .into_iter()
-                        .find(|addr| addr.ip().is_loopback())
-                        .context("endpoint has no bound loopback socket")?,
-                )
-            } else {
-                timeout(limits.operation_timeout, endpoint.online())
-                    .await
-                    .context("relay did not come online")?;
-                None
-            };
-            #[derive(Serialize)]
-            struct Publisher {
-                endpoint_id: EndpointId,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                loopback_addr: Option<SocketAddr>,
-            }
-            print_json(&Publisher {
-                endpoint_id: endpoint.id(),
-                loopback_addr,
-            })?;
-            tokio::signal::ctrl_c().await.context("wait for Ctrl-C")
-        }
-        .await;
-        let shutdown = timeout(limits.shutdown_timeout, router.shutdown())
-            .await
-            .context("project router shutdown timed out")
-            .and_then(|result| result.context("shut down project router"));
-        outcome.and(shutdown)
+        serve(
+            self.network,
+            self.endpoint_key_file,
+            self.project_key,
+            catalog,
+            None,
+        )
+        .await
     }
+}
+
+pub(crate) async fn serve(
+    network: NetworkOptions,
+    endpoint_key_file: PathBuf,
+    project_key: PublicKey,
+    catalog: SignedProject,
+    coordinator: Option<Arc<Coordinator>>,
+) -> Result<()> {
+    let endpoint_key = SecretKey::from_bytes(&read_key(&endpoint_key_file)?.to_bytes());
+    ensure!(
+        endpoint_key.public().as_bytes() != &project_key.0,
+        "use a separate key for the endpoint"
+    );
+    let limits = Limits::default();
+    let catalog = Catalog::new(project_key, &catalog, limits.max_response_bytes)?;
+    let handler = RpcHandler::new(limits, move |peer, request: Vec<u8>| {
+        let catalog = catalog.clone();
+        let coordinator = coordinator.clone();
+        async move {
+            if request.first() == Some(&remote::WORK_OPERATION) {
+                let coordinator =
+                    coordinator.context("work RPC is unavailable on this publisher")?;
+                tokio::task::spawn_blocking(move || {
+                    remote::respond(&coordinator, peer, &request[1..])
+                })
+                .await
+                .context("join coordinator request")?
+            } else {
+                catalog.respond(&request)
+            }
+        }
+    })?;
+    let loopback = network.loopback;
+    let transport = network.bind(Some(endpoint_key), true, limits).await?;
+    let endpoint = transport.endpoint();
+    let router = Router::builder(endpoint.clone())
+        .accept(ALPN, handler)
+        .spawn();
+    let outcome = async {
+        let loopback_addr = if loopback {
+            Some(
+                endpoint
+                    .bound_sockets()
+                    .into_iter()
+                    .find(|addr| addr.ip().is_loopback())
+                    .context("endpoint has no bound loopback socket")?,
+            )
+        } else {
+            timeout(limits.operation_timeout, endpoint.online())
+                .await
+                .context("relay did not come online")?;
+            None
+        };
+        #[derive(Serialize)]
+        struct Publisher {
+            endpoint_id: EndpointId,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            loopback_addr: Option<SocketAddr>,
+        }
+        print_json(&Publisher {
+            endpoint_id: endpoint.id(),
+            loopback_addr,
+        })?;
+        tokio::signal::ctrl_c().await.context("wait for Ctrl-C")
+    }
+    .await;
+    let shutdown = timeout(limits.shutdown_timeout, router.shutdown())
+        .await
+        .context("project router shutdown timed out")
+        .and_then(|result| result.context("shut down project router"));
+    outcome.and(shutdown)
 }
 
 impl Fetch {
     pub(crate) async fn run(self) -> Result<()> {
+        let reader = self.connect(None).await?;
+        let catalog = reader.fetch().await;
+        let shutdown = reader.transport.shutdown().await;
+        let catalog = catalog?;
+        shutdown?;
+        print_json(&catalog)
+    }
+
+    pub(crate) async fn connect(self, key: Option<SecretKey>) -> Result<Reader> {
         let mut publisher = EndpointAddr::new(self.publisher);
         if self.network.loopback {
             let addr = self
@@ -195,13 +239,31 @@ impl Fetch {
             );
             publisher = publisher.with_ip_addr(addr);
         }
-        let transport = self.network.bind(None, Limits::default()).await?;
-        let replay = Arc::new(ReplayGuard::open(self.replay_state));
-        let catalog = project::fetch(&transport, publisher, self.project_key, replay).await;
-        let shutdown = transport.shutdown().await;
-        let catalog = catalog?;
-        shutdown?;
-        print_json(&catalog)
+        Ok(Reader {
+            transport: self.network.bind(key, false, Limits::default()).await?,
+            publisher,
+            project_key: self.project_key,
+            replay: Arc::new(ReplayGuard::open(self.replay_state)),
+        })
+    }
+}
+
+pub(crate) struct Reader {
+    pub transport: Transport,
+    pub publisher: EndpointAddr,
+    project_key: PublicKey,
+    replay: Arc<ReplayGuard>,
+}
+
+impl Reader {
+    pub(crate) async fn fetch(&self) -> Result<SignedProject> {
+        project::fetch(
+            &self.transport,
+            self.publisher.clone(),
+            self.project_key,
+            self.replay.clone(),
+        )
+        .await
     }
 }
 

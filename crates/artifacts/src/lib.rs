@@ -3,12 +3,15 @@
 //! Callers of `copy_verified` must only publish the output after it succeeds.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use hydra_protocol::{ArtifactRef, Digest};
 use tempfile::NamedTempFile;
 use thiserror::Error;
+
+/// Maximum allocation and response size for a single artifact chunk.
+pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -94,6 +97,42 @@ impl Cache {
 
     pub fn verify(&self, artifact: ArtifactRef) -> Result<(), CacheError> {
         self.verify_ref(&artifact)
+    }
+
+    /// Read a bounded range from a cached artifact without rehashing it.
+    ///
+    /// The returned bytes are not independently verified. A receiver must import
+    /// the complete artifact through `Cache::import` before publishing it.
+    pub fn read_chunk(
+        &self,
+        artifact: ArtifactRef,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, CacheError> {
+        if max_bytes > MAX_CHUNK_BYTES {
+            return Err(CacheError::SizeOverflow);
+        }
+        if offset > artifact.size {
+            return Err(CacheError::Integrity);
+        }
+        let mut input = File::open(self.path(&artifact))?;
+        if input.metadata()?.len() != artifact.size {
+            return Err(CacheError::Integrity);
+        }
+        let count = usize::try_from((artifact.size - offset).min(max_bytes as u64))
+            .map_err(|_| CacheError::SizeOverflow)?;
+        let mut bytes = vec![0; count];
+        input.seek(SeekFrom::Start(offset))?;
+        match input.read_exact(&mut bytes) {
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(CacheError::Integrity);
+            }
+            result => result?,
+        }
+        if input.metadata()?.len() != artifact.size {
+            return Err(CacheError::Integrity);
+        }
+        Ok(bytes)
     }
 
     /// Copy to an unpublished output, returning success only after verification.
@@ -213,6 +252,37 @@ mod tests {
         ));
         assert!(!dest.path(&artifact).exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn chunk_reads_are_bounded_and_check_file_size() {
+        let (_dir, cache) = cache();
+        let artifact = cache.insert(&b"hello"[..]).unwrap();
+        assert_eq!(cache.read_chunk(artifact, 0, 2).unwrap(), b"he");
+        assert_eq!(
+            cache.read_chunk(artifact, 3, MAX_CHUNK_BYTES).unwrap(),
+            b"lo"
+        );
+        assert!(cache.read_chunk(artifact, 5, 10).unwrap().is_empty());
+        assert!(cache.read_chunk(artifact, 0, 0).unwrap().is_empty());
+        assert!(matches!(
+            cache.read_chunk(artifact, 6, 1),
+            Err(CacheError::Integrity)
+        ));
+        assert!(matches!(
+            cache.read_chunk(artifact, 0, usize::MAX),
+            Err(CacheError::SizeOverflow)
+        ));
+        fs::write(cache.path(&artifact), b"hi").unwrap();
+        assert!(matches!(
+            cache.read_chunk(artifact, 0, 1),
+            Err(CacheError::Integrity)
+        ));
+        fs::write(cache.path(&artifact), b"hello extra").unwrap();
+        assert!(matches!(
+            cache.read_chunk(artifact, 5, 1),
+            Err(CacheError::Integrity)
+        ));
     }
 
     #[test]

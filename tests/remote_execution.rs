@@ -1,0 +1,197 @@
+#![cfg(feature = "network")]
+
+use hydra_protocol::{ArtifactRef, Digest, Project, Recipe, SignedResult, Task};
+use serde_json::Value;
+use std::{
+    fs,
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn command(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hydra"));
+    cmd.current_dir(root).args(args);
+    cmd
+}
+fn run(root: &Path, args: &[&str]) -> (bool, String, String) {
+    let stdout = tempfile::tempfile().unwrap();
+    let stderr = tempfile::tempfile().unwrap();
+    let mut process = Process(
+        command(root, args)
+            .stdout(Stdio::from(stdout.try_clone().unwrap()))
+            .stderr(Stdio::from(stderr.try_clone().unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "command timed out: {args:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    use std::io::{Read, Seek};
+    let read = |mut file: fs::File| {
+        file.rewind().unwrap();
+        let mut s = String::new();
+        file.read_to_string(&mut s).unwrap();
+        s
+    };
+    (status.success(), read(stdout), read(stderr))
+}
+fn ok(root: &Path, args: &[&str]) -> String {
+    let (success, stdout, stderr) = run(root, args);
+    assert!(success, "{args:?}: {stderr}");
+    stdout
+}
+
+#[test]
+fn remote_worker_transfers_and_submits_verified_artifacts() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let project = ok(root, &["keygen", "project.key"]);
+    let worker = ok(root, &["keygen", "worker.key"]);
+    ok(root, &["keygen", "outsider.key"]);
+    ok(root, &["keygen", "endpoint.key"]);
+    let pin = project.trim();
+    let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+    fs::write(root.join("input"), &data).unwrap();
+    let input: ArtifactRef =
+        serde_json::from_str(&ok(root, &["cache-add", "coordinator/artifacts", "input"])).unwrap();
+    let catalog = Project {
+        generation: 5,
+        workers: vec![worker.trim().parse().unwrap()],
+        tasks: vec![Task {
+            id: 42,
+            input,
+            recipe: Recipe::Blake3,
+        }],
+    };
+    fs::write(
+        root.join("catalog.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
+    let signed = ok(root, &["sign-project", "project.key", "catalog.json"]);
+    fs::write(root.join("project.json"), signed).unwrap();
+    ok(root, &["init", "coordinator", pin, "project.json"]);
+    let server_out = root.join("server.out");
+    let server_err = root.join("server.err");
+    let mut server = Process(
+        command(
+            root,
+            &[
+                "serve-coordinator",
+                "coordinator",
+                pin,
+                "endpoint.key",
+                "--loopback",
+            ],
+        )
+        .stdout(Stdio::from(fs::File::create(&server_out).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&server_err).unwrap()))
+        .spawn()
+        .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let identity: Value = loop {
+        if let Ok(value) = serde_json::from_slice(&fs::read(&server_out).unwrap()) {
+            break value;
+        }
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "server exited: {}",
+            fs::read_to_string(&server_err).unwrap()
+        );
+        assert!(Instant::now() < deadline, "server startup timed out");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let endpoint = identity["endpoint_id"].as_str().unwrap();
+    let addr = identity["loopback_addr"].as_str().unwrap();
+    let args = |key| {
+        vec![
+            "work-remote",
+            pin,
+            endpoint,
+            "replay.json",
+            key,
+            "worker-cache",
+            "--once",
+            "--loopback",
+            "--loopback-peer",
+            addr,
+        ]
+    };
+    let (success, _, stderr) = run(root, &args("outsider.key"));
+    assert!(!success && stderr.contains("allowlist"), "{stderr}");
+    let status: Value = serde_json::from_str(&ok(root, &["status", "coordinator", pin])).unwrap();
+    assert!(status["tasks"][0]["lease"].is_null());
+    assert!(status["tasks"][0]["accepted"].is_null());
+
+    let source = root
+        .join("coordinator/artifacts")
+        .join(input.digest.to_string());
+    let mut corrupt = data.clone();
+    corrupt[0] ^= 1;
+    fs::write(&source, corrupt).unwrap();
+    let (success, _, stderr) = run(root, &args("worker.key"));
+    assert!(
+        !success && stderr.contains("verify and publish downloaded input"),
+        "{stderr}"
+    );
+    assert!(
+        !root
+            .join("worker-cache")
+            .join(input.digest.to_string())
+            .exists()
+    );
+    let status: Value = serde_json::from_str(&ok(root, &["status", "coordinator", pin])).unwrap();
+    assert!(status["tasks"][0]["accepted"].is_null());
+    let attempt = status["tasks"][0]["lease"]["attempt"].as_u64().unwrap();
+    fs::write(source, &data).unwrap();
+    let result: SignedResult = serde_json::from_str(&ok(root, &args("worker.key"))).unwrap();
+    result.verify().unwrap();
+    assert_eq!(result.signer.to_string(), worker.trim());
+    assert_eq!(result.result.task, 42);
+    let status: Value = serde_json::from_str(&ok(root, &["status", "coordinator", pin])).unwrap();
+    assert_eq!(result.result.attempt, attempt);
+    assert_eq!(
+        status["tasks"][0]["accepted"],
+        serde_json::to_value(&result).unwrap()
+    );
+    assert!(ok(root, &args("worker.key")).is_empty());
+    fs::write(root.join("input.json"), serde_json::to_vec(&input).unwrap()).unwrap();
+    ok(
+        root,
+        &["cache-get", "worker-cache", "input.json", "worker-input"],
+    );
+    assert_eq!(fs::read(root.join("worker-input")).unwrap(), data);
+    fs::write(
+        root.join("output.json"),
+        serde_json::to_vec(&result.result.output).unwrap(),
+    )
+    .unwrap();
+    ok(
+        root,
+        &[
+            "cache-get",
+            "coordinator/artifacts",
+            "output.json",
+            "output",
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("output")).unwrap(),
+        format!("{}\n", Digest(*blake3::hash(&data).as_bytes()))
+    );
+}

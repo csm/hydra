@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use hydra_artifacts::Cache;
+use hydra_protocol::work::Assignment;
 use hydra_protocol::{ArtifactRef, Digest, PublicKey, Recipe, SignedProject, SignedResult, Task};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -21,13 +22,6 @@ struct Lease {
     worker: PublicKey,
     attempt: u64,
     expires_at_ms: u64,
-}
-
-pub(crate) struct Assignment {
-    pub project: PublicKey,
-    pub generation: u64,
-    pub task: Task,
-    pub attempt: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -108,6 +102,121 @@ impl Coordinator {
         Ok(assignment)
     }
 
+    #[cfg(feature = "network")]
+    pub fn project(&self) -> Result<SignedProject> {
+        let _lock = self.lock()?;
+        Ok(self.load()?.project)
+    }
+
+    #[cfg(feature = "network")]
+    pub fn claim_remote(
+        &self,
+        worker: PublicKey,
+        project: PublicKey,
+        generation: u64,
+    ) -> Result<Option<hydra_protocol::work::Assignment>> {
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        state.authorize(worker)?;
+        ensure!(project == state.project.signer, "project key mismatch");
+        ensure!(
+            generation == state.project.project.generation,
+            "project generation mismatch"
+        );
+        let now = now_ms()?;
+        if let Some((task, lease)) = state.project.project.tasks.iter().find_map(|task| {
+            state
+                .leases
+                .get(&task.id)
+                .filter(|lease| lease.worker == worker && now < lease.expires_at_ms)
+                .map(|lease| (task, lease))
+        }) {
+            // A previous claim may have renamed state before its directory sync failed.
+            self.sync_state()?;
+            return Ok(Some(hydra_protocol::work::Assignment {
+                project,
+                generation,
+                task: task.clone(),
+                attempt: lease.attempt,
+            }));
+        }
+        let expires_at_ms = now
+            .checked_add(u64::from(state.lease_seconds.get()) * 1000)
+            .context("lease duration exceeds supported range")?;
+        let assignment = state.claim(worker, now, expires_at_ms)?;
+        if assignment.is_some() {
+            self.save(&state, false)?;
+        }
+        Ok(assignment)
+    }
+
+    #[cfg(feature = "network")]
+    pub fn read_remote_input(
+        &self,
+        worker: PublicKey,
+        lease: hydra_protocol::work::LeaseRef,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let artifact = {
+            let _lock = self.lock()?;
+            let state = self.load()?;
+            state.authorize(worker)?;
+            ensure!(
+                lease.project == state.project.signer,
+                "project key mismatch"
+            );
+            ensure!(
+                lease.generation == state.project.project.generation,
+                "project generation mismatch"
+            );
+            let task = state
+                .project
+                .project
+                .tasks
+                .iter()
+                .find(|task| task.id == lease.task)
+                .context("unknown task")?;
+            let current = state.leases.get(&task.id).context("task has no lease")?;
+            ensure!(
+                current.worker == worker
+                    && current.attempt == lease.attempt
+                    && now_ms()? < current.expires_at_ms,
+                "request does not match a live lease"
+            );
+            task.input
+        };
+        // Authorization is a snapshot at request time. Artifacts are immutable, so
+        // the bounded disk read can finish after the lease expires or is replaced.
+        Ok(self.cache.read_chunk(artifact, offset, max_bytes)?)
+    }
+
+    #[cfg(feature = "network")]
+    pub fn submit_remote(
+        &self,
+        worker: PublicKey,
+        result: SignedResult,
+        output: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            worker == result.signer,
+            "connection identity does not match result signer"
+        );
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let commit = state.needs_commit(&result, now_ms()?)?;
+        // Import also verifies the supplied bytes on an idempotent replay.
+        self.cache.import(result.result.output, output)?;
+        if commit {
+            state.leases.remove(&result.result.task);
+            state.accepted.insert(result.result.task, result);
+            self.save(&state, false)?;
+        } else {
+            self.sync_state()?;
+        }
+        Ok(())
+    }
+
     pub fn authorize(&self, worker: PublicKey) -> Result<()> {
         let _lock = self.lock()?;
         self.load()?.authorize(worker)
@@ -128,6 +237,7 @@ impl Coordinator {
             self.save(&state, false)?;
         } else {
             self.cache.verify(output)?;
+            self.sync_state()?;
         }
         Ok(())
     }
@@ -177,6 +287,12 @@ impl Coordinator {
         let state: State = serde_json::from_reader(file).context("read coordinator state")?;
         state.project.verify(self.trusted_project)?;
         Ok(state)
+    }
+
+    fn sync_state(&self) -> Result<()> {
+        File::open(self.state_path())?.sync_all()?;
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
     }
 
     fn save(&self, state: &State, initial: bool) -> Result<()> {
@@ -386,6 +502,156 @@ mod tests {
         assert_eq!(reopened.status()?.tasks[0].accepted, Some(signed));
         assert!(reopened.status()?.tasks[0].lease.is_none());
         cache.verify(output)?;
+        Ok(())
+    }
+    #[cfg(feature = "network")]
+    #[test]
+    fn remote_identity_lease_and_replay_are_checked() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = Cache::open(root.path().join("artifacts"))?;
+        let input = cache.insert(&b"synthetic input"[..])?;
+        let project_key = SigningKey::from_bytes(&[11; 32]);
+        let worker = SigningKey::from_bytes(&[12; 32]);
+        let other = SigningKey::from_bytes(&[13; 32]);
+        let project = PublicKey::from(&project_key);
+        let worker_id = PublicKey::from(&worker);
+        let other_id = PublicKey::from(&other);
+        let signed_project = SignedProject::sign(
+            Project {
+                generation: 7,
+                workers: vec![worker_id, other_id],
+                tasks: vec![Task {
+                    id: 1,
+                    input,
+                    recipe: Recipe::Blake3,
+                }],
+            },
+            &project_key,
+        )?;
+        Coordinator::initialize(
+            root.path(),
+            project,
+            signed_project.clone(),
+            NonZeroU32::new(60).unwrap(),
+        )?;
+        let coordinator = Coordinator::open(root.path(), project)?;
+        assert_eq!(coordinator.project()?, signed_project);
+        assert!(coordinator.claim_remote(worker_id, project, 8).is_err());
+        assert!(
+            coordinator
+                .claim_remote(
+                    PublicKey::from(&SigningKey::from_bytes(&[14; 32])),
+                    project,
+                    7
+                )
+                .is_err()
+        );
+        let assignment = coordinator.claim_remote(worker_id, project, 7)?.unwrap();
+        assert_eq!(
+            coordinator.claim_remote(worker_id, project, 7)?,
+            Some(assignment.clone())
+        );
+        let lease = hydra_protocol::work::LeaseRef::from(&assignment);
+        assert_eq!(
+            coordinator.read_remote_input(worker_id, lease, 2, 4)?,
+            b"nthe"
+        );
+        assert!(
+            coordinator
+                .read_remote_input(other_id, lease, 0, 4)
+                .is_err()
+        );
+        let mut stale = lease;
+        stale.attempt += 1;
+        assert!(
+            coordinator
+                .read_remote_input(worker_id, stale, 0, 4)
+                .is_err()
+        );
+        {
+            let _lock = coordinator.lock()?;
+            let mut state = coordinator.load()?;
+            state.leases.get_mut(&lease.task).unwrap().expires_at_ms = 0;
+            coordinator.save(&state, false)?;
+        }
+        let coordinator = Coordinator::open(root.path(), project)?;
+        let retry = coordinator.claim_remote(other_id, project, 7)?.unwrap();
+        assert!(retry.attempt > assignment.attempt);
+        assert!(
+            coordinator
+                .read_remote_input(worker_id, lease, 0, 4)
+                .is_err()
+        );
+        let retry_lease = hydra_protocol::work::LeaseRef::from(&retry);
+        assert_eq!(
+            coordinator.read_remote_input(other_id, retry_lease, 0, 4)?,
+            b"synt"
+        );
+        let stale_bytes = recipe_output(&assignment.task).into_bytes();
+        let stale_output = ArtifactRef {
+            digest: Digest(*blake3::hash(&stale_bytes).as_bytes()),
+            size: stale_bytes.len() as u64,
+        };
+        let stale_result = SignedResult::sign(
+            TaskResult {
+                project,
+                generation: 7,
+                task: 1,
+                attempt: assignment.attempt,
+                output: stale_output,
+            },
+            &worker,
+        );
+        assert!(
+            coordinator
+                .submit_remote(worker_id, stale_result, &stale_bytes)
+                .is_err()
+        );
+        let assignment = retry;
+        let worker_id = other_id;
+        let worker = other;
+        let lease = retry_lease;
+        let bytes = recipe_output(&assignment.task).into_bytes();
+        let output = ArtifactRef {
+            digest: Digest(*blake3::hash(&bytes).as_bytes()),
+            size: bytes.len() as u64,
+        };
+        let result = SignedResult::sign(
+            TaskResult {
+                project,
+                generation: 7,
+                task: 1,
+                attempt: assignment.attempt,
+                output,
+            },
+            &worker,
+        );
+        assert!(
+            coordinator
+                .submit_remote(
+                    PublicKey::from(&SigningKey::from_bytes(&[12; 32])),
+                    result.clone(),
+                    &bytes
+                )
+                .is_err()
+        );
+        assert!(
+            coordinator
+                .submit_remote(worker_id, result.clone(), b"wrong")
+                .is_err()
+        );
+        coordinator.submit_remote(worker_id, result.clone(), &bytes)?;
+        assert!(
+            coordinator
+                .read_remote_input(worker_id, lease, 0, 4)
+                .is_err()
+        );
+        assert!(
+            coordinator
+                .submit_remote(worker_id, result.clone(), b"wrong")
+                .is_err()
+        );
+        Coordinator::open(root.path(), project)?.submit_remote(worker_id, result, &bytes)?;
         Ok(())
     }
 }

@@ -1,6 +1,8 @@
 mod coordinator;
 #[cfg(feature = "network")]
 mod discovery;
+#[cfg(feature = "network")]
+mod remote;
 mod worker;
 
 use std::fs::File;
@@ -69,6 +71,12 @@ enum Command {
     /// Fetch and verify a catalog against a pinned project key.
     #[cfg(feature = "network")]
     FetchProject(discovery::Fetch),
+    /// Serve a coordinator and its signed project catalog over Iroh.
+    #[cfg(feature = "network")]
+    ServeCoordinator(remote::Serve),
+    /// Claim tasks and exchange verified artifacts with a remote coordinator.
+    #[cfg(feature = "network")]
+    WorkRemote(remote::Work),
 }
 
 fn main() -> Result<()> {
@@ -134,6 +142,10 @@ fn main() -> Result<()> {
         Command::ServeProject(args) => discovery::run(args.run())?,
         #[cfg(feature = "network")]
         Command::FetchProject(args) => discovery::run(args.run())?,
+        #[cfg(feature = "network")]
+        Command::ServeCoordinator(args) => discovery::run(args.run())?,
+        #[cfg(feature = "network")]
+        Command::WorkRemote(args) => discovery::run(args.run())?,
     }
     Ok(())
 }

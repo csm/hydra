@@ -2,13 +2,22 @@
 
 Updated December 12, 2026.
 
-**Phase 1 has started.** Hydra can serve and fetch a signed project catalog over Iroh and retain the reader's highest verified generation across restarts. The signed protocol, filesystem artifact cache, coordinator, and worker run locally. Phase 0 selected Iroh for control messages and artifact transfer after passing the gates on the tested Mac–EC2 topology. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
+**Phase 1 supports remote execution of the `Blake3` recipe.** A worker can discover a signed project catalog, claim a task using its enrolled Iroh identity, fetch a verified input, and submit a signed result with its output bytes. The coordinator uses the same durable lease and acceptance state for local and remote work. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
 
 ## Next work
 
-1. Connect the coordinator and worker to the network adapter. Bind claims and submissions to an authenticated worker identity, then add verified artifact transfer and retry after interrupted leases. Verify the full flow on separate machines. [Phase 1 run guide](phase-1.md) · [Design](../DESIGN.md)
+1. Measure Phase 1 execution and failure recovery across separate uplinks. Add a resumable bulk artifact transport for larger workloads and verify interrupted transfers with retained bytes. [Phase 1 run guide](phase-1.md) · [Design](../DESIGN.md)
 2. Run participant traffic only through self-hosted relay and lookup services that follow the [operator policy](operator-policy.md). Verify n0 public-service retention before recommending those services for participants.
 3. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
+
+## Phase 1 remote execution · December 12, 2026
+
+- `serve-coordinator` and `work-remote` use the opt-in `network` feature. The signed catalog enrolls worker keys. Iroh authenticates the caller, and the coordinator checks input reads and submissions against the caller's lease. Repeated claims recover the live attempt and an identical result submission is idempotent. A later claim after expiry receives a new attempt. [Run guide](phase-1.md#run-a-coordinator-and-worker-over-iroh)
+- Workers fetch input in 256 KiB chunks and publish to their cache only after full size and BLAKE3 verification. The worker's per-input limit defaults to 128 MiB. The coordinator verifies the uploaded `Blake3` output before accepting a result. Recovery reuses verified artifacts and restarts any unfinished input from the beginning.
+- The CLI integration test rejects a worker outside the allowlist and a same-size corrupt artifact, then completes the original lease after the source bytes are restored. Coordinator tests cover stale attempts, cross-worker access, and exact-replay verification.
+- On the arm64 maintainer Mac with macOS 26.5.2 and Rust 1.97.1, direct loopback and relay-only loopback both passed a synthetic 8 MiB run. The first worker was stopped with a live lease. A second worker got no task until expiry, then verified the input, returned a signed result, and left one accepted output. The hosted run used Iroh 1.5.0, self-hosted `iroh-relay` 1.7.0 and `iroh-dns-server` 1.5.0 with a private HTTPS CA and Mainline disabled. The pkarr proxy counted four successful GETs and one PUT.
+- The same 8 MiB lease-expiry workflow passed with the coordinator on the maintainer Mac and the second worker on the x86-64 Ubuntu 22.04.5 LTS NUC, both using Rust 1.97.1. The NUC ran a `cargo build --features network --locked` build from the same sources. Reverse SSH forwarding over Tailscale let the NUC reach the same private HTTPS relay and pkarr services. The NUC verified the input with `cache-get`, and the Mac verified the single accepted signed output. The forwarding session and test services were stopped and the NUC test directory was removed. A native path across separate uplinks remains to be tested.
+- `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (24 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed on the maintainer Mac.
 
 ## Phase 1 catalog discovery · December 12, 2026
 
@@ -16,7 +25,7 @@ Updated December 12, 2026.
 - The gossip helper exchanges untrusted update hints on topics derived from project signing keys. The CLI currently serves a fixed catalog through request/reply. Iroh Gossip 0.103.0 registers its own lookup, which can introduce relay URLs outside the adapter's filter. Wire subscriber-triggered fetches into participant operation after filtering that path or enforcing relay egress at deployment.
 - On the arm64 maintainer Mac with macOS 26.5.2 and Rust 1.97.1, separate CLI processes fetched the same synthetic catalog twice and rejected an older signed catalog after the publisher restarted with the same endpoint key. Both direct loopback and relay-only loopback passed. The hosted loopback used Iroh 1.5.0, self-hosted `iroh-relay` 1.7.0 and `iroh-dns-server` 1.5.0 behind HTTPS with a private CA and Mainline disabled. The lookup proxy counted three successful GETs and two successful PUTs. All traffic stayed on the test host.
 - `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (20 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed.
-- The integrated task and artifact workflow and a new separate-machine Phase 1 run are pending. The same-host reconnect test restarts a publisher and reuses the reader process. The Phase 0 separate-network results below are the last WAN measurements.
+- The same-host reconnect test restarts a publisher and reuses the reader process. The Phase 0 separate-network results below are the last WAN measurements.
 
 ## Phase 0 close-out · December 12, 2026
 
@@ -40,7 +49,7 @@ The probe still opens a connection for each request and tracks fetch and watch r
 
 ## Phase 1 local execution
 
-Two local workers completed distinct tasks, and the coordinator demonstrated stale-attempt rejection, idempotent replay after restart, and reassignment after an interrupted lease expired. Separate-machine discovery, transport, and retry still need an end-to-end Phase 1 run. [Local execution results](handoff-history.md#phase-1-local-execution--december-11-2026)
+Two local workers completed distinct tasks, and the coordinator demonstrated stale-attempt rejection, idempotent replay after restart, and reassignment after an interrupted lease expired. [Local execution results](handoff-history.md#phase-1-local-execution--december-11-2026)
 
 ## Dependency and package review
 

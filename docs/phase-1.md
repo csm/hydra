@@ -74,4 +74,23 @@ Give the reader the project key and publisher endpoint ID through a trusted chan
 
 For hosted discovery, replace the loopback options on both commands with `--relay-url "$relay_url" --lookup-url "$lookup_url"`. Use the same relay for both peers. The lookup URL should include the service's `/pkarr` path. Both services use HTTPS and follow the [operator policy](operator-policy.md). If the services use a private CA, pass `--ca "$ca_pem"` on both commands. Hosted discovery defaults to `relay-only`. With explicit `--path-policy any`, peers can also form direct paths. The lookup record contains only relay addresses under either policy. The publisher prints its endpoint ID once the relay is online. Lookup publication happens asynchronously, so a fetch can be retried if the lookup record is still being published.
 
-The network commands exchange catalogs. Workers still use the local coordinator and filesystem for tasks and artifacts. The [handoff](handoff.md) records the remaining distributed checks.
+## Run a coordinator and worker over Iroh
+
+In the local example, use `cargo build --locked --features network` for the build step and stop after `init`. Generate an endpoint key for the coordinator as shown above. Start the coordinator from the demo directory.
+
+```sh
+"$hydra" serve-coordinator coordinator "$project_key" endpoint.key --loopback
+```
+
+In a second terminal, use the endpoint ID and socket printed by the coordinator. Use the worker key enrolled in `catalog.json` and a worker-local cache and replay file.
+
+```sh
+"$hydra" work-remote "$project_key" "$publisher_id" worker-replay.json \
+  worker.key remote-cache --once --loopback --loopback-peer "$publisher_address"
+```
+
+For separate machines, use the hosted HTTPS options above on both commands. Generate the worker key on the worker host and enroll its public key before signing and initializing the project. Share the project key and coordinator endpoint ID through a trusted channel. Use `status` and `cache-get` on the coordinator host to inspect accepted work and export verified output.
+
+Iroh authenticates the worker with its enrolled Ed25519 key. A repeated claim by the same worker returns its current live lease. After the lease expires, any enrolled worker can claim the task under a new attempt. The coordinator checks the worker identity, lease, signature, recipe output, and uploaded bytes before accepting a result.
+
+The worker reads input in 256 KiB chunks and verifies the complete size and BLAKE3 digest before publishing to its local cache. Completed artifacts are reusable. A new attempt can fetch an unfinished artifact from the beginning. `--max-input-bytes` sets the worker's per-artifact limit, which defaults to 128 MiB. The small `Blake3` output is uploaded with the signed submission. [Handoff](handoff.md)
