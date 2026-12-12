@@ -2,16 +2,13 @@
 //!
 //! Callers of `copy_verified` must only publish the output after it succeeds.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use hydra_protocol::{ArtifactRef, Digest};
 use tempfile::NamedTempFile;
 use thiserror::Error;
-
-/// Maximum allocation and response size for a single artifact chunk.
-pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -21,6 +18,8 @@ pub enum CacheError {
     Integrity,
     #[error("artifact is too large")]
     SizeOverflow,
+    #[error("partial artifact is in use by another handle")]
+    Busy,
 }
 
 #[derive(Debug, Clone)]
@@ -99,40 +98,16 @@ impl Cache {
         self.verify_ref(&artifact)
     }
 
-    /// Read a bounded range from a cached artifact without rehashing it.
+    /// Open the cached file for `artifact` for reading.
     ///
-    /// The returned bytes are not independently verified. A receiver must import
-    /// the complete artifact through `Cache::import` before publishing it.
-    pub fn read_chunk(
-        &self,
-        artifact: ArtifactRef,
-        offset: u64,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, CacheError> {
-        if max_bytes > MAX_CHUNK_BYTES {
-            return Err(CacheError::SizeOverflow);
-        }
-        if offset > artifact.size {
+    /// The file length must equal `artifact.size`; the content is not rehashed.
+    /// The receiver must verify the complete artifact before publishing it.
+    pub fn open_reader(&self, artifact: ArtifactRef) -> Result<File, CacheError> {
+        let file = File::open(self.path(&artifact))?;
+        if file.metadata()?.len() != artifact.size {
             return Err(CacheError::Integrity);
         }
-        let mut input = File::open(self.path(&artifact))?;
-        if input.metadata()?.len() != artifact.size {
-            return Err(CacheError::Integrity);
-        }
-        let count = usize::try_from((artifact.size - offset).min(max_bytes as u64))
-            .map_err(|_| CacheError::SizeOverflow)?;
-        let mut bytes = vec![0; count];
-        input.seek(SeekFrom::Start(offset))?;
-        match input.read_exact(&mut bytes) {
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(CacheError::Integrity);
-            }
-            result => result?,
-        }
-        if input.metadata()?.len() != artifact.size {
-            return Err(CacheError::Integrity);
-        }
-        Ok(bytes)
+        Ok(file)
     }
 
     /// Copy to an unpublished output, returning success only after verification.
@@ -149,6 +124,55 @@ impl Cache {
         Ok(())
     }
 
+    /// Open or create resumable staging for `artifact`.
+    ///
+    /// Staged bytes live in `<root>/partial/<digest>` and are never visible as
+    /// cache entries until `Partial::finish` verifies them. An exclusive
+    /// advisory lock on `<digest>.lock` is held for the `Partial`'s lifetime;
+    /// a second live handle gets `CacheError::Busy`. The lock file is a
+    /// zero-length file that is deliberately never deleted: removing it while
+    /// another opener may hold it would let two handles lock different inodes.
+    /// It costs one empty directory entry per artifact that was ever staged.
+    ///
+    /// A staged file longer than `artifact.size` is corrupt and is reset to 0.
+    pub fn partial(&self, artifact: ArtifactRef) -> Result<Partial, CacheError> {
+        let dir = self.root.join("partial");
+        fs::create_dir_all(&dir)?;
+        let name = artifact.digest.to_string();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{name}.lock")))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(CacheError::Busy),
+            Err(TryLockError::Error(err)) => return Err(err.into()),
+        }
+        let path = dir.join(&name);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        let mut offset = file.metadata()?.len();
+        if offset > artifact.size {
+            file.set_len(0)?;
+            offset = 0;
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(Partial {
+            cache: self.clone(),
+            artifact,
+            path,
+            file,
+            offset,
+            _lock: lock,
+        })
+    }
+
     /// Transfer a verified artifact without buffering it in memory.
     pub fn transfer_to(&self, destination: &Self, artifact: ArtifactRef) -> Result<(), CacheError> {
         match destination.verify_durable(&artifact) {
@@ -158,6 +182,95 @@ impl Cache {
         }
         let input = File::open(self.path(&artifact))?;
         destination.import(artifact, input)
+    }
+}
+
+/// Resumable, locked staging for one artifact. See `Cache::partial`.
+///
+/// Crash semantics: only bytes covered by a completed `sync` are guaranteed to
+/// survive a crash. Unsynced appended bytes may be lost or, on some
+/// filesystems, be replaced by garbage. That is safe because `finish` verifies
+/// the full size and BLAKE3 digest of the staged file before publishing, and
+/// deletes it on mismatch so the next attempt restarts at offset 0.
+#[derive(Debug)]
+pub struct Partial {
+    cache: Cache,
+    artifact: ArtifactRef,
+    path: PathBuf,
+    file: File,
+    offset: u64,
+    // Held (never read) so the advisory lock lasts as long as this handle.
+    _lock: File,
+}
+
+impl Partial {
+    pub fn artifact(&self) -> ArtifactRef {
+        self.artifact
+    }
+
+    /// Bytes retained so far (where to resume).
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Append at `offset()`. Fails with `Integrity`, leaving the staged file
+    /// unchanged, if the bytes would exceed `artifact.size`.
+    pub fn append(&mut self, bytes: &[u8]) -> Result<(), CacheError> {
+        let end = self
+            .offset
+            .checked_add(bytes.len() as u64)
+            .ok_or(CacheError::SizeOverflow)?;
+        if end > self.artifact.size {
+            return Err(CacheError::Integrity);
+        }
+        if let Err(err) = self.file.write_all(bytes) {
+            // Roll back a short write so offset() stays truthful.
+            let _ = self.file.set_len(self.offset);
+            let _ = self.file.seek(SeekFrom::Start(self.offset));
+            return Err(err.into());
+        }
+        self.offset = end;
+        Ok(())
+    }
+
+    /// Fsync retained data so `offset()` survives a crash.
+    pub fn sync(&mut self) -> Result<(), CacheError> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// Verify and publish. Requires `offset() == artifact.size`, otherwise
+    /// returns `Integrity` and keeps the staged bytes. On digest mismatch the
+    /// staged file is deleted and `Integrity` is returned. Publication has the
+    /// same durability and no-clobber semantics as `Cache::import`; an existing
+    /// valid entry is accepted.
+    pub fn finish(self) -> Result<(), CacheError> {
+        if self.offset != self.artifact.size {
+            return Err(CacheError::Integrity);
+        }
+        self.file.sync_all()?;
+        let input = File::open(&self.path)?;
+        let actual = hash_copy(input, io::sink(), Some(self.artifact.size))?;
+        if actual != self.artifact {
+            fs::remove_file(&self.path)?;
+            return Err(CacheError::Integrity);
+        }
+        let target = self.cache.path(&self.artifact);
+        match fs::hard_link(&self.path, &target) {
+            Ok(()) => self.cache.sync_directory()?,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                self.cache.verify_durable(&self.artifact)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        fs::remove_file(&self.path)?;
+        Ok(())
+    }
+
+    /// Delete the staged bytes.
+    pub fn discard(self) -> Result<(), CacheError> {
+        fs::remove_file(&self.path)?;
+        Ok(())
     }
 }
 
@@ -255,33 +368,30 @@ mod tests {
     }
 
     #[test]
-    fn chunk_reads_are_bounded_and_check_file_size() {
+    fn open_reader_checks_file_length() {
         let (_dir, cache) = cache();
         let artifact = cache.insert(&b"hello"[..]).unwrap();
-        assert_eq!(cache.read_chunk(artifact, 0, 2).unwrap(), b"he");
-        assert_eq!(
-            cache.read_chunk(artifact, 3, MAX_CHUNK_BYTES).unwrap(),
-            b"lo"
-        );
-        assert!(cache.read_chunk(artifact, 5, 10).unwrap().is_empty());
-        assert!(cache.read_chunk(artifact, 0, 0).unwrap().is_empty());
-        assert!(matches!(
-            cache.read_chunk(artifact, 6, 1),
-            Err(CacheError::Integrity)
-        ));
-        assert!(matches!(
-            cache.read_chunk(artifact, 0, usize::MAX),
-            Err(CacheError::SizeOverflow)
-        ));
+        let mut bytes = Vec::new();
+        cache
+            .open_reader(artifact)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"hello");
         fs::write(cache.path(&artifact), b"hi").unwrap();
         assert!(matches!(
-            cache.read_chunk(artifact, 0, 1),
+            cache.open_reader(artifact),
             Err(CacheError::Integrity)
         ));
         fs::write(cache.path(&artifact), b"hello extra").unwrap();
         assert!(matches!(
-            cache.read_chunk(artifact, 5, 1),
+            cache.open_reader(artifact),
             Err(CacheError::Integrity)
+        ));
+        fs::remove_file(cache.path(&artifact)).unwrap();
+        assert!(matches!(
+            cache.open_reader(artifact),
+            Err(CacheError::Io(_))
         ));
     }
 
@@ -322,5 +432,102 @@ mod tests {
             source.transfer_to(&dest, artifact),
             Err(CacheError::Integrity)
         ));
+    }
+
+    fn blob(len: usize) -> (Vec<u8>, ArtifactRef) {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let artifact = cache().1.insert(&data[..]).unwrap();
+        (data, artifact)
+    }
+
+    fn staged(dir: &tempfile::TempDir, artifact: &ArtifactRef) -> PathBuf {
+        dir.path().join("partial").join(artifact.digest.to_string())
+    }
+
+    #[test]
+    fn partial_resumes_and_finish_publishes() {
+        let (dir, cache) = cache();
+        let (data, artifact) = blob(1000);
+        let mut partial = cache.partial(artifact).unwrap();
+        assert_eq!(partial.offset(), 0);
+        partial.append(&data[..400]).unwrap();
+        partial.sync().unwrap();
+        drop(partial);
+
+        let mut partial = cache.partial(artifact).unwrap();
+        assert_eq!(partial.artifact(), artifact);
+        assert_eq!(partial.offset(), 400);
+        partial.append(&data[400..]).unwrap();
+        assert_eq!(partial.offset(), 1000);
+        partial.finish().unwrap();
+        cache.verify(artifact).unwrap();
+        assert!(!staged(&dir, &artifact).exists());
+    }
+
+    #[test]
+    fn partial_corruption_is_discarded_on_finish() {
+        let (dir, cache) = cache();
+        let (data, artifact) = blob(100);
+        let mut partial = cache.partial(artifact).unwrap();
+        let mut bad = data.clone();
+        bad[50] ^= 1;
+        partial.append(&bad).unwrap();
+        assert!(matches!(partial.finish(), Err(CacheError::Integrity)));
+        assert!(!staged(&dir, &artifact).exists());
+        assert!(cache.verify(artifact).is_err());
+        assert_eq!(cache.partial(artifact).unwrap().offset(), 0);
+    }
+
+    #[test]
+    fn partial_rejects_overlong_append_and_early_finish() {
+        let (dir, cache) = cache();
+        let (data, artifact) = blob(10);
+        let mut partial = cache.partial(artifact).unwrap();
+        partial.append(&data[..6]).unwrap();
+        assert!(matches!(
+            partial.append(&data[..5]),
+            Err(CacheError::Integrity)
+        ));
+        assert_eq!(partial.offset(), 6);
+        assert_eq!(fs::metadata(staged(&dir, &artifact)).unwrap().len(), 6);
+        assert!(matches!(partial.finish(), Err(CacheError::Integrity)));
+        assert_eq!(fs::metadata(staged(&dir, &artifact)).unwrap().len(), 6);
+        assert_eq!(cache.partial(artifact).unwrap().offset(), 6);
+    }
+
+    #[test]
+    fn partial_is_exclusive_while_open() {
+        let (_dir, cache) = cache();
+        let (_, artifact) = blob(10);
+        let first = cache.partial(artifact).unwrap();
+        assert!(matches!(cache.partial(artifact), Err(CacheError::Busy)));
+        drop(first);
+        cache.partial(artifact).unwrap();
+    }
+
+    #[test]
+    fn partial_overlong_staged_file_resets() {
+        let (dir, cache) = cache();
+        let (_, artifact) = blob(10);
+        drop(cache.partial(artifact).unwrap());
+        fs::write(staged(&dir, &artifact), [7u8; 30]).unwrap();
+        let partial = cache.partial(artifact).unwrap();
+        assert_eq!(partial.offset(), 0);
+        assert_eq!(fs::metadata(staged(&dir, &artifact)).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn partial_zero_size_and_discard() {
+        let (dir, cache) = cache();
+        let (_, empty) = blob(0);
+        cache.partial(empty).unwrap().finish().unwrap();
+        cache.verify(empty).unwrap();
+
+        let (data, artifact) = blob(5);
+        let mut partial = cache.partial(artifact).unwrap();
+        partial.append(&data[..2]).unwrap();
+        partial.discard().unwrap();
+        assert!(!staged(&dir, &artifact).exists());
+        assert_eq!(cache.partial(artifact).unwrap().offset(), 0);
     }
 }

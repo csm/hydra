@@ -151,44 +151,44 @@ impl Coordinator {
     }
 
     #[cfg(feature = "network")]
-    pub fn read_remote_input(
+    /// Check that `lease` is live for `worker` and return its task input.
+    pub fn authorize_input(
         &self,
         worker: PublicKey,
         lease: hydra_protocol::work::LeaseRef,
-        offset: u64,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>> {
-        let artifact = {
-            let _lock = self.lock()?;
-            let state = self.load()?;
-            state.authorize(worker)?;
-            ensure!(
-                lease.project == state.project.signer,
-                "project key mismatch"
-            );
-            ensure!(
-                lease.generation == state.project.project.generation,
-                "project generation mismatch"
-            );
-            let task = state
-                .project
-                .project
-                .tasks
-                .iter()
-                .find(|task| task.id == lease.task)
-                .context("unknown task")?;
-            let current = state.leases.get(&task.id).context("task has no lease")?;
-            ensure!(
-                current.worker == worker
-                    && current.attempt == lease.attempt
-                    && now_ms()? < current.expires_at_ms,
-                "request does not match a live lease"
-            );
-            task.input
-        };
-        // Authorization is a snapshot at request time. Artifacts are immutable, so
-        // the bounded disk read can finish after the lease expires or is replaced.
-        Ok(self.cache.read_chunk(artifact, offset, max_bytes)?)
+    ) -> Result<ArtifactRef> {
+        let _lock = self.lock()?;
+        let state = self.load()?;
+        state.authorize(worker)?;
+        ensure!(
+            lease.project == state.project.signer,
+            "project key mismatch"
+        );
+        ensure!(
+            lease.generation == state.project.project.generation,
+            "project generation mismatch"
+        );
+        let task = state
+            .project
+            .project
+            .tasks
+            .iter()
+            .find(|task| task.id == lease.task)
+            .context("unknown task")?;
+        let current = state.leases.get(&task.id).context("task has no lease")?;
+        ensure!(
+            current.worker == worker
+                && current.attempt == lease.attempt
+                && now_ms()? < current.expires_at_ms,
+            "request does not match a live lease"
+        );
+        Ok(task.input)
+    }
+
+    #[cfg(feature = "network")]
+    /// Open the coordinator's cached copy of `artifact` for reading.
+    pub fn open_input(&self, artifact: ArtifactRef) -> Result<std::fs::File> {
+        Ok(self.cache.open_reader(artifact)?)
     }
 
     #[cfg(feature = "network")]
@@ -552,22 +552,14 @@ mod tests {
             Some(assignment.clone())
         );
         let lease = hydra_protocol::work::LeaseRef::from(&assignment);
-        assert_eq!(
-            coordinator.read_remote_input(worker_id, lease, 2, 4)?,
-            b"nthe"
-        );
-        assert!(
-            coordinator
-                .read_remote_input(other_id, lease, 0, 4)
-                .is_err()
-        );
+        assert_eq!(coordinator.authorize_input(worker_id, lease)?, input);
+        let mut opened = Vec::new();
+        std::io::Read::read_to_end(&mut coordinator.open_input(input)?, &mut opened)?;
+        assert_eq!(&opened[2..6], b"nthe");
+        assert!(coordinator.authorize_input(other_id, lease).is_err());
         let mut stale = lease;
         stale.attempt += 1;
-        assert!(
-            coordinator
-                .read_remote_input(worker_id, stale, 0, 4)
-                .is_err()
-        );
+        assert!(coordinator.authorize_input(worker_id, stale).is_err());
         {
             let _lock = coordinator.lock()?;
             let mut state = coordinator.load()?;
@@ -577,16 +569,9 @@ mod tests {
         let coordinator = Coordinator::open(root.path(), project)?;
         let retry = coordinator.claim_remote(other_id, project, 7)?.unwrap();
         assert!(retry.attempt > assignment.attempt);
-        assert!(
-            coordinator
-                .read_remote_input(worker_id, lease, 0, 4)
-                .is_err()
-        );
+        assert!(coordinator.authorize_input(worker_id, lease).is_err());
         let retry_lease = hydra_protocol::work::LeaseRef::from(&retry);
-        assert_eq!(
-            coordinator.read_remote_input(other_id, retry_lease, 0, 4)?,
-            b"synt"
-        );
+        assert_eq!(coordinator.authorize_input(other_id, retry_lease)?, input);
         let stale_bytes = recipe_output(&assignment.task).into_bytes();
         let stale_output = ArtifactRef {
             digest: Digest(*blake3::hash(&stale_bytes).as_bytes()),
@@ -641,11 +626,7 @@ mod tests {
                 .is_err()
         );
         coordinator.submit_remote(worker_id, result.clone(), &bytes)?;
-        assert!(
-            coordinator
-                .read_remote_input(worker_id, lease, 0, 4)
-                .is_err()
-        );
+        assert!(coordinator.authorize_input(worker_id, lease).is_err());
         assert!(
             coordinator
                 .submit_remote(worker_id, result.clone(), b"wrong")

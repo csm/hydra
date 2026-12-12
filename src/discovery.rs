@@ -3,6 +3,7 @@ use std::{fs::File, future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use hydra_network::{
+    bulk::{BULK_ALPN, BulkHandler, BulkLimits, FileSource, Source},
     iroh::{
         EndpointAddr, EndpointId, RelayUrl, SecretKey,
         address_lookup::{AddrFilter, PkarrPublisher, PkarrResolver},
@@ -13,7 +14,7 @@ use hydra_network::{
     replay::ReplayGuard,
     transport::{ALPN, Config, Limits, Policy, RpcHandler, Transport},
 };
-use hydra_protocol::{PublicKey, SignedProject};
+use hydra_protocol::{PublicKey, SignedProject, work::BulkRequest};
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::Serialize;
 use tokio::time::timeout;
@@ -159,6 +160,7 @@ pub(crate) async fn serve(
     );
     let limits = Limits::default();
     let catalog = Catalog::new(project_key, &catalog, limits.max_response_bytes)?;
+    let bulk_coordinator = coordinator.clone();
     let handler = RpcHandler::new(limits, move |peer, request: Vec<u8>| {
         let catalog = catalog.clone();
         let coordinator = coordinator.clone();
@@ -179,9 +181,33 @@ pub(crate) async fn serve(
     let loopback = network.loopback;
     let transport = network.bind(Some(endpoint_key), true, limits).await?;
     let endpoint = transport.endpoint();
-    let router = Router::builder(endpoint.clone())
-        .accept(ALPN, handler)
-        .spawn();
+    let mut router = Router::builder(endpoint.clone()).accept(ALPN, handler);
+    if let Some(coordinator) = bulk_coordinator {
+        let bulk = BulkHandler::new(
+            BulkLimits::default(),
+            move |peer: EndpointId, request: Vec<u8>| {
+                let coordinator = coordinator.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || -> Result<Box<dyn Source>> {
+                        let BulkRequest::Input { lease } =
+                            serde_json::from_slice(&request).context("decode bulk request")?;
+                        let worker = PublicKey(*peer.as_bytes());
+                        // Authorization happens once, when the stream opens. Artifacts
+                        // are immutable and content-addressed, so it is fine for the
+                        // stream to finish after the lease expires or is reassigned:
+                        // the receiver verifies the digest before it publishes.
+                        let artifact = coordinator.authorize_input(worker, lease)?;
+                        let file = coordinator.open_input(artifact)?;
+                        Ok(Box::new(FileSource::new(file)?))
+                    })
+                    .await
+                    .context("join bulk request")?
+                }
+            },
+        )?;
+        router = router.accept(BULK_ALPN, bulk);
+    }
+    let router = router.spawn();
     let outcome = async {
         let loopback_addr = if loopback {
             Some(

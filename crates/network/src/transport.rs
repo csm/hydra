@@ -94,7 +94,7 @@ fn allowed_addr(addr: &TransportAddr, allowed_relays: &[RelayUrl], policy: Polic
         _ => false,
     }
 }
-fn filter_hint(
+pub(crate) fn filter_hint(
     mut addr: EndpointAddr,
     allowed_relays: &[RelayUrl],
     policy: Policy,
@@ -168,8 +168,12 @@ impl<L: AddressLookup> AddressLookup for FilteredLookup<L> {
 pub struct Transport {
     endpoint: Endpoint,
     limits: Limits,
-    allowed_relays: Arc<Vec<RelayUrl>>,
-    policy: Policy,
+    pub(crate) allowed_relays: Arc<Vec<RelayUrl>>,
+    pub(crate) policy: Policy,
+    pub(crate) bulk_limits: crate::bulk::BulkLimits,
+    // Bulk uses its own ALPN, so it caches its own connection per peer. The
+    // slot is locked only while obtaining a connection, never during transfer.
+    pub(crate) bulk_connections: Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>,
     // Calls to different peers do not share a lock while doing network I/O.
     connections: Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>,
 }
@@ -221,6 +225,8 @@ impl Transport {
             allowed_relays,
             policy: config.policy,
             connections: Mutex::new(HashMap::new()),
+            bulk_limits: Default::default(),
+            bulk_connections: Mutex::new(HashMap::new()),
         })
     }
     /// Access the endpoint for routing and diagnostics. Protocols that dial

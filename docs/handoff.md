@@ -2,13 +2,24 @@
 
 Updated December 12, 2026.
 
-**Phase 1 supports remote execution of the `Blake3` recipe.** A worker can discover a signed project catalog, claim a task using its enrolled Iroh identity, fetch a verified input, and submit a signed result with its output bytes. The coordinator uses the same durable lease and acceptance state for local and remote work. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
+**Phase 1 supports remote execution of the `Blake3` recipe.** A worker can discover a signed project catalog, claim a task using its enrolled Iroh identity, fetch a verified input over a resumable bulk stream, and submit a signed result with its output bytes. The coordinator uses the same durable lease and acceptance state for local and remote work. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
 
 ## Next work
 
-1. Measure Phase 1 execution and failure recovery across separate uplinks. Add a resumable bulk artifact transport for larger workloads and verify interrupted transfers with retained bytes. [Phase 1 run guide](phase-1.md) · [Design](../DESIGN.md)
-2. Run participant traffic only through self-hosted relay and lookup services that follow the [operator policy](operator-policy.md). Verify n0 public-service retention before recommending those services for participants.
-3. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
+1. Measure Phase 1 execution, bulk input throughput, and failure recovery across separate uplinks, including a link cut during a bulk transfer that resumes from retained bytes. This needs a host on a separate uplink, such as an EC2 instance, and the self-hosted relay and lookup services. [Phase 1 run guide](phase-1.md) · [Design](../DESIGN.md)
+2. Add bulk upload for large result outputs. Outputs still travel inline in the signed submission, which is limited to the 1 MiB RPC request size.
+3. Run participant traffic only through self-hosted relay and lookup services that follow the [operator policy](operator-policy.md). Verify n0 public-service retention before recommending those services for participants.
+4. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
+
+## Phase 1 resumable bulk input · December 12, 2026
+
+- `hydra-network` has a bulk download protocol on ALPN `hydra/bulk/1`, separate from request/reply. One stream carries one transfer: the client sends the offset, the expected size, and an opaque request, and the server streams the remaining bytes. Open and idle timeouts replace the total RPC deadline. Bulk connections are cached per peer without holding a lock during a transfer, and they use the same relay and path-policy filter as RPC. The server serves at most 4 streams per connection. A handler refusal returns a typed `Refused` error. [Run guide](phase-1.md#run-a-coordinator-and-worker-over-iroh)
+- `serve-coordinator` registers the bulk handler, which authorizes `BulkRequest::Input { lease }` once per stream. `Request::ReadInput`, the 256 KiB per-chunk RPC, and `Cache::read_chunk` are removed.
+- `Cache::partial` stages downloads under `<cache>/partial/<digest>` with an exclusive lock. The worker syncs about every 8 MiB and on stop, resumes from the retained offset, and retries transient errors up to 3 times in an attempt. It publishes only after full size and BLAKE3 verification, and it deletes retained bytes that fail verification.
+- CLI integration tests interrupt a 3 MiB transfer after 1 MiB with the hidden `--interrupt-input-after` hook. They verify that the rerun resumes at the retained offset and produces a verified result. They also verify that a flipped retained byte fails verification, deletes the partial file, and that the next run restarts at offset 0.
+- On the arm64 maintainer Mac with macOS 26.5.2 and Rust 1.97.1, a release build over direct loopback interrupted a synthetic 256 MiB input after 128 MiB. The first process retained 134,219,148 bytes in 0.53 s, including startup. The second process resumed at that offset, verified the input, and had its signed result accepted in 0.69 s. This was a same-host loopback check, not a WAN measurement.
+- `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (39 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed on the maintainer Mac.
+- Retained bytes are verified only as a whole artifact, so one corrupt byte discards the full partial file. Per-chunk verification, for example with a BLAKE3 outboard tree, would keep the valid prefix. Disk appends run on the worker's current-thread runtime.
 
 ## Phase 1 remote execution · December 12, 2026
 

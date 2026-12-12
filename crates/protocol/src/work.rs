@@ -1,7 +1,8 @@
 //! Transport-independent messages for claiming and completing work.
 //!
-//! Claim replies are JSON `Option<Assignment>`, input replies are raw bytes,
-//! and submission replies are empty acknowledgements. Framing is transport-specific.
+//! Claim replies are JSON `Option<Assignment>` and submission replies are empty
+//! acknowledgements. Input artifacts move over a separate bulk transport, which
+//! carries a `BulkRequest` and returns raw bytes. Framing is transport-specific.
 
 use crate::{PublicKey, SignedResult, Task};
 use serde::{Deserialize, Serialize};
@@ -42,14 +43,18 @@ pub enum Request {
         project: PublicKey,
         generation: u64,
     },
-    ReadInput {
-        lease: LeaseRef,
-        offset: u64,
-    },
     Submit {
         result: SignedResult,
         output: Vec<u8>,
     },
+}
+
+/// Authorizes a bulk download. The transport carries the byte offset and the
+/// expected size; the receiver verifies the complete artifact digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BulkRequest {
+    Input { lease: LeaseRef },
 }
 
 #[cfg(test)]
@@ -74,16 +79,24 @@ mod tests {
         };
         let lease = LeaseRef::from(&assignment);
         assert_eq!(lease.task, 3);
-        let request = Request::ReadInput { lease, offset: 7 };
+        let request = BulkRequest::Input { lease };
         let mut value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["type"], "read_input");
+        assert_eq!(value["type"], "input");
         assert_eq!(
-            serde_json::from_value::<Request>(value.clone()).unwrap(),
+            serde_json::from_value::<BulkRequest>(value.clone()).unwrap(),
             request
         );
         value["lease"]["extra"] = true.into();
-        assert!(serde_json::from_value::<Request>(value).is_err());
+        assert!(serde_json::from_value::<BulkRequest>(value).is_err());
         let mut value = serde_json::to_value(&request).unwrap();
+        value["extra"] = true.into();
+        assert!(serde_json::from_value::<BulkRequest>(value).is_err());
+        let claim = Request::Claim {
+            project: PublicKey([1; 32]),
+            generation: 2,
+        };
+        let mut value = serde_json::to_value(&claim).unwrap();
+        assert_eq!(value["type"], "claim");
         value["extra"] = true.into();
         assert!(serde_json::from_value::<Request>(value).is_err());
         let mut value = serde_json::to_value(&assignment).unwrap();

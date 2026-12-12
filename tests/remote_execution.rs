@@ -55,16 +55,21 @@ fn ok(root: &Path, args: &[&str]) -> String {
     stdout
 }
 
-#[test]
-fn remote_worker_transfers_and_submits_verified_artifacts() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path();
+struct Fixture {
+    pin: String,
+    worker: String,
+    endpoint: String,
+    addr: String,
+    input: ArtifactRef,
+    data: Vec<u8>,
+    _server: Process,
+}
+
+fn fixture(root: &Path, data: Vec<u8>) -> Fixture {
     let project = ok(root, &["keygen", "project.key"]);
     let worker = ok(root, &["keygen", "worker.key"]);
-    ok(root, &["keygen", "outsider.key"]);
     ok(root, &["keygen", "endpoint.key"]);
     let pin = project.trim();
-    let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
     fs::write(root.join("input"), &data).unwrap();
     let input: ArtifactRef =
         serde_json::from_str(&ok(root, &["cache-add", "coordinator/artifacts", "input"])).unwrap();
@@ -116,22 +121,45 @@ fn remote_worker_transfers_and_submits_verified_artifacts() {
         assert!(Instant::now() < deadline, "server startup timed out");
         thread::sleep(Duration::from_millis(20));
     };
-    let endpoint = identity["endpoint_id"].as_str().unwrap();
-    let addr = identity["loopback_addr"].as_str().unwrap();
-    let args = |key| {
-        vec![
+    Fixture {
+        pin: pin.to_string(),
+        worker: worker.trim().to_string(),
+        endpoint: identity["endpoint_id"].as_str().unwrap().to_string(),
+        addr: identity["loopback_addr"].as_str().unwrap().to_string(),
+        input,
+        data,
+        _server: server,
+    }
+}
+
+impl Fixture {
+    fn args<'a>(&'a self, key: &'a str, cache: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec![
             "work-remote",
-            pin,
-            endpoint,
+            &self.pin,
+            &self.endpoint,
             "replay.json",
             key,
-            "worker-cache",
+            cache,
             "--once",
             "--loopback",
             "--loopback-peer",
-            addr,
-        ]
-    };
+            &self.addr,
+        ];
+        args.extend_from_slice(extra);
+        args
+    }
+}
+
+#[test]
+fn remote_worker_transfers_and_submits_verified_artifacts() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    ok(root, &["keygen", "outsider.key"]);
+    let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+    let fx = fixture(root, data);
+    let (pin, input, data, worker) = (fx.pin.as_str(), fx.input, fx.data.clone(), &fx.worker);
+    let args = |key| fx.args(key, "worker-cache", &[]);
     let (success, _, stderr) = run(root, &args("outsider.key"));
     assert!(!success && stderr.contains("allowlist"), "{stderr}");
     let status: Value = serde_json::from_str(&ok(root, &["status", "coordinator", pin])).unwrap();
@@ -161,7 +189,7 @@ fn remote_worker_transfers_and_submits_verified_artifacts() {
     fs::write(source, &data).unwrap();
     let result: SignedResult = serde_json::from_str(&ok(root, &args("worker.key"))).unwrap();
     result.verify().unwrap();
-    assert_eq!(result.signer.to_string(), worker.trim());
+    assert_eq!(result.signer.to_string(), *worker);
     assert_eq!(result.result.task, 42);
     let status: Value = serde_json::from_str(&ok(root, &["status", "coordinator", pin])).unwrap();
     assert_eq!(result.result.attempt, attempt);
@@ -194,4 +222,89 @@ fn remote_worker_transfers_and_submits_verified_artifacts() {
         fs::read_to_string(root.join("output")).unwrap(),
         format!("{}\n", Digest(*blake3::hash(&data).as_bytes()))
     );
+}
+
+fn partial_path(root: &Path, input: ArtifactRef) -> std::path::PathBuf {
+    root.join("worker-cache")
+        .join("partial")
+        .join(input.digest.to_string())
+}
+
+fn interrupted_run(root: &Path, fx: &Fixture) -> u64 {
+    let (success, _, stderr) = run(
+        root,
+        &fx.args(
+            "worker.key",
+            "worker-cache",
+            &["--interrupt-input-after", "1048576"],
+        ),
+    );
+    assert!(
+        !success && stderr.contains("interrupted for testing"),
+        "{stderr}"
+    );
+    let partial = partial_path(root, fx.input);
+    let len = fs::metadata(&partial).unwrap().len();
+    assert!(len >= 1_048_576 && len < fx.input.size, "partial {len}");
+    assert!(
+        !root
+            .join("worker-cache")
+            .join(fx.input.digest.to_string())
+            .exists()
+    );
+    len
+}
+
+#[test]
+fn remote_worker_resumes_interrupted_input_transfer() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let data: Vec<u8> = (0..3 * 1024 * 1024 + 12_345)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let fx = fixture(root, data);
+    let retained = interrupted_run(root, &fx);
+    let (success, stdout, stderr) = run(root, &fx.args("worker.key", "worker-cache", &[]));
+    assert!(success, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "resuming input {} at offset {retained}",
+            fx.input.digest
+        )),
+        "{stderr}"
+    );
+    let result: SignedResult = serde_json::from_str(&stdout).unwrap();
+    result.verify().unwrap();
+    assert_eq!(result.signer.to_string(), fx.worker);
+    assert!(!partial_path(root, fx.input).exists());
+    let published = root.join("worker-cache").join(fx.input.digest.to_string());
+    assert_eq!(fs::read(published).unwrap(), fx.data);
+}
+
+#[test]
+fn remote_worker_discards_corrupt_retained_input() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let data: Vec<u8> = (0..3 * 1024 * 1024 + 12_345)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let fx = fixture(root, data);
+    interrupted_run(root, &fx);
+    let partial = partial_path(root, fx.input);
+    let mut bytes = fs::read(&partial).unwrap();
+    bytes[10] ^= 0xff;
+    fs::write(&partial, bytes).unwrap();
+    let (success, _, stderr) = run(root, &fx.args("worker.key", "worker-cache", &[]));
+    assert!(
+        !success && stderr.contains("verify and publish downloaded input"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("resuming input"), "{stderr}");
+    assert!(!partial.exists());
+    let (success, stdout, stderr) = run(root, &fx.args("worker.key", "worker-cache", &[]));
+    assert!(success, "{stderr}");
+    assert!(!stderr.contains("resuming input"), "{stderr}");
+    let result: SignedResult = serde_json::from_str(&stdout).unwrap();
+    result.verify().unwrap();
+    assert!(!partial.exists());
 }
