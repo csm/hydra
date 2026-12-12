@@ -1,5 +1,46 @@
 # Hydra handoff
 
+## Veilid reply trace · December 11, 2026
+
+Phase 0 transport checks are on `origin/main` at `bb3118a`. The follow-up trace adds synthetic call IDs to the Veilid probe. The IDs connect reader outcomes, publisher callbacks, local reply submissions, queue drops, and route releases.
+
+### What the first diagnostic could show
+
+The earlier EC2-to-Mac diagnostic recorded seven reader timeouts and two publisher receipts. The hosts did not measure clock offset for that run. No fixed clock offset places both publisher receipts inside the logged reader call windows. The logs lack call IDs, so the receipts cannot be assigned to specific calls.
+
+Veilid 0.5.8 completes a local waiter when `app_call_reply` returns success. Veilid then selects, renders, and attempts to send the answer. The caller waits for a reply on a separately selected route. The publisher's private-route self-test exercises its own route. The caller's default wait budget is 5 s for this route configuration. The wait starts after the network dispatch.
+
+### Setup and control
+
+Both nodes used the public Veilid network. They did not use a direct Mac–EC2 connection for the probe. The fresh EC2 host was an x86-64 `t3.nano` in `us-west-2` with a public IPv4 address and an internet gateway. Its subnet ACL allowed IPv4 traffic in both directions. The security group allowed all IPv4 egress and inbound TCP 22 from the Mac. The setup did not permit unsolicited inbound connections to Veilid listeners.
+
+Two instances of the instrumented probe on macOS 26.5.2 on arm64 completed one matching echo in 331 ms. Both used Rust 1.97.1 and `veilid-core` 0.5.8 with temporary tracing hooks. The trace recorded publisher dispatch, reader answer validation, and application acknowledgment for the same call. This control uses a shared host and uplink.
+
+### Correlated Mac–EC2 result
+
+The EC2 publisher ran Ubuntu 24.04.5 LTS on x86-64 with kernel `7.0.0-1021-aws`. It had a different public IPv4 egress address from the Mac. Both probes used the same tracing changes and pinned dependencies as the Mac control. The application settings and RPC deadline stayed at their defaults.
+
+| Reader calls | Outcome |
+|---|---|
+| 1–3 | The reader validated and acknowledged all replies. Round trips were 531, 582, and 394 ms. |
+| 4–6 | The reader passed each request to its first hop and timed out. No matching publisher callback or decoded reader answer appeared before the trace ended. |
+| 7 | The publisher received the call after the reader deadline. It submitted the reply with zero measured queue delay. The Mac decoded the reply 2.365 s after timeout and found no pending RPC waiter. |
+| 8 | The reader validated and acknowledged the reply in 2.565 s. |
+
+Clock samples before and after the run bracketed EC2 time relative to Mac time at −16.5 to +37.1 ms. With that bound, the publisher callback for call 7 occurred approximately 94–148 ms after the reader timeout. The late decoded reply and timeout share the Mac clock, so their separation needs no cross-host adjustment.
+
+This run confirms a working bidirectional Veilid path for four calls on the SSH-only inbound topology. It also demonstrates one deadline expiry with a late answer. Routing outside the endpoint traces remains unobserved, so the failure point for calls 4–6 remains unknown. The earlier seven timeouts still lack per-call evidence. Five-minute CPU-credit samples were lower on the earlier host, but they cannot attribute either run's outcomes to CPU throttling.
+
+The normal Veilid probe passed formatting, a locked offline build, three tests, and all-targets Clippy. The experimental core hooks recorded dispatch and decoded answer stages in temporary builds. They made no changes to the pinned dependency or policy in the repository.
+
+Both endpoints confirmed probe cleanup. AWS verified removal of the temporary stack, instance, root disk, and security group. The NUC build directory was removed.
+
+### Private network control
+
+Run the next control on a keyed Veilid network with an EC2 bootstrap node and the same Mac and EC2 endpoints. Pin the server and probes to compatible versions. Use fresh state and configure only private bootstrap records and their signing keys. Confirm that each peer can reach the advertised addresses over the selected protocols. [Veilid networking](https://veilid.com/documentation/networking/)
+
+Three hosts are a starting point for the bootstrap smoke test. The default route pools need enough responsive, eligible intermediaries. Veilid can exclude local peers, peers that share a public IP, and the node's own relay. The default DHT read count is three and the write count is five. A tiny network can exhaust its peer list before it reaches those counts. If readiness or DHT counts are insufficient, add peers with distinct reachable addresses before comparing call results. Keep the public-network baseline as a separate experiment. [Veilid private routing](https://veilid.com/documentation/private-routing/)
+
 ## Phase 0 transport checks · December 11, 2026
 
 `git pull --ff-only origin main` reported that `main` was current at `80b905a`. This run continues the open transport checks before distributed Phase 1.

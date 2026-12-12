@@ -50,6 +50,17 @@ fn parse_payload(data: &[u8]) -> Result<Payload, &'static str> {
     Ok(p)
 }
 
+fn call_token(message: &[u8]) -> Option<&str> {
+    if message.len() > 128 {
+        return None;
+    }
+    let token = message.strip_prefix(b"hydra-spike-v1:")?;
+    if token.is_empty() || !token.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(token).ok()
+}
+
 fn timestamp() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -109,8 +120,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ));
         }
         VeilidUpdate::AppCall(c) => {
-            if call_tx.try_send(c).is_err() {
-                event("app_call dropped: responder queue full");
+            if let Err(error) = call_tx.try_send((c, timestamp(), Instant::now())) {
+                let (call, _, _) = error.into_inner();
+                match call_token(call.message()) {
+                    Some(call_id) => event(&format!(
+                        "app_call dropped: responder queue full call_id={call_id}"
+                    )),
+                    None => event("app_call dropped: responder queue full"),
+                }
             }
         }
         VeilidUpdate::RouteChange(r) => event(&format!(
@@ -123,7 +140,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let api = api_startup(callback, config).await?;
     let reply_api = api.clone();
     let responder = tokio::spawn(async move {
-        while let Some(call) = call_rx.recv().await {
+        while let Some((call, received_ms, queued_at)) = call_rx.recv().await {
             if call.route_id().is_none() {
                 event("app_call rejected reason=not_private_route");
                 continue;
@@ -141,15 +158,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 event("app_call rejected reason=token");
                 continue;
             }
-            event("app_call received");
+            let call_id = std::str::from_utf8(token).expect("ASCII digits are valid UTF-8");
+            event(&format!(
+                "app_call received call_id={call_id} callback_ms={received_ms} queue_ms={}",
+                queued_at.elapsed().as_millis()
+            ));
             let start = Instant::now();
             match reply_api.app_call_reply(call.id(), msg.to_vec()).await {
                 Ok(()) => event(&format!(
-                    "reply submitted elapsed_ms={}",
+                    "reply submitted call_id={call_id} elapsed_ms={}",
                     start.elapsed().as_millis()
                 )),
                 Err(e) => event(&format!(
-                    "reply error_kind={} elapsed_ms={}",
+                    "reply error_kind={} call_id={call_id} elapsed_ms={}",
                     error_kind(&e),
                     start.elapsed().as_millis()
                 )),
@@ -214,18 +235,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 match api.import_remote_private_route(payload.route) {
                                     Ok(route) => {
                                         event("route_import succeeded");
-                                        let msg = format!("hydra-spike-v1:{}", timestamp()).into_bytes();
+                                        let call_id = timestamp();
+                                        let msg = format!("hydra-spike-v1:{call_id}").into_bytes();
                                         let start = Instant::now();
-                                        event("app_call started");
+                                        event(&format!("app_call started call_id={call_id}"));
                                         match rc.app_call(Target::RouteId(route.clone()), msg.clone()).await {
                                             Ok(reply) if reply == msg => {
-                                                event(&format!("app_call acknowledged request_bytes={} rtt_ms={}",
+                                                event(&format!("app_call acknowledged call_id={call_id} request_bytes={} rtt_ms={}",
                                                     msg.len(), start.elapsed().as_millis()));
                                             }
-                                            Ok(_) => event(&format!("app_call invalid response elapsed_ms={}", start.elapsed().as_millis())),
-                                            Err(e) => event(&format!("app_call error_kind={} elapsed_ms={}", error_kind(&e), start.elapsed().as_millis())),
+                                            Ok(_) => event(&format!("app_call invalid response call_id={call_id} elapsed_ms={}", start.elapsed().as_millis())),
+                                            Err(e) => event(&format!("app_call error_kind={} call_id={call_id} elapsed_ms={}", error_kind(&e), start.elapsed().as_millis())),
                                         }
-                                        if let Err(e) = api.release_private_route(route) { event(&format!("route release error_kind={}", error_kind(&e))); }
+                                        match api.release_private_route(route) {
+                                            Ok(()) => event(&format!("route release succeeded call_id={call_id}")),
+                                            Err(e) => event(&format!("route release error_kind={} call_id={call_id}", error_kind(&e))),
+                                        }
                                     }
                                     Err(e) => event(&format!("route import error_kind={}", error_kind(&e))),
                                 }
@@ -250,6 +275,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_token_only_accepts_bounded_synthetic_tokens() {
+        assert_eq!(call_token(b"hydra-spike-v1:123"), Some("123"));
+        assert_eq!(call_token(b"hydra-spike-v1:"), None);
+        assert_eq!(call_token(b"hydra-spike-v1:12x"), None);
+        assert_eq!(call_token(b"other:123"), None);
+        assert_eq!(call_token(&[b'1'; 129]), None);
+    }
 
     #[test]
     fn route_test_errors_are_classified_without_exposing_details() {
