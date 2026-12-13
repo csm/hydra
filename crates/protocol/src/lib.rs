@@ -8,6 +8,7 @@
 //! signer and signature are not part of the signed payload; the verification
 //! key itself binds the signer. Vector order is significant.
 
+pub mod inference;
 pub mod work;
 
 pub use ed25519_dalek::SigningKey;
@@ -64,6 +65,7 @@ macro_rules! bytes32 {
 }
 bytes32!(PublicKey);
 bytes32!(Digest);
+bytes32!(Sha256);
 impl From<&SigningKey> for PublicKey {
     fn from(key: &SigningKey) -> Self {
         Self(key.verifying_key().to_bytes())

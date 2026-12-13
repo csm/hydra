@@ -6,7 +6,8 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use hydra_protocol::{ArtifactRef, Digest};
+use hydra_protocol::{ArtifactRef, Digest, Sha256};
+use sha2::{Digest as _, Sha256 as Sha256Hasher};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
@@ -45,7 +46,7 @@ impl Cache {
     pub fn insert(&self, input: impl Read) -> Result<ArtifactRef, CacheError> {
         let mut temp = NamedTempFile::new_in(&self.root)?;
         let artifact = hash_copy(input, &mut temp, None)?;
-        self.publish(temp, &artifact)?;
+        self.publish(temp, &artifact, None)?;
         Ok(artifact)
     }
 
@@ -56,15 +57,63 @@ impl Cache {
         if actual != expected {
             return Err(CacheError::Integrity);
         }
-        self.publish(temp, &expected)
+        self.publish(temp, &expected, None)
     }
 
-    fn publish(&self, temp: NamedTempFile, artifact: &ArtifactRef) -> Result<(), CacheError> {
+    /// Stage a locally supplied artifact after verifying its size and both hashes.
+    pub fn import_pinned(
+        &self,
+        expected: ArtifactRef,
+        expected_sha256: Sha256,
+        input: impl Read,
+    ) -> Result<(), CacheError> {
+        let mut temp = NamedTempFile::new_in(&self.root)?;
+        let actual = hash_copy_pinned(input, &mut temp, expected.size, expected_sha256)?;
+        if actual != expected {
+            return Err(CacheError::Integrity);
+        }
+        self.publish(temp, &expected, Some(expected_sha256))
+    }
+
+    /// Verify both hashes and size on a regular file, then rewind that handle.
+    pub fn open_pinned(
+        &self,
+        artifact: ArtifactRef,
+        expected_sha256: Sha256,
+    ) -> Result<File, CacheError> {
+        let path = self.path(&artifact);
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(CacheError::Integrity);
+        }
+        let mut file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != artifact.size {
+            return Err(CacheError::Integrity);
+        }
+        let actual = hash_copy_pinned(&mut file, io::sink(), artifact.size, expected_sha256)?;
+        if actual != artifact {
+            return Err(CacheError::Integrity);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        Ok(file)
+    }
+
+    fn publish(
+        &self,
+        temp: NamedTempFile,
+        artifact: &ArtifactRef,
+        sha256: Option<Sha256>,
+    ) -> Result<(), CacheError> {
         temp.as_file().sync_all()?;
         match temp.persist_noclobber(self.path(artifact)) {
             Ok(_) => self.sync_directory(),
             Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
-                self.verify_durable(artifact)
+                if let Some(sha256) = sha256 {
+                    self.open_pinned(*artifact, sha256)?.sync_all()?;
+                    self.sync_directory()
+                } else {
+                    self.verify_durable(artifact)
+                }
             }
             Err(err) => Err(err.error.into()),
         }
@@ -275,9 +324,32 @@ impl Partial {
 }
 
 fn hash_copy(
+    input: impl Read,
+    output: impl Write,
+    limit: Option<u64>,
+) -> Result<ArtifactRef, CacheError> {
+    hash_copy_inner(input, output, limit, None)
+}
+
+fn hash_copy_pinned(
+    input: impl Read,
+    output: impl Write,
+    expected_size: u64,
+    expected_sha256: Sha256,
+) -> Result<ArtifactRef, CacheError> {
+    let mut sha256 = Sha256Hasher::new();
+    let artifact = hash_copy_inner(input, output, Some(expected_size), Some(&mut sha256))?;
+    if artifact.size != expected_size || Sha256(sha256.finalize().into()) != expected_sha256 {
+        return Err(CacheError::Integrity);
+    }
+    Ok(artifact)
+}
+
+fn hash_copy_inner(
     mut input: impl Read,
     mut output: impl Write,
     limit: Option<u64>,
+    mut sha256: Option<&mut Sha256Hasher>,
 ) -> Result<ArtifactRef, CacheError> {
     let mut hasher = blake3::Hasher::new();
     let mut size = 0u64;
@@ -304,6 +376,9 @@ fn hash_copy(
             return Err(CacheError::Integrity);
         }
         hasher.update(&buffer[..count]);
+        if let Some(sha256) = &mut sha256 {
+            sha256.update(&buffer[..count]);
+        }
         output.write_all(&buffer[..count])?;
     }
     Ok(ArtifactRef {
@@ -321,6 +396,119 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         (dir, cache)
+    }
+
+    fn sha(data: &[u8]) -> Sha256 {
+        Sha256(Sha256Hasher::digest(data).into())
+    }
+
+    fn reference(data: &[u8]) -> ArtifactRef {
+        ArtifactRef {
+            digest: Digest(*blake3::hash(data).as_bytes()),
+            size: data.len() as u64,
+        }
+    }
+
+    #[test]
+    fn pinned_staging_checks_bounds_and_sha256() {
+        let (dir, cache) = cache();
+        let data = b"hello";
+        let artifact = reference(data);
+        assert!(matches!(
+            cache.import_pinned(artifact, sha(b"wrong"), &data[..]),
+            Err(CacheError::Integrity)
+        ));
+        assert!(matches!(
+            cache.import_pinned(reference(b"wrong"), sha(data), &data[..]),
+            Err(CacheError::Integrity)
+        ));
+        let mut wrong_size = artifact;
+        wrong_size.size += 1;
+        assert!(matches!(
+            cache.import_pinned(wrong_size, sha(data), &data[..]),
+            Err(CacheError::Integrity)
+        ));
+        let mut long = &b"hello extra"[..];
+        assert!(matches!(
+            cache.import_pinned(artifact, sha(data), &mut long),
+            Err(CacheError::Integrity)
+        ));
+        assert_eq!(long, b"extra");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let empty = reference(b"");
+        cache.import_pinned(empty, sha(b""), &b""[..]).unwrap();
+        cache.open_pinned(empty, sha(b"")).unwrap();
+    }
+
+    #[test]
+    fn pinned_reopen_and_retry_detect_corruption() {
+        let (_dir, cache) = cache();
+        let data = b"hello";
+        let artifact = reference(data);
+        cache.import_pinned(artifact, sha(data), &data[..]).unwrap();
+        cache.import_pinned(artifact, sha(data), &data[..]).unwrap();
+        let mut file = cache.open_pinned(artifact, sha(data)).unwrap();
+        let mut read = Vec::new();
+        file.read_to_end(&mut read).unwrap();
+        assert_eq!(read, data);
+        assert!(matches!(
+            cache.open_pinned(artifact, sha(b"wrong")),
+            Err(CacheError::Integrity)
+        ));
+        let mut wrong_ref = artifact;
+        wrong_ref.size += 1;
+        assert!(matches!(
+            cache.open_pinned(wrong_ref, sha(data)),
+            Err(CacheError::Integrity)
+        ));
+        fs::write(cache.path(&artifact), b"wrong").unwrap();
+        assert!(matches!(
+            cache.open_pinned(artifact, sha(b"wrong")),
+            Err(CacheError::Integrity)
+        ));
+        assert!(matches!(
+            cache.import_pinned(artifact, sha(data), &data[..]),
+            Err(CacheError::Integrity)
+        ));
+    }
+
+    #[test]
+    fn pinned_stream_crosses_buffer_boundaries() {
+        let (_dir, cache) = cache();
+        let data: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        let artifact = reference(&data);
+        cache
+            .import_pinned(artifact, sha(&data), &data[..])
+            .unwrap();
+        let mut file = cache.open_pinned(artifact, sha(&data)).unwrap();
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, data);
+    }
+
+    #[test]
+    fn concurrent_pinned_staging_is_idempotent() {
+        let (dir, cache) = cache();
+        let cache = Arc::new(cache);
+        let barrier = Arc::new(Barrier::new(8));
+        let artifact = reference(b"hello");
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cache
+                        .import_pinned(artifact, sha(b"hello"), &b"hello"[..])
+                        .unwrap()
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        cache.open_pinned(artifact, sha(b"hello")).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

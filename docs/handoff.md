@@ -40,9 +40,17 @@ SmolLM2-1.7B Q4_K_M ran under pinned llama.cpp `b13171` on the Metal Mac, the no
 
 Start the distributed test with one prompt per shard, a cached model, a 10-minute execution deadline, and a 15-minute lease. Run two replicas and use a third on disagreement or invalid output. Score against the GSM8K references independently of consensus. The timings do not include network transfer. Sustained throughput and a production quorum still need larger samples. [Initial distributed settings](../spikes/phase2-inference/README.md#initial-distributed-settings)
 
+## Phase 2 recipe and validation · December 12, 2026
+
+The v1 inference types pin llama.cpp, the exact GGUF, the GSM8K test split, and greedy generation. The `hydra inference` subcommands verify and pre-stage the model, prepare a twelve-shard pilot, and score trusted replica evidence offline. The verified cache handles the 1,055,609,536-byte GGUF. The pilot pre-stages it outside the Phase 1 per-input transfer limit. The report shows initial replica agreement, tiebreaks, and unresolved rows alongside separately scored GSM8K accuracy. [Recipe and pilot guide](phase-2.md)
+
+On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the CLI staged and reopened the full pinned GGUF, checked its BLAKE3 and SHA-256, and built the plan from the pinned dataset. A loopback smoke test used Metal llama.cpp `b13171` (`88405c1`, binary SHA-256 `e120ac259b13d95cdde94ef4aeab06265b448c17d182aa62e2e26809c828ca7e`). The twelve pilot prompts fit at 104–159 tokens after replacing two over-cap candidates. The offline validator processed one completion per row, with ten valid numbers, one malformed answer, one token-limit stop, and one correct vote. The smoke supplied no cross-worker agreement evidence.
+
+The CLI also parsed all 1,319 GSM8K references and passed an offline replay and quorum check with synthetic replicas. `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline`, and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` passed on that Mac. Live replica assignment, signed inference submission, sustained heterogeneous throughput, and cold model transfer remain open. The existing Phase 1 network checks in the workspace suite use local peers.
+
 ## Next work
 
-1. **Design the inference recipe and validation.** Define protocol types for a pinned model and backend, generation parameters, and shard inputs and outputs. Support a verified cache for the 1,055,609,536-byte model artifact, which exceeds the current 128 MiB default input limit. Use the feasibility measurements to size a first distributed test and record replica agreement and GSM8K accuracy separately. [Phase 2 feasibility spike](../spikes/phase2-inference/README.md)
+1. **Wire up inference execution and replica scheduling.** Run the locally approved llama.cpp subprocess under the v1 recipe, verify the cached model before claiming, and enforce the deadline. Bind recipes and replica assignments to signed work, accept verified output artifacts, and persist one consensus result per logical shard and generation. Then run the three-host pilot. [Recipe and pilot guide](phase-2.md)
 2. **Replace the relay allowlist** on `hydra.metastatic.org` with the real coordinator and worker endpoint keys before participants join. [Service guide](services.md)
 3. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 

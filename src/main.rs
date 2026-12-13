@@ -1,6 +1,7 @@
 mod coordinator;
 #[cfg(feature = "network")]
 mod discovery;
+mod inference;
 #[cfg(feature = "network")]
 mod remote;
 mod worker;
@@ -41,6 +42,11 @@ enum Command {
         cache: PathBuf,
         artifact: PathBuf,
         output: PathBuf,
+    },
+    /// Prepare and validate the Phase 2 inference experiment.
+    Inference {
+        #[command(subcommand)]
+        command: inference::Command,
     },
     /// Initialize a coordinator using a pinned project key and signed catalog.
     Init {
@@ -106,6 +112,7 @@ fn main() -> Result<()> {
             let cache = Cache::open(cache)?;
             write_new_file(&output, |file| Ok(cache.copy_verified(artifact, file)?))?;
         }
+        Command::Inference { command } => command.run()?,
         Command::Init {
             coordinator,
             project_key,

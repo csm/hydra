@@ -2,7 +2,7 @@
 
 Hydra is a protocol and reference implementation for a distributed AI computing commons. Volunteers contribute spare compute to independent projects. Projects publish signed records, distribute content-addressed artifacts and collect verified results over Iroh. See [DESIGN.md](DESIGN.md) for the architecture and roadmap.
 
-The project is in early development. Phase 0 (feasibility) is complete. Phase 1 builds the execution substrate. Current status is in [docs/handoff.md](docs/handoff.md).
+The project is in early development. Phase 1 delivered the execution substrate. Phase 2 is developing distributed batch inference. See the [current handoff](docs/handoff.md).
 
 ## Build from source
 
@@ -15,7 +15,7 @@ git checkout <tag>
 cargo build --locked --release
 ```
 
-The [Phase 1 run guide](docs/phase-1.md) shows a local project with a coordinator and workers. The probes under `spikes/` are Phase 0 experiments. Each probe has its own lockfile and README.
+The [Phase 1 run guide](docs/phase-1.md) shows a project with a coordinator and workers. The [Phase 2 guide](docs/phase-2.md) describes model staging, shard planning, and offline validation. Feasibility experiment instructions and results live under `spikes/`.
 
 ## Operators
 
