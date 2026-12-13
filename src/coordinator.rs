@@ -439,13 +439,28 @@ impl Coordinator {
             !state.replicas.is_empty(),
             "project has no inference shards"
         );
+        self.observations_locked(&state)
+    }
+
+    fn observations_locked(&self, state: &State) -> Result<Vec<Observation>> {
         let mut observations = Vec::new();
         for (index, task) in state.project.project.tasks.iter().enumerate() {
-            let replicas = &state.replicas[&task.id];
+            let Some(replicas) = state.replicas.get(&task.id) else {
+                continue;
+            };
             let workers = state.workers(index);
             for (slot, replica) in replicas.finalized() {
                 let signed = &replica.evidence;
                 signed.verify()?;
+                state.authorize(signed.signer)?;
+                ensure!(
+                    signed.result.attempt > 0 && signed.result.attempt <= state.last_attempt,
+                    "invalid replica attempt"
+                );
+                ensure!(
+                    replicas.slot(slot).lease.is_none(),
+                    "accepted replica has a lease"
+                );
                 let (stored_index, _) = state.lookup_task(result_ref(signed))?;
                 ensure!(
                     stored_index == index && signed.signer == workers[slot],
@@ -469,6 +484,120 @@ impl Coordinator {
             replicas.verify_decision()?;
         }
         Ok(observations)
+    }
+
+    /// Verify a single locked snapshot without writing its state or artifacts.
+    pub fn verify_recovery(root: &Path, trusted_project: PublicKey) -> Result<()> {
+        root.join("state.json")
+            .metadata()
+            .context("open coordinator state")?;
+        ensure!(
+            root.join("artifacts").is_dir(),
+            "coordinator artifact cache is missing"
+        );
+        let coordinator = Self::at(root, trusted_project)?;
+        let _lock = coordinator.lock()?;
+        let state = coordinator
+            .load()
+            .context("verify coordinator catalog and state")?;
+        let mut models = Vec::new();
+        for (index, task) in state.project.project.tasks.iter().enumerate() {
+            if let Recipe::Gsm8k(recipe) = &task.recipe {
+                ensure!(
+                    task.input.size <= MAX_SHARD_INPUT_BYTES,
+                    "shard input exceeds size limit"
+                );
+                let mut bytes = Vec::new();
+                coordinator
+                    .cache
+                    .copy_verified(task.input, &mut bytes)
+                    .with_context(|| format!("verify input for task {}", task.id))?;
+                decode_shard(task, &bytes)
+                    .with_context(|| format!("decode input for task {}", task.id))?;
+                let model = (recipe.model, recipe.model_sha256);
+                if !models.contains(&model) {
+                    coordinator
+                        .cache
+                        .open_pinned(model.0, model.1)
+                        .with_context(|| format!("verify model for task {}", task.id))?;
+                    models.push(model);
+                }
+                let replicas = &state.replicas[&task.id];
+                let workers = state.workers(index);
+                for (slot, worker) in workers.iter().enumerate() {
+                    let replica = replicas.slot(slot);
+                    if let Some(lease) = replica.lease {
+                        ensure!(
+                            replica.accepted.is_none(),
+                            "task {} replica {slot} has both lease and result",
+                            task.id
+                        );
+                        ensure!(
+                            replicas.eligible(slot)
+                                && lease.worker == *worker
+                                && lease.attempt > 0
+                                && lease.attempt <= state.last_attempt,
+                            "invalid lease for task {} replica {slot}",
+                            task.id
+                        );
+                    }
+                }
+            } else {
+                coordinator
+                    .cache
+                    .verify(task.input)
+                    .with_context(|| format!("verify input for task {}", task.id))?;
+            }
+        }
+        for (&task_id, lease) in &state.leases {
+            let task = state
+                .project
+                .project
+                .tasks
+                .iter()
+                .find(|task| task.id == task_id)
+                .context("lease references unknown task")?;
+            ensure!(
+                !task.recipe.is_inference(),
+                "legacy lease references inference task {task_id}"
+            );
+            state
+                .authorize(lease.worker)
+                .context("lease worker is not enrolled")?;
+            ensure!(
+                lease.attempt > 0 && lease.attempt <= state.last_attempt,
+                "invalid lease attempt for task {task_id}"
+            );
+            ensure!(
+                !state.accepted.contains_key(&task_id),
+                "accepted task {task_id} has a lease"
+            );
+        }
+        for (&task_id, signed) in &state.accepted {
+            signed
+                .verify()
+                .with_context(|| format!("verify result signature for task {task_id}"))?;
+            state.authorize(signed.signer)?;
+            let (_, task) = state.lookup_task(result_ref(signed))?;
+            ensure!(
+                task.id == task_id && !task.recipe.is_inference(),
+                "accepted result does not match legacy task {task_id}"
+            );
+            ensure!(
+                signed.result.attempt > 0 && signed.result.attempt <= state.last_attempt,
+                "invalid accepted attempt for task {task_id}"
+            );
+            verify_legacy_output(task, signed.result.output)
+                .with_context(|| format!("verify recipe output for task {task_id}"))?;
+            coordinator
+                .cache
+                .verify(signed.result.output)
+                .with_context(|| format!("verify accepted output for task {task_id}"))?;
+        }
+        coordinator
+            .observations_locked(&state)
+            .context("verify inference evidence")?;
+        Ok(())
     }
 
     fn lock(&self) -> Result<File> {
@@ -743,23 +872,25 @@ impl State {
             return Ok(Submission::Replay);
         }
         self.check_lease(index, task.id, signed.signer, result.attempt, now)?;
-        let expected = match task.recipe {
-            Recipe::Blake3 => {
-                let bytes = blake3_recipe_output(task);
-                ArtifactRef {
-                    digest: Digest(*blake3::hash(bytes.as_bytes()).as_bytes()),
-                    size: bytes.len().try_into()?,
-                }
-            }
-            Recipe::Copy => task.input,
-            Recipe::Gsm8k(_) => bail!("inference task has no replica state"),
-        };
-        ensure!(
-            result.output == expected,
-            "result does not match the recipe"
-        );
+        verify_legacy_output(task, result.output)?;
         Ok(Submission::Legacy)
     }
+}
+
+fn verify_legacy_output(task: &Task, output: ArtifactRef) -> Result<()> {
+    let expected = match task.recipe {
+        Recipe::Blake3 => {
+            let bytes = blake3_recipe_output(task);
+            ArtifactRef {
+                digest: Digest(*blake3::hash(bytes.as_bytes()).as_bytes()),
+                size: bytes.len().try_into()?,
+            }
+        }
+        Recipe::Copy => task.input,
+        Recipe::Gsm8k(_) => bail!("inference task has no replica state"),
+    };
+    ensure!(output == expected, "result does not match the recipe");
+    Ok(())
 }
 
 fn validate_lease_duration(project: &SignedProject, lease_seconds: NonZeroU32) -> Result<()> {

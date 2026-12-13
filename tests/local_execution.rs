@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use hydra_protocol::{ArtifactRef, Digest, Project, Recipe, SignedResult, Task};
@@ -22,6 +23,36 @@ fn success(output: Output) -> String {
 
 fn run(root: &Path, args: &[&str]) -> String {
     success(hydra(root, args).output().unwrap())
+}
+
+// Include directory entries as well as bytes so verification cannot silently create files.
+fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn visit(root: &Path, path: &Path, entries: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if entry.file_type().unwrap().is_dir() {
+                entries.insert(relative, None);
+                visit(root, &path, entries);
+            } else {
+                entries.insert(relative, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut entries = BTreeMap::new();
+    visit(root, root, &mut entries);
+    entries
+}
+
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for (path, contents) in tree(source) {
+        match contents {
+            Some(bytes) => fs::write(destination.join(path), bytes).unwrap(),
+            None => fs::create_dir_all(destination.join(path)).unwrap(),
+        }
+    }
 }
 
 #[test]
@@ -135,4 +166,47 @@ fn two_worker_processes_complete_a_signed_local_project() {
     assert_eq!(fs::read_to_string(root.join("output")).unwrap(), expected);
     assert!(!hydra(root, &export).output().unwrap().status.success());
     assert_eq!(fs::read_to_string(root.join("output")).unwrap(), expected);
+
+    // Recover from an independent copy after the original coordinator is gone.
+    let recovery = root.join("recovery");
+    copy_tree(&root.join("coordinator"), &recovery);
+    fs::remove_dir_all(root.join("coordinator")).unwrap();
+    let verify = || {
+        hydra(root, &["verify-recovery", "recovery", pin])
+            .output()
+            .unwrap()
+    };
+    let before = tree(&recovery);
+    success(verify());
+    assert_eq!(tree(&recovery), before);
+
+    // Both task inputs and committed outputs are required and must match their hashes.
+    for artifact in [input, first.result.output] {
+        let path = recovery.join("artifacts").join(artifact.digest.to_string());
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let damaged = tree(&recovery);
+        assert!(!verify().status.success());
+        assert_eq!(tree(&recovery), damaged);
+        let mut wrong_bytes = bytes.clone();
+        wrong_bytes[0] ^= 1;
+        fs::write(&path, wrong_bytes).unwrap();
+        let damaged = tree(&recovery);
+        assert!(!verify().status.success());
+        assert_eq!(tree(&recovery), damaged);
+        fs::write(&path, bytes).unwrap();
+    }
+
+    let state_path = recovery.join("state.json");
+    let original = fs::read(&state_path).unwrap();
+    let mut state: Value = serde_json::from_slice(&original).unwrap();
+    state["accepted"][first.result.task.to_string()]["signature"] = Value::String("00".repeat(64));
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let damaged = tree(&recovery);
+    assert!(!verify().status.success());
+    assert_eq!(tree(&recovery), damaged);
+    fs::write(&state_path, original).unwrap();
+    assert_eq!(tree(&recovery), before);
+    success(verify());
+    assert_eq!(tree(&recovery), before);
 }

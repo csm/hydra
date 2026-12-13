@@ -163,6 +163,8 @@ Keep protocol types independent of networking and runtime libraries. Begin with 
 | 6: Open network | Hardened workers, federated discovery and project governance | Independent operators can host projects and contribute under documented trust and resource policies |
 | 7: Research | Elastic model parallelism, sharded inference and modular models | Demonstrate measurable benefits under realistic network and churn conditions |
 
+The [Phase 3 design](docs/phase-3.md) specifies the durability rule, coordinator promotion, and fault tests for the resilience milestone.
+
 ### First concrete experiment
 
 Run three or four nodes on separate machines, including at least one non-CUDA system if available. Publish a project manifest, distribute a small quantized language model, split a public prompt dataset into independent tasks, and collect results into a versioned artifact. Disconnect workers during execution, duplicate submissions and interrupt transfers. Test recovery of the scheduling authority separately once failover exists.

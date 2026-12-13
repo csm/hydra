@@ -2,7 +2,22 @@
 
 Updated December 13, 2026.
 
-**Phase 2 is signed off.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
+**Phase 3 has started.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Phase 3 design](phase-3.md) · [Experiment history](handoff-history.md)
+
+## Phase 3 kickoff · December 13, 2026
+
+The design starts with one active coordinator, one synchronously replicated standby, and operator-triggered promotion. The standby serializes replication and the epoch change so acknowledged results survive promotion and the former primary cannot commit after it. A promoted coordinator reports single-copy durability until a verified replacement standby is installed. The design also specifies worker reconnect and result replay, reassignable inference replica slots, and the fault matrix for sign-off. [Phase 3 design](phase-3.md)
+
+`hydra verify-recovery <coordinator> <project_key>` checks one locked disk snapshot. It verifies the signed catalog, task inputs, pinned models, leases, accepted result evidence and artifacts, and stored inference decisions. The CLI integration test copies the coordinator directory and removes the source, then checks a healthy snapshot, missing files, same-size artifact corruption, and a damaged result signature. Each check preserves state and artifact bytes. The command verifies contents. Authority and freshness checking belong to the next implementation step.
+
+On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passed on Hydra 0.1.0:
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (76 tests, including local Iroh 1.5.0 loopback)
+- `cargo test -p hydra --no-default-features --locked --offline` (14 tests)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
+Standby replication, promotion, and elastic scheduling still need implementation. Separate-host failover, coordinator-loss fault injection, and cold standby transfer remain pending on that implementation.
 
 ## Phase 1 sign-off · December 12, 2026
 
@@ -125,7 +140,7 @@ Reviewed and signed off by the project owner at commit `743725a` against the [Ph
 
 ## Next work
 
-1. **Phase 3 (Resilience).** Design and implement replicated artifacts, coordinator recovery/failover, fault injection, and resilient scheduling so a designated coordinator can fail over without losing committed results or requiring manual task reconstruction. [Design](../DESIGN.md#development-roadmap)
+1. **Phase 3 (Resilience).** Implement versioned authority and committed revision storage, then bootstrap a standby and replicate referenced artifacts before acknowledgment. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Earlier phases

@@ -69,6 +69,11 @@ enum Command {
         #[command(flatten)]
         executor: inference::executor::ExecutorOptions,
     },
+    /// Verify the contents of one coordinator snapshot.
+    VerifyRecovery {
+        coordinator: PathBuf,
+        project_key: PublicKey,
+    },
     /// Print leases and accepted results for the pinned project.
     Status {
         coordinator: PathBuf,
@@ -156,6 +161,12 @@ fn main() -> Result<()> {
             } else {
                 run_worker(&coordinator, &worker)?;
             }
+        }
+        Command::VerifyRecovery {
+            coordinator,
+            project_key,
+        } => {
+            Coordinator::verify_recovery(&coordinator, project_key)?;
         }
         Command::Status {
             coordinator,
