@@ -68,12 +68,40 @@ pub(crate) struct NetworkOptions {
     /// Transport path policy. Hosted discovery defaults to relay-only.
     #[arg(long, value_enum)]
     path_policy: Option<PathPolicy>,
+    /// Allow n0 public relay or lookup URLs. Use only for synthetic control runs (operator policy rule 1).
+    #[arg(long, conflicts_with = "loopback")]
+    allow_public_services: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum PathPolicy {
     Any,
     RelayOnly,
+}
+
+/// Domains that cover the n0 public services. n0 owns all of `iroh.link`.
+/// In iroh 1.5.0, every n0 default host is under this domain: the relay hostnames
+/// (`*_RELAY_HOSTNAME` in `src/defaults.rs`, production and staging) and
+/// `N0_DNS_PKARR_RELAY_PROD` and `N0_DNS_PKARR_RELAY_STAGING` in
+/// `src/address_lookup/pkarr.rs`.
+const N0_PUBLIC_DOMAINS: &[&str] = &["iroh.link"];
+
+/// Returns true when the URL host is an n0 public service domain or a subdomain of one.
+/// Matching ignores case and a trailing dot. IP literals never match.
+fn n0_public_service(url: &Url) -> bool {
+    if matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    N0_PUBLIC_DOMAINS.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 impl NetworkOptions {
@@ -83,6 +111,7 @@ impl NetworkOptions {
         publish: bool,
         limits: Limits,
     ) -> Result<Transport> {
+        let mut used_public_service = false;
         for url in self
             .relay_url
             .iter()
@@ -92,6 +121,18 @@ impl NetworkOptions {
             ensure!(
                 url.scheme() == "https" && url.has_host(),
                 "network services require HTTPS URLs"
+            );
+            if n0_public_service(url) {
+                ensure!(
+                    self.allow_public_services,
+                    "{url} is an n0 public service. Operator policy allows n0 public services only for synthetic control runs. Pass --allow-public-services to use it for one."
+                );
+                used_public_service = true;
+            }
+        }
+        if used_public_service {
+            eprintln!(
+                "warning: using an n0 public service for a synthetic control run (operator policy rule 1)"
             );
         }
         let policy = match self.path_policy {
@@ -323,4 +364,62 @@ pub(crate) fn run(future: impl Future<Output = Result<()>>) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(future)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::n0_public_service;
+    use url::Url;
+
+    fn is_n0(url: &str) -> bool {
+        n0_public_service(&Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn production_relays_are_n0_public_services() {
+        assert!(is_n0("https://use1-1.relay.n0.iroh.link/"));
+        assert!(is_n0("https://usw1-1.relay.n0.iroh.link/"));
+        assert!(is_n0("https://euc1-1.relay.n0.iroh.link/"));
+        assert!(is_n0("https://aps1-1.relay.n0.iroh.link/"));
+    }
+
+    #[test]
+    fn staging_relays_are_n0_public_services() {
+        assert!(is_n0("https://use1-1.staging-relay.n0.iroh.link/"));
+        assert!(is_n0("https://euc1-1.staging-relay.n0.iroh.link/"));
+    }
+
+    #[test]
+    fn pkarr_lookups_are_n0_public_services() {
+        assert!(is_n0("https://dns.iroh.link/pkarr"));
+        assert!(is_n0("https://staging-dns.iroh.link/pkarr"));
+        assert!(is_n0("https://notdns.iroh.link/pkarr"));
+    }
+
+    #[test]
+    fn host_matching_ignores_case_and_trailing_dot() {
+        assert!(is_n0("https://USE1-1.Relay.N0.Iroh.Link./"));
+        assert!(is_n0("https://DNS.IROH.LINK./pkarr"));
+        assert!(is_n0("https://dns.iroh.link./pkarr"));
+    }
+
+    #[test]
+    fn bare_iroh_link_is_an_n0_public_service() {
+        assert!(is_n0("https://iroh.link/"));
+    }
+
+    #[test]
+    fn lookalike_hosts_are_not_n0_public_services() {
+        assert!(!is_n0("https://iroh.link.example.com/"));
+        assert!(!is_n0("https://notiroh.link/"));
+        assert!(!is_n0("https://n0.iroh.link.example.com/"));
+        assert!(!is_n0("https://example.com/dns.iroh.link"));
+        assert!(!is_n0("https://relay.example.org/"));
+    }
+
+    #[test]
+    fn ip_literals_are_not_n0_public_services() {
+        assert!(!is_n0("https://203.0.113.7/"));
+        assert!(!is_n0("https://[2001:db8::1]/pkarr"));
+    }
 }

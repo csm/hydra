@@ -1,0 +1,18 @@
+# iroh-relay 1.7.0 configuration rendered by scripts/hydra-services.
+# Field names follow iroh-relay-1.7.0/src/main.rs (Config and TlsConfig).
+enable_relay = true
+# The HTTP socket serves only the captive portal when TLS is set. Keep it on loopback.
+http_bind_addr = "127.0.0.1:8080"
+enable_quic_addr_discovery = $quic_enabled
+# Operator policy rule 5 and 6: no metrics endpoint on a public address.
+enable_metrics = false
+# The relay URL clients dial. The relay needs it to accept protocol v3 handshakes.
+relay_urls = [$relay_url]
+# Who may use the relay. Operator policy rule 6. Keys are Hydra public keys in hex.
+$relay_access
+
+[tls]
+https_bind_addr = "[::]:443"$quic_bind_line
+hostname = [$host]
+cert_mode = "$relay_cert_mode"
+$relay_cert_lines

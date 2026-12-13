@@ -1,0 +1,35 @@
+# iroh-dns-server 1.5.0 configuration rendered by scripts/hydra-services.
+# Field names follow iroh-dns-server-1.5.0/src/config.rs and src/http/tls.rs.
+data_dir = "/var/lib/hydra-dns"
+# Limit PUT requests per source address. The limiter state stays in memory.
+pkarr_put_rate_limit = "simple"
+
+[https]
+port = 8443
+domains = [$host]
+cert_mode = "$dns_cert_mode"
+$dns_cert_lines
+
+[dns]
+# The DNS listener answers on loopback only. Clients use the HTTPS pkarr endpoint.
+port = 5300
+bind_addr = "127.0.0.1"
+default_soa = "ns.hydra-lookup.invalid hostmaster.hydra-lookup.invalid 0 10800 3600 604800 3600"
+default_ttl = 30
+# The root origin "." must stay. The static zone needs a SOA record at the root.
+origins = ["hydra-lookup.invalid.", "."]
+
+# Operator policy rule 2: do not republish records to the public Mainline DHT.
+[mainline]
+enabled = false
+
+# Operator policy rule 5 and 6: no metrics endpoint.
+[metrics]
+disabled = true
+
+# Packets leave the store after 7 days. They hold endpoint IDs and no IP addresses.
+[zone_store]
+max_batch_size = 65536
+max_batch_time = "1s"
+eviction = "7days"
+eviction_interval = "10s"

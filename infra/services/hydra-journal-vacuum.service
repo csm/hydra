@@ -1,0 +1,11 @@
+[Unit]
+Description=Rotate the hydra-services journal namespace and remove entries older than 6 days (Hydra operator policy rule 4)
+
+[Service]
+Type=oneshot
+# Rotate first, so the active file becomes an archive. Then vacuum removes old archives.
+# Both commands act on the hydra-services namespace only, never on the host journal.
+# The leading dash ignores a failed rotate. It fails only when the namespace journald is not running,
+# and then there is no active file to rotate.
+ExecStart=-/usr/bin/journalctl --namespace=hydra-services --rotate
+ExecStart=/usr/bin/journalctl --namespace=hydra-services --vacuum-time=6d

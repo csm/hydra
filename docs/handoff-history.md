@@ -2,6 +2,213 @@
 
 See the [current handoff](handoff.md) for project status and next steps. Entries here record the results and follow-up plans at the time of each run.
 
+## Phase 2 backend and model research · December 12, 2026
+
+These notes are from a research subagent run on December 12, 2026. It checked primary sources but could not verify some items, which are marked below.
+
+- **llama.cpp.**
+  - Release tags look like `b13171` (December 11, 2026) and are cut several times a day. Pin an exact tag.
+  - A default build targets the build machine's CPU. A portable build needs `-DGGML_NATIVE=OFF`. A build without AVX for SSE4.2-only CPUs is expected to work but was not verified.
+  - There is no documented deterministic mode. Greedy outputs can vary with thread count, BLAS threading, batch size, and hardware.
+- **Rust bindings.** The `llama-cpp-2` crate was at 0.1.161 (November 3, 2026). It is active but pre-1.0, and it vendors llama.cpp. The project chose a subprocess instead, to keep C++ out of the Rust build and to isolate crashes.
+- **Model candidates, all Apache-2.0.**
+  - SmolLM2-1.7B-Instruct: official Q4_K_M of 1,055,609,536 bytes. Its data is public, including FineWeb-Edu, DCLM, The Stack, smoltalk, and UltraFeedback.
+  - SmolLM2-360M-Instruct: official Q8_0 of 386,404,992 bytes.
+  - Qwen3-1.7B: official Q8_0 of 1,834,426,016 bytes. Its training data is undisclosed.
+  - Qwen3.5-0.8B and 2B: released in 2026.
+  - Granite 4.0 350M and 1B: no official GGUF, and they use the `granitemoehybrid` architecture.
+  - OLMo 2 0425 1B: fully open data. Its GGUF availability was not verified.
+  - Gemma and Llama 3.2 were excluded because their licenses are not OSI-style.
+- **Dataset.** GSM8K (`openai/gsm8k`) is MIT-licensed. It has 7,473 train and 1,319 test problems, and each answer ends with `#### <number>`.
+- **Hosts.** The NUC has a Celeron N4020 with 2 cores, 4 GB of RAM, and SSE4.2 only. The maintainer Mac has an M3 Max with 48 GB of RAM. A `t4g.nano` is too small for inference, and a `t4g.small` (2 GB) is the smallest practical EC2 worker.
+
+## NUC services host · December 12, 2026
+
+**The NUC serves `hydra.metastatic.org` with a production Let's Encrypt certificate and passed all 24 audit checks. An EC2 worker outside the home network completed relay-only work through it.**
+
+**Certificate and external run.**
+- **DNS and forwards.** The owner added the A record and forwarded TCP 80, 443, and 8443. DreamHost's authoritative server and Google's resolver answered at once. Cloudflare's resolver still held its negative-cache entry.
+- **Staging test.** A certbot-mode install with `--staging` got a staging certificate through HTTP-01. That proved the port 80 forward and the pre and post hooks. The audit passed 24/24.
+- **Renewal dry run.** `certbot renew --dry-run` succeeded and left no `hydra-acme` rule behind. Without a terminal, certbot waits a random delay first, 411 s in this run.
+- **Production.** After `certbot delete`, the production install got a certificate that expires March 12, 2027. The audit passed 24/24. `curl` reached `/ping` and `/healthz` with public trust.
+- **Firewall.** The nftables backend ran with `--allow-any` and `--no-quic-addr-discovery`. The relay endpoint allowlist held two test keys.
+- **NAT loopback.** The home router supports it, so the Mac reached the services by the public name.
+- **External workload.** The coordinator ran on the Mac with no `--ca`, using a debug build of this tree. The worker ran on a `t4g.nano` in `us-west-2` with Ubuntu 24.04.5 and kernel `7.0.0-1021-aws`. It used a `hydra` arm64 musl build made by `cross-build` from this dirty tree, based on `acac3a7`. The project had two `Copy` tasks with 32 MiB synthetic inputs, relay-only.
+  - The allowlisted worker completed task 1. The first run took 49 s, including SSH and process startup, with input and output both passing through the home uplink.
+  - A worker key that was enrolled in the catalog but not on the relay allowlist timed out after 35 s and got no lease. The relay logged 12 `not authorized` rejections.
+  - The allowlisted worker then completed task 2. `cache-get` followed by `cmp` matched both outputs to their inputs.
+- **Teardown.** `ec2-test --name p1wk down` reported the stack absent, and AWS listed no running Hydra instances. The test keys, inputs, and bundles in the session scratchpad were deleted.
+
+**Earlier on December 12: manual-cert test install.** This install passed all 21 audit checks.
+
+- **Host.** x86-64 NUC with Ubuntu 22.04.5 LTS (desktop), systemd 249, and kernel `5.8.18-glk`. It is reached at its Tailscale address as user `atuonuc` with a sudo password. The NUC is shared: PostgreSQL, MinIO, vsftpd, Samba, and Tailscale also run on it. ufw is installed but inactive, and every netfilter chain accepts. Its other services rely on the home router's NAT. The owner keeps ufw off.
+- **Binaries.** `iroh-relay` 1.7.0 and `iroh-dns-server` 1.5.0 come from `target/dist/amd64`, built by `scripts/cross-build` at commit `20f30b7`.
+- **Bundle.** The test bundle had these settings: `--host hydra.metastatic.org`, manual mode with a 2-day private-CA certificate, `--firewall nftables`, `--allow 192.168.1.0/24`, `--no-quic-addr-discovery`, and two test endpoint keys.
+
+**Changes for shared hosts.**
+- `install` and `audit` accept `--ssh USER@HOST` and `--sudo-password-file`. The password goes only to the standard input of `sudo -S` and is removed from output. Remote commands run under `sh -c`, because the NUC login shell is zsh.
+- The services log to their own journal namespace, `hydra-services`. Its limits are 6 days of retention, daily files, no syslog forwarding, and a daily rotate-and-vacuum timer. The host-wide journald configuration is no longer changed. The audit checks that it is untouched.
+- `hydra-nftables.service` loads only `table inet hydra_services`. The installer no longer enables `nftables.service` and no longer edits `/etc/nftables.conf`. Ubuntu's stock file starts with `flush ruleset`, so that unit would remove other software's rules at each boot.
+- There is a ufw firewall backend. It refuses to run when ufw is inactive, and it never enables or resets ufw.
+- `--no-quic-addr-discovery` turns off QUIC address discovery. The audit checks only the sockets of the two services.
+- `--cert-mode certbot` issues one certificate for both services with HTTP-01. Port 80 opens only while certbot runs. The deploy hook installs the certificate and restarts both services, and `certbot.timer` renews it. The Let's Encrypt account has no contact email. This mode has offline tests only.
+
+**Review findings sent back to the subagent.** The ufw-only plan failed because ufw is inactive on the NUC. Enabling `nftables.service` was a ruleset-flush hazard. The remote commands needed to work under zsh.
+
+**Observed on the NUC.**
+- The first install attempt refused ufw and changed nothing.
+- The nftables install passed all 21 checks, including `host-journald-untouched`. Tailscale's `ts-input` chain and the other tables stayed in place.
+- The namespace journal and the vacuum timer worked on systemd 249.
+- `/var/log/syslog` received only systemd lifecycle lines about the Hydra units, with no service output.
+- `python3 -B scripts/hydra-services-test.py` ran 131 tests and all passed.
+
+## Phase 1 policy-compliant services · December 12, 2026
+
+**A self-hosted relay and lookup host passed all 19 policy audit checks and carried a relay-only `Copy` workload.** [Service guide](services.md) · [n0 findings](operator-policy.md#n0-public-services)
+
+**Changes.**
+- `scripts/hydra-services` has three commands, `render`, `install`, and `audit`. The templates are in `infra/services/`. The deployment has these features:
+  - `iroh-relay` serves on TCP 443 and UDP 7842, and `iroh-dns-server` serves on TCP 8443. The DNS listener and the relay HTTP port are on loopback, and metrics are off.
+  - Mainline is off and `RUST_LOG=info` is set.
+  - Journald keeps entries for 6 days, rotates files daily, and runs a daily rotate-and-vacuum timer. Together these keep entries for 7 days at most. Forwarding to syslog is off.
+  - An nftables source allowlist is required, or an explicit `--allow-any`.
+  - The relay has an endpoint-ID allowlist (`access.allowlist`). It is required, or an explicit `--relay-open-access`.
+- `audit` collects facts on the host without changing anything. It then evaluates them on the Mac against policy rules 1–6. `scripts/hydra-services-test.py` has 72 offline tests.
+- `HYDRA_EC2_SERVICE_PORTS=open` opens the three service ports in the `ec2-test` security group. The host firewall applies the allowlist. The default stays SSH-only.
+- `hydra` rejects relay and lookup URLs under `iroh.link` unless `--allow-public-services` is given for a synthetic control run. The check runs before any network activity.
+- `scripts/__pycache__` is no longer tracked.
+
+**Subagent output rejected in review.** The first journald settings allowed entries to live about 8 days, and the audit accepted that. The first relay accepted any endpoint. The n0 guard matched only three subdomains of `iroh.link`. All three were fixed before the live run.
+
+**Live run.**
+- **Hosts.** The coordinator and workers ran on the arm64 maintainer Mac (macOS 26.5.2, Rust 1.97.1). They used a debug `hydra` with the `network` feature, built from `acac3a7` plus this change. The services ran on one `t4g.nano` with the Ubuntu Server Minimal 24.04 arm64 AMI in `us-west-2`. The host had `iroh-relay` 1.7.0 and `iroh-dns-server` 1.5.0 from `scripts/cross-build` (commit `20f30b7`, hash-verified by `install`). A 2-day private-CA certificate named the host's IP address.
+- **Install defects found and fixed.** The live install found two defects:
+  1. Ubuntu Server Minimal has no `/etc/sysusers.d`. The installer now creates every parent directory and uses `useradd`.
+  2. The packaged `/usr/lib/systemd/journald.conf.d/syslog.conf` sorted after the Hydra drop-in and set `ForwardToSyslog=yes` again. The audit detected this. The drop-in is now `zz-hydra-services.conf`.
+- **Audit.** After both fixes, all 19 checks passed.
+- **Workload.** The project had two `Copy` tasks with 8 MiB synthetic inputs and relay-only policy. The allowlisted worker completed both tasks. `cache-get` followed by `cmp` matched both outputs to the inputs.
+- **Refused endpoint.** A second worker key was enrolled in the catalog but was not on the relay allowlist. It timed out after 33 s and got no lease. The relay logged `The relay denied our authentication (not authorized)` for its attempts.
+- **Refused address.** A reinstall with an allowlist that excluded the Mac made TCP 443 and 8443 unreachable from the Mac, and SSH still worked. The audit passed against the new bundle. Against the previous bundle, it failed exactly the four checks for config, relay access, firewall allowlist, and bundle match.
+- **Log finding.** At the default `info` level, the relay's warnings record the source socket for refused and errored connections. Some of these also carry an endpoint ID prefix. The DNS server logged no client addresses at `info`. The service guide and policy rule 3 now say this. The 7-day journal limit applies to these logs.
+
+**Checks.** These checks passed on the maintainer Mac:
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (51 tests)
+- `cargo test -p hydra --no-default-features --locked --offline` (2 tests)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+- `cargo build --features network --locked --offline`
+- `python3 -B scripts/hydra-services-test.py` (72 tests)
+- `python3 -B scripts/p1-separate-uplink-test.py`
+
+`Cargo.lock` did not change. The rendered configs also started the real arm64 binaries in a `--network none` container. Both services answered HTTPS there.
+
+**Not verified.**
+- Let's Encrypt mode was not run.
+- Manual certificates do not reload, so a renewal needs a restart.
+- The `journalctl` flags of the vacuum timer ran on the host only once, at install.
+- Host SSH records in `/var/log/wtmp` and `/var/log/btmp` are outside the deployment.
+
+**Teardown.** `./scripts/ec2-test --name p1svc down` reported the stack absent. AWS reported that the security group no longer exists and listed no running Hydra instances. The keys, CA, bundles, and raw audit output were in the session scratchpad and were deleted.
+
+## Phase 1 bulk result upload · December 12, 2026
+
+- Workers send signed result metadata and stream the raw output over Iroh ALPN `hydra/upload/1`. Before upload, the coordinator checks the authenticated worker, recipe output, declared size, and live lease or exact replay. It verifies the transferred artifact and rechecks the lease before it durably accepts a new result. An exact replay verifies the complete bytes and returns the existing acknowledgment. [Run guide](phase-1.md#run-a-coordinator-and-worker-over-iroh)
+- `Copy` uses the verified input as the deterministic output. `Blake3` keeps its existing output and signing encoding. New coordinators accept the legacy inline submission RPC. Upgrade coordinators before workers.
+- The upload limit defaults to 128 MiB per artifact and is configurable with `serve-coordinator --max-output-bytes`. A coordinator permits four concurrent uploads. Uploads stage in anonymous files and start again at offset 0 after interruption. Cache import writes a second temporary copy before publishing. A complete upload can commit if an acknowledgment is lost, and an exact replay recovers the acknowledgment.
+- On the arm64 maintainer Mac (macOS 26.5.2, Rust 1.97.1, Iroh 1.5.0), direct loopback CLI tests accepted and verified synthetic `Copy` outputs of 0 bytes and 2,109,497 bytes. Transport and coordinator tests covered interruption before the end of the stream, retry, short or trailing payload rejection, stale leases, malformed or oversized requests, and corrupt and exact replays.
+- `./scripts/cross-build check` passed the local and four remote CLI tests on both Linux `amd64` and `arm64` in isolated `python:3.13-slim` containers with Colima Docker 24.0.9. An additional relay-only `Copy` completed on arm64 Linux kernel `6.5.0-15-generic` with no external network, using a Rust 1.97.1 release build, `iroh-relay` 1.7.0, and `iroh-dns-server` 1.5.0 with a private test CA and Mainline disabled. The worker submitted 8,388,671 bytes in 0.24 s including process startup and input download. The coordinator recorded one accepted signed result, and `cache-get` returned matching bytes. The container and test files were removed.
+- `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (43 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed. [Separate-uplink recovery results](#phase-1-separate-uplink-upload-recovery--december-12-2026)
+
+## Phase 1 separate-uplink upload recovery · December 12, 2026
+
+The coordinator ran on the arm64 maintainer Mac (macOS 26.5.2, Rust 1.97.1), with two `t4g.nano` workers and a third `t4g.nano` for services in `us-west-2`. All three EC2 hosts ran Ubuntu 24.04.5 LTS, kernel `7.0.0-1021-aws`. Hydra release builds used commit `20f30b7` and Iroh 1.5.0. `./scripts/cross-build build --arch arm64` and `./scripts/cross-build push` built and hash-verified the worker binaries. The services ran `iroh-relay` 1.7.0 and `iroh-dns-server` 1.5.0 with a temporary private CA, Mainline disabled, and relay-only policy on all Hydra endpoints. Service ports accepted traffic only from the Mac and the two workers' IPv4 `/32` addresses.
+
+Each project ran one `Copy` task with a synthetic 128 MiB artifact. Worker A's egress was shaped to 48 Mbit/s so the cut could target an observed upload. The Mac measured bytes staged in the coordinator's anonymous file. A `/32` blackhole on worker A cut its route to the relay and lookup host while preserving SSH. Each cut had a detached restore timer, and the controller verified the route state before and after.
+
+| Trial | Bytes staged at the cut | Observed outcome |
+| --- | ---: | --- |
+| Baseline | — | Worker A completed attempt 1. The worker downloaded the input and submitted the result in one run. |
+| 42.9 s outage | 23,418,794 | The coordinator discarded the interrupted upload. The same worker process started a fresh upload and completed attempt 1. Verification finished 32.5 s after restoration. |
+| 79.9 s outage | 23,740,817 | The worker exhausted its upload retry and exited. A new process reused the live lease and uploaded again from byte zero. Verification finished 27.7 s after restoration. |
+| 92.1 s outage, 55 s lease | 24,002,449 | Worker B took attempt 2 after lease expiry and finished verification about 28 s before worker A's link returned. |
+
+Every trial left exactly one accepted result. OpenSSL independently verified each Ed25519 signature, and `hydra cache-get` followed by `cmp` verified the bytes against the synthetic input. After restoration, a fresh worker A claim returned no task in all three outage trials. The recorded times include the test's bandwidth cap and local verification.
+
+`./scripts/ec2-test down` and `status` confirmed all three test stacks absent. EC2 confirmed termination of all three instances and deletion of their root volumes and security groups. The temporary keys, inputs, and raw run evidence were removed.
+
+## Phase 1 separate-uplink execution · December 12, 2026
+
+**Remote execution, bulk input, and link-cut recovery passed between separate uplinks.** All 8 tasks were accepted with verified signed outputs. Two link cuts resumed from retained bytes without downloading them again.
+
+**Setup.**
+- **Coordinator:** the arm64 maintainer Mac (macOS 26.5.2, Rust 1.97.1, release build of `021becf`) on its home uplink.
+- **Worker:** a `t4g.nano` on its own public IPv4 in `us-west-2`, running Ubuntu 24.04.5 LTS, kernel `7.0.0-1021-aws`, 2 vCPU and 406 MiB of memory.
+- **Services:** a second `t4g.nano` ran `iroh-relay` 1.7.0 on HTTPS 443 with QUIC address discovery on UDP 7842, and `iroh-dns-server` 1.5.0 on HTTPS 8443. Both used a private CA certificate for the host's IP. Mainline was off, DNS stayed on loopback, and the services ran at the default log level. Their security group allowed those ports only from the Mac and worker `/32` addresses.
+- **Builds:** the hosts ran static musl binaries from `scripts/cross-build`, with `hydra` SHA-256 prefix `af97bc8c6706e3d4`. `cross-build push` copied them and verified the hashes on both hosts.
+- **Workload:** synthetic 128 MiB random inputs with the `Blake3` recipe and a 900 s lease.
+
+**Relay-only baselines (3 tasks).** Each worker run fetched the catalog, claimed a task, downloaded and verified the input, and submitted a result. The runs took 5.10, 4.67, and 10.47 s, which is about 210, 230, and 103 Mbit/s of payload including process start. The worker interface received about 153 MB for each 134 MB input. After the first run, the relay counters showed 138 MB relayed in each direction. So the bulk data used the relay path.
+
+**Process interruption.** A run stopped by `--interrupt-input-after 64 MiB` retained 67,153,432 bytes. The next run printed `resuming input … at offset 67153432`, received 75.8 MB, and its result was accepted after 18.5 s.
+
+**45 s link cut.** A blackhole route to the services host was added after 33,568,622 bytes were staged and removed 45.0 s later. SSH from the Mac stayed up. The bulk stream hit its 30 s idle timeout, and the first in-process retry resumed at 34,424,900 bytes. The result was verified 19.5 s after restoration in the same process. The run received 153.3 MB in total, so no retained bytes were downloaded again.
+
+**Long link cut.** The cut started after 33,572,879 bytes. The planned outage was 150 s, but the test harness failed. It read the interface from the route to the cut host, and the blackhole route left that lookup empty. The controller crashed and its restore thread stopped. The route was removed manually after 134.0 s. During the outage the worker process used all 3 retries: one idle timeout, then two 30 s open timeouts. It exited after 126.0 s with 34,719,681 bytes retained. A second process failed because the address lookup could not be reached. A third run, started manually 10.6 s after restoration, resumed at 34,719,681 bytes. Its result was verified 19.3 s after restoration. **This trial shows process-level resume, not unattended recovery.**
+
+**Direct path.** With `--path-policy any` on both peers, under a second project with 2 tasks, the runs took 4.84 and 4.81 s. The relay forwarded only 418,779 bytes in total, so the data used a hole-punched direct path. The similar throughput suggests that the Mac uplink limited both policies.
+
+**Operator view.** Over the session, the relay accepted 13 connections and sent 830,353,685 bytes. The lookup service recorded 4 pkarr publications and 14 successful HTTP requests. The one HTTP error was a manual probe.
+
+**Teardown.** Both coordinators and both services were stopped. `./scripts/ec2-test --name p1svc down` and `--name p1worker down` reported both stacks absent. AWS listed no running Hydra instances, and both security groups were gone. Both coordinator processes exited with empty stderr. Their wrapper shells reported status 1 because they also received the SIGINT. Raw evidence, the CA, and the per-run keys stayed in the session scratchpad and are not in the repository.
+
+## Phase 1 automated link-cut series · December 12, 2026
+
+**The automated harness passed a 180 s outage with lease-expiry reassignment.** All five trial gates held: cut confirmed, worker-A survived the outage, route restored and verified, worker-A RPC healthy after restore, and exactly one result accepted from worker-B.
+
+**Setup.** Coordinator on the arm64 maintainer Mac (macOS 26.5.2, Rust 1.97.1, debug `hydra` with the `network` feature, commit `a088794` plus the uncommitted harness and this handoff). Workers on two `t4g.nano` hosts in `us-west-2` (Ubuntu 24.04, kernel `7.0.0-1021-aws`, 2 vCPU, 406 MiB): worker-A `35.95.85.207`, worker-B `44.242.144.61`, running static musl arm64 binaries from `scripts/cross-build` (hash-verified push). Services on a third `t4g.nano` (`34.222.185.149`): `iroh-relay` 1.7.0 on HTTPS 443 with QUIC discovery on UDP 7842, `iroh-dns-server` 1.5.0 on HTTPS 8443, both with a 3-day private-CA certificate for the host IP. Mainline off, DNS on loopback, relay/dns metrics as shipped. The security group allowed TCP 443/8443 and UDP 7842 only from the Mac and worker `/32` addresses. Workload: synthetic 256 MiB random input with the `Blake3` recipe, 90 s lease, relay-only policy.
+
+**Harness defects found live and fixed.** Three trial runs failed before the passing run, each fixed in `scripts/p1-separate-uplink` with a matching offline check in `scripts/p1-separate-uplink-test.py`: (1) the coordinator pretty-prints its startup JSON over three lines but the reader parsed one line at a time and then blocked forever on the silent pipe — the reader now buffers lines and parses the whole document with a deadline; (2) `ec2-test ssh` joins remote arguments into one shell line, so a pre-quoted worker command ran as a literal file name — the harness now passes separate argv tokens; (3) `ip route get` exits 2 with empty output once the blackhole exists, so the single-shot cut script (failsafe, cut, verify in one SSH round trip) reports confirmation from stdout and propagates only the cut's exit status. The harness also fails fast when the task settles before the cut and requires worker-B to hold a superseding lease before restoration completes. A dry run proved the detached failsafe removes the blackhole on its own.
+
+**Passing run (12:45–12:49 local, ~4 min).** Worker-A staged 58,742,960 bytes against an 8 MiB cut threshold (detection latency at about 25 MB/s bulk throughput), then the blackhole took effect with an empty lookup as confirmation. Worker-B started after the 90 s lease expired, claimed attempt 2, and submitted while worker-A was still cut off. Worker-A logged 3 RPC timeouts during the 180 s outage and its process was still alive at restoration, past the ~126 s in-process retry budget. Restoration was verified with `ip route get`, and worker-A's polls stayed silent for 45 s after restore (no new timeout errors), showing a healthy post-restore control plane. Exactly one result was accepted: attempt 2 signed by worker-B. An independent `cache-get` on the coordinator host confirmed the 65-byte output equals the input's BLAKE3 digest plus newline. The relay served about 964 MB in each direction over 223 HTTP connections for the whole services session (one errored connection was a local validation probe without the CA); QUIC discovery saw no connections under the relay-only policy.
+
+**Limits.** The 58.7 MB staged overshoot shows the cut still races the download at this throughput; a faster link would need a larger input or an earlier cut signal. Resume-from-partial was not exercised in this run (worker-A never resumed; worker-B downloaded fresh) — the December 12 manual trial covered that path instead. Relay byte totals are cumulative for the services session, not per-run. Worker-B's silent polling on an already-accepted task is expected and produces no log output.
+
+**Teardown.** `./scripts/ec2-test --name p1svc down`, `--name p1wa down`, and `--name p1wb down` each reported their stack absent, and no Hydra-tagged instances remained in `us-west-2`. Raw evidence, the CA, and the per-run keys stayed in the session scratchpad and are not in the repository.
+
+## Cross-built Linux binaries for EC2 · December 12, 2026
+
+- `scripts/cross-build build` uses `cargo-zigbuild` 0.24.1 and zig 0.11.0 on the Mac to build static musl binaries for `amd64` and `arm64`. It builds `hydra` with the `network` feature, `iroh-relay` 1.7.0, and `iroh-dns-server` 1.5.0. The service crates come from the local Cargo registry cache. The script checks them against pinned SHA-256 values and the registry index. Each `target/dist/<arch>/manifest.json` records binary hashes, the Git commit and dirty flag, and the tool versions. [Cross-build guide](cross-build.md)
+- `scripts/cross-build check` runs the cross-built `local_execution` and `remote_execution` tests and the service `--help` commands in a Linux container with no network. `push` copies a dist directory to an `ec2-test` host and verifies it with `sha256sum -c`. It has since worked against two `t4g.nano` hosts.
+- `ec2-test` accepts `HYDRA_EC2_ARCH=arm64` with `t4g` sizes and the Ubuntu Server Minimal 24.04 arm64 AMI. The default stays `amd64` with `t3.nano`. A family that does not match the architecture is rejected. Parameter checks ran against a mocked AWS call. No AWS resources were created.
+- The arm64 maintainer Mac used macOS 26.5.2, Rust 1.97.1, and Colima Docker 24.0.9. An offline `build` for both architectures took about 82 s. The `arm64` check passed natively in a Debian 13 `python:3.13-slim` container, with 1 local and 3 remote execution tests. The `amd64` check passed under emulation in about 6 s.
+
+## Phase 1 resumable bulk input · December 12, 2026
+
+- `hydra-network` has a bulk download protocol on ALPN `hydra/bulk/1`, separate from request/reply. One stream carries one transfer: the client sends the offset, the expected size, and an opaque request, and the server streams the remaining bytes. Open and idle timeouts replace the total RPC deadline. Bulk connections are cached per peer without holding a lock during a transfer, and they use the same relay and path-policy filter as RPC. The server serves at most 4 streams per connection. A handler refusal returns a typed `Refused` error. [Run guide](phase-1.md#run-a-coordinator-and-worker-over-iroh)
+- `serve-coordinator` registers the bulk handler, which authorizes `BulkRequest::Input { lease }` once per stream. `Request::ReadInput`, the 256 KiB per-chunk RPC, and `Cache::read_chunk` are removed.
+- `Cache::partial` stages downloads under `<cache>/partial/<digest>` with an exclusive lock. The worker syncs about every 8 MiB and on stop, resumes from the retained offset, and retries transient errors up to 3 times in an attempt. It publishes only after full size and BLAKE3 verification, and it deletes retained bytes that fail verification.
+- CLI integration tests interrupt a 3 MiB transfer after 1 MiB with the hidden `--interrupt-input-after` hook. They verify that the rerun resumes at the retained offset and produces a verified result. They also verify that a flipped retained byte fails verification, deletes the partial file, and that the next run restarts at offset 0.
+- On the arm64 maintainer Mac with macOS 26.5.2 and Rust 1.97.1, a release build over direct loopback interrupted a synthetic 256 MiB input after 128 MiB. The first process retained 134,219,148 bytes in 0.53 s, including startup. The second process resumed at that offset, verified the input, and had its signed result accepted in 0.69 s. This was a same-host loopback check, not a WAN measurement.
+- `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (39 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed on the maintainer Mac.
+- Retained bytes are verified only as a whole artifact, so one corrupt byte discards the full partial file. Per-chunk verification, for example with a BLAKE3 outboard tree, would keep the valid prefix. Disk appends run on the worker's current-thread runtime.
+
+## Phase 1 remote execution · December 12, 2026
+
+- `serve-coordinator` and `work-remote` use the opt-in `network` feature. The signed catalog enrolls worker keys. Iroh authenticates the caller, and the coordinator checks input reads and submissions against the caller's lease. Repeated claims recover the live attempt and an identical result submission is idempotent. A later claim after expiry receives a new attempt. [Run guide](phase-1.md#run-a-coordinator-and-worker-over-iroh)
+- Workers fetch input in 256 KiB chunks and publish to their cache only after full size and BLAKE3 verification. The worker's per-input limit defaults to 128 MiB. The coordinator verifies the uploaded `Blake3` output before accepting a result. Recovery reuses verified artifacts and restarts any unfinished input from the beginning.
+- The CLI integration test rejects a worker outside the allowlist and a same-size corrupt artifact, then completes the original lease after the source bytes are restored. Coordinator tests cover stale attempts, cross-worker access, and exact-replay verification.
+- On the arm64 maintainer Mac with macOS 26.5.2 and Rust 1.97.1, direct loopback and relay-only loopback both passed a synthetic 8 MiB run. The first worker was stopped with a live lease. A second worker got no task until expiry, then verified the input, returned a signed result, and left one accepted output. The hosted run used Iroh 1.5.0, self-hosted `iroh-relay` 1.7.0 and `iroh-dns-server` 1.5.0 with a private HTTPS CA and Mainline disabled. The pkarr proxy counted four successful GETs and one PUT.
+- The same 8 MiB lease-expiry workflow passed with the coordinator on the maintainer Mac and the second worker on the x86-64 Ubuntu 22.04.5 LTS NUC, both using Rust 1.97.1. The NUC ran a `cargo build --features network --locked` build from the same sources. Reverse SSH forwarding over Tailscale let the NUC reach the same private HTTPS relay and pkarr services. The NUC verified the input with `cache-get`, and the Mac verified the single accepted signed output. The forwarding session and test services were stopped and the NUC test directory was removed. A native path across separate uplinks remains to be tested.
+- `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (24 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed on the maintainer Mac.
+
+## Phase 1 catalog discovery · December 12, 2026
+
+- `hydra-network` provides request/reply over Iroh with reusable per-peer connections, bounded network operations and shutdown, pluggable address lookup, and a durable replay guard for signed catalogs. The `network` feature enables `serve-project` and `fetch-project`. Hosted discovery uses explicit HTTPS relay and pkarr URLs and defaults to relay-only. The adapter filters relay URLs from RPC hints and configured lookup results against the configured relays. [Run guide](phase-1.md#fetch-a-project-catalog-over-iroh)
+- The gossip helper exchanges untrusted update hints on topics derived from project signing keys. The CLI currently serves a fixed catalog through request/reply. Iroh Gossip 0.103.0 registers its own lookup, which can introduce relay URLs outside the adapter's filter. Wire subscriber-triggered fetches into participant operation after filtering that path or enforcing relay egress at deployment.
+- On the arm64 maintainer Mac with macOS 26.5.2 and Rust 1.97.1, separate CLI processes fetched the same synthetic catalog twice and rejected an older signed catalog after the publisher restarted with the same endpoint key. Both direct loopback and relay-only loopback passed. The hosted loopback used Iroh 1.5.0, self-hosted `iroh-relay` 1.7.0 and `iroh-dns-server` 1.5.0 behind HTTPS with a private CA and Mainline disabled. The lookup proxy counted three successful GETs and two successful PUTs. All traffic stayed on the test host.
+- `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (20 tests), `cargo test -p hydra --no-default-features --locked --offline` (2 tests), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, and `cargo build --features network --locked --offline` passed.
+- The same-host reconnect test restarts a publisher and reuses the reader process. The Phase 0 separate-network results below are the last WAN measurements.
+
 ## Phase 0 close-out · December 12, 2026
 
 The project owner chose MIT OR Apache-2.0 for the code, specification, and documentation, and chose source from tagged Git commits as the Phase 1 distribution format. The owner also approved the [operator logging and retention policy](operator-policy.md). That policy sets a 7-day limit for identifying service logs and a 30-day limit for raw evidence. The repository gained `LICENSE-MIT`, `LICENSE-APACHE`, `README.md`, [distribution.md](distribution.md), and license fields in every manifest. The root and workspace crates set `publish = false`. The Apache-2.0 text matches the copy in the `anyhow` 1.0.105 and `serde` 1.0.230 crate sources (SHA-256 prefix `62c7a1e35f564068`).

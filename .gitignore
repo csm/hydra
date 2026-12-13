@@ -2,3 +2,4 @@ target/
 /.env
 /AGENTS.local.md
 /docs/test-hosts.local.md
+__pycache__/

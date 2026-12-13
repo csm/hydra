@@ -1,0 +1,1718 @@
+#!/usr/bin/env python3
+"""Render, install, and audit Hydra relay and lookup services under the operator policy."""
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import string
+import subprocess
+import sys
+import tarfile
+from datetime import datetime, timezone
+
+
+ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES = ROOT / "infra" / "services"
+EC2_TEST = ROOT / "scripts" / "ec2-test"
+
+MANIFEST_VERSION = 1
+CRATES = {"iroh-relay": "1.7.0", "iroh-dns-server": "1.5.0"}
+BINARIES = ("iroh-relay", "iroh-dns-server")
+UNAME = {"amd64": "x86_64", "arm64": "aarch64"}
+
+# Fixed ports. See docs/services.md.
+RELAY_HTTPS_PORT = 443
+RELAY_QUIC_PORT = 7842
+DNS_HTTPS_PORT = 8443
+DNS_LOOPBACK_PORT = 5300
+FIREWALLS = ("nftables", "ufw")
+UFW_COMMENT = "hydra-services"
+JOURNAL_NAMESPACE = "hydra-services"
+MIN_SYSTEMD_FOR_NAMESPACE = 245
+# Extract the rule numbers of ufw rules that carry our comment from `ufw status numbered`.
+# BSD and GNU sed both accept this expression.
+def ufw_number_sed(comment):
+    return r"s/^\[ *\([0-9][0-9]*\)\].*# " + comment + r"$/\1/p"
+
+
+UFW_NUMBER_SED = ufw_number_sed(UFW_COMMENT)
+ACME_COMMENT = "hydra-acme"
+CERT_MODES = ("manual", "letsencrypt", "certbot")
+CERTBOT_HOOKS = {"certbot/pre": "pre", "certbot/post": "post", "certbot/deploy": "deploy"}
+# Lines that the services themselves write. systemd's own "Started hydra-relay.service" lines do not match.
+VARLOG_PATTERN = r"hydra-(relay|dns)\[|iroh_relay|iroh_dns_server"
+
+
+def public_ports(quic=True):
+    """Return the public (proto, port) pairs the deployment opens."""
+    ports = [("tcp", RELAY_HTTPS_PORT), ("tcp", DNS_HTTPS_PORT)]
+    if quic:
+        ports.append(("udp", RELAY_QUIC_PORT))
+    return ports
+
+
+def expected_public_listeners(quic=True):
+    """Return {unit: set of public (proto, port)} for the two service units."""
+    relay = {("tcp", RELAY_HTTPS_PORT)} | ({("udp", RELAY_QUIC_PORT)} if quic else set())
+    return {"hydra-relay": relay, "hydra-dns": {("tcp", DNS_HTTPS_PORT)}}
+
+# Remote paths. Each bundle file installs to one place. Modes are octal strings.
+BIN_DIR = "/opt/hydra-services/bin"
+ETC_DIR = "/etc/hydra-services"
+CERTBOT_DIR = f"{ETC_DIR}/certbot"
+DIST_MANIFEST_PATH = "/opt/hydra-services/manifest.json"
+STAGE_DIR = "/home/ubuntu/hydra-services-stage"
+DNS_STATE_DIR = "/var/lib/hydra-dns"
+RELAY_STATE_DIR = "/var/lib/hydra-relay"
+REMOTE_FILES = {
+    "iroh-relay.toml": (f"{ETC_DIR}/iroh-relay.toml", "0644"),
+    "iroh-dns-server.toml": (f"{ETC_DIR}/iroh-dns-server.toml", "0644"),
+    "manifest.json": (f"{ETC_DIR}/manifest.json", "0644"),
+    "nftables.conf": (f"{ETC_DIR}/nftables.conf", "0644"),
+    "hydra-nftables.service": ("/etc/systemd/system/hydra-nftables.service", "0644"),
+    "hydra-relay.service": ("/etc/systemd/system/hydra-relay.service", "0644"),
+    "hydra-dns.service": ("/etc/systemd/system/hydra-dns.service", "0644"),
+    "journald-hydra-services.conf": (f"/etc/systemd/journald@{JOURNAL_NAMESPACE}.conf", "0644"),
+    "rsyslog-hydra-services.conf": ("/etc/rsyslog.d/00-hydra-services.conf", "0644"),
+    "hydra-journal-vacuum.service": ("/etc/systemd/system/hydra-journal-vacuum.service", "0644"),
+    "hydra-journal-vacuum.timer": ("/etc/systemd/system/hydra-journal-vacuum.timer", "0644"),
+    "certbot/pre": (f"{ETC_DIR}/certbot/pre", "0755"),
+    "certbot/post": (f"{ETC_DIR}/certbot/post", "0755"),
+    "certbot/deploy": (f"{ETC_DIR}/certbot/deploy", "0755"),
+    "tls/cert.pem": (f"{ETC_DIR}/tls/cert.pem", "0644"),
+    "tls/key.pem": (f"{ETC_DIR}/tls/key.pem", "0640"),
+}
+SECRET_FILES = ("tls/key.pem",)
+# Parent directories of every installed file that are not created elsewhere with special modes.
+INSTALL_DIRS = (BIN_DIR, ETC_DIR, "/etc/systemd/system")
+# Files that earlier installs put in the host-wide journald drop-in directory.
+STALE_JOURNALD_FILES = ("/etc/systemd/journald.conf.d/zz-hydra-services.conf",
+                        "/etc/systemd/journald.conf.d/hydra-services.conf")
+# The rsyslog file is installed only when rsyslog is present, so audit does not hash it.
+OPTIONAL_REMOTE = ("rsyslog-hydra-services.conf",)
+
+# 6 days of retention + at most 1 day of file span + a daily forced rotate and vacuum = 7 days.
+RETENTION_LIMIT_SECONDS = 6 * 86400
+ROTATION_LIMIT_SECONDS = 86400
+ENTRY_AGE_LIMIT_SECONDS = 7 * 86400
+ENDPOINT_RE = re.compile(r"[0-9a-f]{64}")
+CERT_WARN_DAYS = 14
+EXIT_FAILURE = 1
+
+
+class WorkflowError(Exception):
+    """A services action could not complete."""
+
+
+# ---------------------------------------------------------------------------
+# Render
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def classify_host(host):
+    """Return ("ip" or "dns", normalized host). Raise WorkflowError for anything else."""
+    try:
+        return "ip", str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    labels = host.rstrip(".").split(".")
+    if len(host) > 253 or len(labels) < 2 or not all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in labels
+    ):
+        raise WorkflowError("--host must be an IP address or a DNS name with at least two labels.")
+    return "dns", host.rstrip(".").lower()
+
+
+def parse_allow(values):
+    """Return normalized CIDR strings. Reject host bits and duplicates."""
+    networks = []
+    for value in values:
+        try:
+            network = ipaddress.ip_network(value, strict=True)
+        except ValueError:
+            raise WorkflowError(f"--allow {value!r} is not a CIDR block with a clean network address.") from None
+        if network not in networks:
+            networks.append(network)
+    return [str(network) for network in networks]
+
+
+def parse_endpoints(values):
+    """Return sorted unique endpoint IDs. A Hydra public key is 64 lowercase hex characters.
+
+    `hydra keygen` prints this form (crates/protocol/src/lib.rs:38-48). iroh parses the same
+    form (iroh-base-1.7.0/src/key.rs:475-482), and Hydra builds the endpoint key from the same bytes.
+    """
+    keys = set()
+    for value in values:
+        key = value.strip().lower()
+        if not ENDPOINT_RE.fullmatch(key):
+            raise WorkflowError("--relay-allow-endpoint must be a 64-character hex public key from hydra keygen.")
+        keys.add(key)
+    return sorted(keys)
+
+
+def relay_access_toml(endpoints, open_access):
+    if open_access:
+        return 'access = "everyone"'
+    return "access.allowlist = [" + ", ".join(toml_string(key) for key in endpoints) + "]"
+
+
+def escape_hostname(host):
+    """Match iroh-dns-server's manual cert file naming (src/http/tls.rs escape_hostname)."""
+    return re.sub(r"[^a-zA-Z0-9\-.]", "", host)
+
+
+def relay_url(host):
+    return f"https://[{host}]/" if ":" in host else f"https://{host}/"
+
+
+def toml_string(value):
+    return json.dumps(value)
+
+
+def read_template(name):
+    return string.Template((TEMPLATES / name).read_text(encoding="utf-8"))
+
+
+def render_nftables(allow, allow_any, quic=True):
+    nets = [ipaddress.ip_network(item) for item in allow]
+    if allow_any:
+        nets = [ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0")]
+    sets, accepts = [], []
+    for version, name, kind in ((4, "allow4", "ipv4_addr"), (6, "allow6", "ipv6_addr")):
+        members = [str(net) for net in nets if net.version == version]
+        if not members:
+            continue
+        sets.append(
+            f"  set {name} {{\n    type {kind}\n    flags interval\n"
+            f"    elements = {{ {', '.join(members)} }}\n  }}\n"
+        )
+        family = "ip6" if version == 6 else "ip"
+        accepts.append(f"    {family} saddr @{name} tcp dport {{ 443, 8443 }} accept\n")
+        if quic:
+            accepts.append(f"    {family} saddr @{name} udp dport 7842 accept\n")
+    return read_template("nftables.conf.in").substitute(
+        sets="".join(sets).rstrip("\n"), accept_rules="".join(accepts).rstrip("\n"),
+        quic_drop="    udp dport 7842 drop" if quic else "",
+    )
+
+
+def certbot_hooks(firewall):
+    """Return {bundle name: script text} for the certbot pre, post, and deploy hooks."""
+    sed = shlex.quote(ufw_number_sed(ACME_COMMENT))
+    if firewall == "ufw":
+        remove = (f"for n in $(ufw status numbered | sed -n {sed} | sort -rn); do\n"
+                  '  ufw --force delete "$n"\ndone\n')
+        pre = ("#!/bin/sh\n# certbot --pre-hook. Open TCP 80 for the HTTP-01 challenge. The post hook closes it.\nset -eu\n"
+               + remove + f"ufw allow 80/tcp comment {ACME_COMMENT}\n")
+        post = "#!/bin/sh\n# certbot --post-hook. Close TCP 80. Certbot runs this even if issuance fails.\nset -eu\n" + remove
+    else:
+        handle = shlex.quote('s/.*comment "' + ACME_COMMENT + '".*# handle \\([0-9][0-9]*\\)$/\\1/p')
+        pre = ("#!/bin/sh\n# certbot --pre-hook. Open TCP 80 in our table for the HTTP-01 challenge.\nset -eu\n"
+               f"nft insert rule inet hydra_services input tcp dport 80 accept comment \\\"{ACME_COMMENT}\\\"\n")
+        post = ("#!/bin/sh\n# certbot --post-hook. Remove the temporary accept. Certbot runs this even if issuance fails.\n"
+                "set -eu\n"
+                f"for h in $(nft -a list chain inet hydra_services input 2>/dev/null | sed -n {handle}); do\n"
+                '  nft delete rule inet hydra_services input handle "$h"\ndone\n')
+    deploy = (
+        "#!/bin/sh\n# certbot --deploy-hook. Copy the new certificate for both services, then restart them.\n"
+        "set -eu\n"
+        ': "${RENEWED_LINEAGE:?certbot sets RENEWED_LINEAGE}"\n'
+        f"tls={ETC_DIR}/tls\n"
+        'install -d -m 0750 -o root -g hydra-services "$tls"\n'
+        'tmp_cert=$(mktemp "$tls/.cert.XXXXXX")\n'
+        'tmp_key=$(mktemp "$tls/.key.XXXXXX")\n'
+        "trap 'rm -f \"$tmp_cert\" \"$tmp_key\"' EXIT\n"
+        'cat "$RENEWED_LINEAGE/fullchain.pem" > "$tmp_cert"\n'
+        'cat "$RENEWED_LINEAGE/privkey.pem" > "$tmp_key"\n'
+        'chown root:root "$tmp_cert"; chmod 0644 "$tmp_cert"\n'
+        'chown root:hydra-services "$tmp_key"; chmod 0640 "$tmp_key"\n'
+        'mv -f "$tmp_key" "$tls/key.pem"\n'
+        'mv -f "$tmp_cert" "$tls/cert.pem"\n'
+        "systemctl restart hydra-relay.service hydra-dns.service\n"
+    )
+    return {"certbot/pre": pre, "certbot/post": post, "certbot/deploy": deploy}
+
+
+def certbot_issue_lines(host, staging):
+    """Shell lines that issue the certificate once, with hooks, or reuse a valid one."""
+    live = f"/etc/letsencrypt/live/{host}"
+    renewal = f"/etc/letsencrypt/renewal/{host}.conf"
+    command = [
+        "certbot", "certonly", "--standalone", "--non-interactive", "--agree-tos",
+        "--register-unsafely-without-email", "--preferred-challenges", "http", "--http-01-port", "80",
+        "--cert-name", host, "-d", host,
+        "--pre-hook", f"{CERTBOT_DIR}/pre", "--post-hook", f"{CERTBOT_DIR}/post",
+        "--deploy-hook", f"{CERTBOT_DIR}/deploy",
+    ]
+    if staging:
+        command.append("--test-cert")
+    return [
+        f"live={shlex.quote(live)}",
+        f"renewal={shlex.quote(renewal)}",
+        f"want_staging={1 if staging else 0}",
+        "need_cert=1",
+        'if [ -s "$live/cert.pem" ] && [ -s "$renewal" ]; then',
+        "  have_staging=0",
+        '  if grep -q acme-staging "$renewal"; then have_staging=1; fi',
+        '  if [ "$have_staging" != "$want_staging" ]; then',
+        f'    echo "A certificate for {host} from the other Let\'s Encrypt environment exists. '
+        f'Run: certbot delete --cert-name {host}" >&2',
+        "    exit 1",
+        "  fi",
+        '  if openssl x509 -in "$live/cert.pem" -noout -checkend 604800 >/dev/null; then',
+        "    echo 'A valid certificate exists. Skipping issuance.'",
+        f'    RENEWED_LINEAGE="$live" {CERTBOT_DIR}/deploy',
+        "    need_cert=0",
+        "  fi",
+        "fi",
+        'if [ "$need_cert" = 1 ]; then',
+        "  " + shlex.join(command),
+        "fi",
+    ]
+
+
+def render_files(host, cert_mode, contact, allow, allow_any, cert_pem=None, key_pem=None,
+                 relay_allow=(), relay_open=False, firewall="nftables", quic=True, staging=False):
+    """Return {bundle name: (bytes, mode)} for the given parameters. Pure: no I/O."""
+    kind, host = classify_host(host)
+    if cert_mode not in CERT_MODES:
+        raise WorkflowError("--cert-mode must be manual, letsencrypt, or certbot.")
+    if staging and cert_mode != "certbot":
+        raise WorkflowError("--staging applies to --cert-mode certbot only.")
+    if allow and allow_any:
+        raise WorkflowError("Use --allow or --allow-any, not both.")
+    if not allow and not allow_any:
+        raise WorkflowError(
+            "Give at least one --allow CIDR. Pass --allow-any only if you accept any source address (policy rule 6)."
+        )
+    if firewall not in FIREWALLS:
+        raise WorkflowError("--firewall must be nftables or ufw.")
+    relay_allow = parse_endpoints(relay_allow)
+    if relay_allow and relay_open:
+        raise WorkflowError("Use --relay-allow-endpoint or --relay-open-access, not both.")
+    if not relay_allow and not relay_open:
+        raise WorkflowError(
+            "Give at least one --relay-allow-endpoint KEY. Pass --relay-open-access only if any endpoint may use the relay (policy rule 6)."
+        )
+    if cert_mode == "certbot":
+        if kind == "ip":
+            raise WorkflowError("certbot needs a DNS name. Use a DNS name or --cert-mode manual.")
+        if cert_pem or key_pem:
+            raise WorkflowError("Do not pass --cert or --key with --cert-mode certbot. certbot issues the certificate on the host.")
+        if contact:
+            raise WorkflowError("--contact does not apply to --cert-mode certbot. No email address is sent to Let's Encrypt.")
+    elif cert_mode == "letsencrypt":
+        if kind == "ip":
+            raise WorkflowError("Let's Encrypt needs a DNS name. Use a DNS name or --cert-mode manual.")
+        if not contact or not re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", contact):
+            raise WorkflowError("Let's Encrypt needs --contact with an email address.")
+        if cert_pem or key_pem:
+            raise WorkflowError("Do not pass --cert or --key with --cert-mode letsencrypt.")
+    else:
+        if not cert_pem or not key_pem:
+            raise WorkflowError("Manual mode needs --cert and --key.")
+        if b"BEGIN CERTIFICATE" not in cert_pem:
+            raise WorkflowError("--cert must hold a PEM certificate.")
+        if not re.search(rb"BEGIN (?:[A-Z]+ )?PRIVATE KEY", key_pem):
+            raise WorkflowError("--key must hold a PEM private key.")
+        if contact:
+            raise WorkflowError("--contact applies to --cert-mode letsencrypt only.")
+
+    if cert_mode in ("manual", "certbot"):
+        relay_cert_lines = (
+            f'manual_cert_path = "{ETC_DIR}/tls/cert.pem"\nmanual_key_path = "{ETC_DIR}/tls/key.pem"'
+        )
+        dns_cert_lines = ""
+        relay_state = ""
+    else:
+        relay_cert_lines = (
+            f'cert_dir = "{RELAY_STATE_DIR}"\nprod_tls = true\ncontact = {toml_string(contact)}'
+        )
+        dns_cert_lines = f"letsencrypt_contact = {toml_string(contact)}\nletsencrypt_prod = true"
+        relay_state = "StateDirectory=hydra-relay\nStateDirectoryMode=0700"
+
+    files = {
+        "iroh-relay.toml": read_template("iroh-relay.toml.in").substitute(
+            host=toml_string(host), relay_url=toml_string(relay_url(host)),
+            relay_cert_mode="Manual" if cert_mode in ("manual", "certbot") else "LetsEncrypt",
+            relay_cert_lines=relay_cert_lines,
+            relay_access=relay_access_toml(relay_allow, relay_open),
+            quic_enabled="true" if quic else "false",
+            quic_bind_line=f'\nquic_bind_addr = "[::]:{RELAY_QUIC_PORT}"' if quic else "",
+        ),
+        "iroh-dns-server.toml": read_template("iroh-dns-server.toml.in").substitute(
+            host=toml_string(host),
+            dns_cert_mode="manual" if cert_mode in ("manual", "certbot") else "lets_encrypt",
+            dns_cert_lines=dns_cert_lines,
+        ),
+        "hydra-relay.service": read_template("hydra-relay.service.in").substitute(
+            relay_state_directory=relay_state,
+        ),
+        "hydra-dns.service": (TEMPLATES / "hydra-dns.service.in").read_text(encoding="utf-8"),
+        "hydra-journal-vacuum.service": (TEMPLATES / "hydra-journal-vacuum.service").read_text(encoding="utf-8"),
+        "hydra-journal-vacuum.timer": (TEMPLATES / "hydra-journal-vacuum.timer").read_text(encoding="utf-8"),
+        "journald-hydra-services.conf": (TEMPLATES / "journald-hydra-services.conf").read_text(encoding="utf-8"),
+        "rsyslog-hydra-services.conf": (TEMPLATES / "rsyslog-hydra-services.conf").read_text(encoding="utf-8"),
+    }
+    if firewall == "nftables":
+        files["nftables.conf"] = render_nftables(allow, allow_any, quic)
+        files["hydra-nftables.service"] = (TEMPLATES / "hydra-nftables.service").read_text(encoding="utf-8")
+    # Drop blank lines that empty substitutions leave behind.
+    rendered = {}
+    for name, text in files.items():
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        rendered[name] = (text.rstrip("\n").encode() + b"\n", "0644")
+    if cert_mode == "manual":
+        rendered["tls/cert.pem"] = (cert_pem, "0644")
+        rendered["tls/key.pem"] = (key_pem, "0600")
+    elif cert_mode == "certbot":
+        for name, hook in certbot_hooks(firewall).items():
+            rendered[name] = (hook.encode(), "0755")
+    return rendered
+
+
+def build_manifest(host, cert_mode, allow, allow_any, rendered, relay_allow=(), relay_open=False,
+                   firewall="nftables", quic=True, staging=False):
+    kind, host = classify_host(host)
+    return {
+        "version": MANIFEST_VERSION,
+        "host": host,
+        "host_kind": kind,
+        "cert_mode": cert_mode,
+        "allow": allow,
+        "allow_any": bool(allow_any),
+        "firewall": firewall,
+        "quic_addr_discovery": bool(quic),
+        "staging": bool(staging),
+        "relay_access": {
+            "mode": "everyone" if relay_open else "allowlist",
+            "endpoints": [] if relay_open else parse_endpoints(relay_allow),
+        },
+        "ports": {
+            "relay_https_tcp": RELAY_HTTPS_PORT,
+            "relay_quic_udp": RELAY_QUIC_PORT if quic else None,
+            "dns_https_tcp": DNS_HTTPS_PORT,
+            "dns_loopback": DNS_LOOPBACK_PORT,
+        },
+        "crates": CRATES,
+        "files": {
+            name: {"sha256": sha256_bytes(data), "mode": mode}
+            for name, (data, mode) in sorted(rendered.items()) if name not in SECRET_FILES
+        },
+        "secret_files": [name for name in SECRET_FILES if name in rendered],
+    }
+
+
+def manifest_text(manifest):
+    return json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+
+
+def write_bundle(out, rendered, manifest):
+    out = Path(out)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise WorkflowError(f"{out} exists and is not empty. Choose a new --out directory.")
+    out.mkdir(parents=True, exist_ok=True)
+    os.chmod(out, 0o700)
+    everything = dict(rendered)
+    everything["manifest.json"] = (manifest_text(manifest).encode(), "0644")
+    for name, (data, mode) in everything.items():
+        path = out / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, int(mode, 8))
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.chmod(path, int(mode, 8))
+
+
+def command_render(args):
+    cert_pem = key_pem = None
+    if args.cert_mode == "manual":
+        if not args.cert or not args.key:
+            raise WorkflowError("Manual mode needs --cert and --key.")
+        cert_pem = Path(args.cert).read_bytes()
+        key_pem = Path(args.key).read_bytes()
+    elif args.cert or args.key:
+        raise WorkflowError(f"Do not pass --cert or --key with --cert-mode {args.cert_mode}.")
+    allow = parse_allow(args.allow or [])
+    endpoints = args.relay_allow_endpoint or []
+    quic = not args.no_quic_addr_discovery
+    rendered = render_files(args.host, args.cert_mode, args.contact, allow, args.allow_any, cert_pem, key_pem,
+                            endpoints, args.relay_open_access, args.firewall, quic, args.staging)
+    manifest = build_manifest(args.host, args.cert_mode, allow, args.allow_any, rendered,
+                              endpoints, args.relay_open_access, args.firewall, quic, args.staging)
+    if args.cert_mode == "letsencrypt":
+        print("Warning: Let's Encrypt validates on port 443 only. The lookup server on port 8443 "
+              "cannot pass TLS-ALPN-01. See docs/services.md.", file=sys.stderr)
+    write_bundle(args.out, rendered, manifest)
+    print(f"Rendered {len(rendered) + 1} files to {args.out}.")
+    for name in sorted(manifest["files"]):
+        print(f"  {name}")
+    for name in manifest["secret_files"]:
+        print(f"  {name} (mode 0600, not in manifest hashes)")
+
+
+# ---------------------------------------------------------------------------
+# Bundle and dist verification (local)
+
+
+def load_bundle(directory):
+    """Read a rendered bundle, verify its hashes, and return (manifest, {name: bytes})."""
+    directory = Path(directory)
+    path = directory / "manifest.json"
+    if not path.is_file():
+        raise WorkflowError(f"{path} is missing. Run render first.")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest.get("version") != MANIFEST_VERSION:
+        raise WorkflowError("The bundle manifest has an unknown version.")
+    contents = {"manifest.json": path.read_bytes()}
+    for name, info in manifest["files"].items():
+        file = directory / name
+        if not file.is_file():
+            raise WorkflowError(f"{file} is missing from the bundle.")
+        data = file.read_bytes()
+        if sha256_bytes(data) != info["sha256"]:
+            raise WorkflowError(f"{file} does not match the bundle manifest. Render again.")
+        contents[name] = data
+    for name in manifest["secret_files"]:
+        file = directory / name
+        if not file.is_file():
+            raise WorkflowError(f"{file} is missing from the bundle.")
+        if file.stat().st_mode & 0o077:
+            raise WorkflowError(f"{file} must not be readable by group or others.")
+        contents[name] = file.read_bytes()
+    return manifest, contents
+
+
+def load_dist(directory):
+    """Read a dist manifest, verify the two service binaries, and return (manifest, arch)."""
+    directory = Path(directory)
+    path = directory / "manifest.json"
+    if not path.is_file():
+        raise WorkflowError(f"{path} is missing. Run cross-build build first.")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    arch = manifest.get("arch")
+    if arch not in UNAME:
+        raise WorkflowError("The dist manifest names an unsupported architecture.")
+    for name in BINARIES:
+        file = directory / name
+        if not file.is_file():
+            raise WorkflowError(f"{file} is missing. Run cross-build build first.")
+        if sha256_file(file) != manifest["binaries"][name]["sha256"]:
+            raise WorkflowError(f"{file} does not match its manifest. Run cross-build build again.")
+        if manifest.get("crates", {}).get(name) != CRATES[name]:
+            raise WorkflowError(f"The dist manifest has {name} {manifest.get('crates', {}).get(name)}. Expected {CRATES[name]}.")
+    return manifest, arch
+
+
+# ---------------------------------------------------------------------------
+# Install
+
+
+def stage_tarball(bundle_contents, dist_dir, dist_manifest, script=None):
+    """Return tar bytes holding the bundle, the two binaries, the dist manifest, and the root script."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        def add(name, data, mode):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = mode
+            info.mtime = 0
+            archive.addfile(info, io.BytesIO(data))
+
+        for name, data in sorted(bundle_contents.items()):
+            add(f"bundle/{name}", data, 0o600 if name in SECRET_FILES else 0o644)
+        for name in BINARIES:
+            add(f"bin/{name}", (Path(dist_dir) / name).read_bytes(), 0o755)
+        add("dist-manifest.json", (json.dumps(dist_manifest, indent=2, sort_keys=True) + "\n").encode(), 0o644)
+        if script is not None:
+            add("run.sh", script.encode(), 0o600)
+    return buffer.getvalue()
+
+
+def ufw_add_rules(manifest):
+    """Return the `ufw allow` argv lists for every public port and source in the manifest."""
+    quic = manifest.get("quic_addr_discovery", True)
+    commands = []
+    for proto, port in public_ports(quic):
+        if manifest.get("allow_any"):
+            commands.append(["ufw", "allow", f"{port}/{proto}", "comment", UFW_COMMENT])
+            continue
+        for cidr in manifest["allow"]:
+            commands.append(["ufw", "allow", "proto", proto, "from", cidr, "to", "any", "port", str(port),
+                             "comment", UFW_COMMENT])
+    return commands
+
+
+def ufw_delete_ours_snippet():
+    """Shell lines that delete the ufw rules with our comment, highest number first."""
+    return [
+        f"for n in $(ufw status numbered | sed -n {shlex.quote(UFW_NUMBER_SED)} | sort -rn); do",
+        '  ufw --force delete "$n"',
+        "done",
+    ]
+
+
+def install_script(bundle_manifest, dist_manifest, arch, stage_dir=STAGE_DIR):
+    """Return the remote shell script that installs a staged bundle. Pure: no I/O."""
+    cert_mode = bundle_manifest["cert_mode"]
+    firewall = bundle_manifest.get("firewall", "nftables")
+    lines = ["set -euo pipefail", "exec </dev/null", "export DEBIAN_FRONTEND=noninteractive",
+             f"STAGE={shlex.quote(stage_dir)}"]
+    lines.append(f'[ "$(uname -m)" = {shlex.quote(UNAME[arch])} ] || {{ echo "host architecture is not {arch}" >&2; exit 1; }}')
+    # LogNamespace needs systemd 245.
+    lines += [
+        "sysd=$(systemctl --version | sed -n '1s/^systemd \\([0-9][0-9]*\\).*/\\1/p')",
+        f'[ "${{sysd:-0}}" -ge {MIN_SYSTEMD_FOR_NAMESPACE} ] || '
+        f'{{ echo "systemd $sysd is too old. LogNamespace needs systemd {MIN_SYSTEMD_FOR_NAMESPACE} or later." >&2; exit 1; }}',
+    ]
+    if firewall == "ufw":
+        lines += [
+            "command -v ufw >/dev/null || { echo 'ufw is not installed. Install it and enable it first.' >&2; exit 1; }",
+            "ufw status | grep -qx 'Status: active' || "
+            "{ echo 'ufw is not active. This installer never enables ufw. Enable it yourself first.' >&2; exit 1; }",
+        ]
+    # Verify staged files before any change to the host.
+    lines.append('cd "$STAGE/bin"')
+    lines.append("sha256sum -c - <<'SUMS'")
+    for name in BINARIES:
+        lines.append(f"{dist_manifest['binaries'][name]['sha256']}  {name}")
+    lines.append("SUMS")
+    lines.append('cd "$STAGE/bundle"')
+    lines.append("sha256sum -c - <<'SUMS'")
+    for name, info in sorted(bundle_manifest["files"].items()):
+        lines.append(f"{info['sha256']}  {name}")
+    lines.append("SUMS")
+    tools = "openssl" if firewall == "ufw" else "nftables openssl"
+    need = "! command -v openssl >/dev/null" + ("" if firewall == "ufw" else " || ! command -v nft >/dev/null")
+    lines += [
+        f"if {need}; then",
+        "  apt-get update -qq",
+        f"  apt-get install -y -qq --no-install-recommends {tools} ca-certificates",
+        "fi",
+        # Service account. useradd works on every Ubuntu image. Rerunning is safe.
+        "getent passwd hydra-services >/dev/null || useradd --system --user-group --no-create-home "
+        "--home-dir /nonexistent --shell /usr/sbin/nologin hydra-services",
+        # Create every parent directory before any file goes in.
+        f"install -d -m 0755 {' '.join(INSTALL_DIRS)}",
+        # Binaries and configuration.
+        f"for b in {' '.join(BINARIES)}; do install -m 0755 -o root -g root \"$STAGE/bin/$b\" {BIN_DIR}/$b; done",
+        f"install -m 0644 \"$STAGE/dist-manifest.json\" {DIST_MANIFEST_PATH}",
+    ]
+    for name in ("iroh-relay.toml", "iroh-dns-server.toml", "manifest.json"):
+        path, mode = REMOTE_FILES[name]
+        lines.append(f'install -m {mode[1:]} -o root -g root "$STAGE/bundle/{name}" {path}')
+    lines.append(f"install -d -m 0700 -o hydra-services -g hydra-services {DNS_STATE_DIR}")
+    if cert_mode in ("manual", "certbot"):
+        host_file = escape_hostname(bundle_manifest["host"])
+        lines.append(f"install -d -m 0750 -o root -g hydra-services {ETC_DIR}/tls")
+        if cert_mode == "manual":
+            lines += [
+                f"install -m 0644 -o root -g root \"$STAGE/bundle/tls/cert.pem\" {ETC_DIR}/tls/cert.pem",
+                f"install -m 0640 -o root -g hydra-services \"$STAGE/bundle/tls/key.pem\" {ETC_DIR}/tls/key.pem",
+            ]
+        lines += [
+            # iroh-dns-server reads <data_dir>/cert_cache/<host>.crt and <host>.key.
+            f"install -d -m 0700 -o hydra-services -g hydra-services {DNS_STATE_DIR}/cert_cache",
+            f"ln -sfn {ETC_DIR}/tls/cert.pem {DNS_STATE_DIR}/cert_cache/{host_file}.crt",
+            f"ln -sfn {ETC_DIR}/tls/key.pem {DNS_STATE_DIR}/cert_cache/{host_file}.key",
+        ]
+    else:
+        lines.append(f"install -d -m 0700 -o hydra-services -g hydra-services {RELAY_STATE_DIR}")
+    if cert_mode == "certbot":
+        lines.append("command -v certbot >/dev/null || { apt-get update -qq; "
+                     "apt-get install -y -qq --no-install-recommends certbot; }")
+    # Units.
+    unit_names = ["hydra-relay.service", "hydra-dns.service", "hydra-journal-vacuum.service", "hydra-journal-vacuum.timer"]
+    if firewall == "nftables":
+        unit_names.append("hydra-nftables.service")
+    for name in unit_names:
+        lines.append(f'install -m 0644 "$STAGE/bundle/{name}" {REMOTE_FILES[name][0]}')
+    lines.append("systemctl daemon-reload")
+    # Journal namespace. The host-wide journald configuration stays unchanged.
+    journald_path = REMOTE_FILES["journald-hydra-services.conf"][0]
+    stale = " ".join(STALE_JOURNALD_FILES)
+    lines += [
+        f'install -m 0644 "$STAGE/bundle/journald-hydra-services.conf" {journald_path}',
+        # Earlier installs changed the host-wide journald. Undo that. Remove the drop-in directory
+        # only if our files were the last ones in it, so it was ours.
+        "removed=0",
+        f"for f in {stale}; do",
+        '  if [ -e "$f" ]; then rm -f "$f"; removed=1; fi',
+        "done",
+        'if [ "$removed" = 1 ]; then',
+        "  rmdir --ignore-fail-on-non-empty /etc/systemd/journald.conf.d 2>/dev/null || true",
+        "  systemctl restart systemd-journald",
+        "fi",
+        f"systemctl try-restart systemd-journald@{JOURNAL_NAMESPACE}.service || true",
+        # The timer rotates and vacuums daily.
+        "systemctl enable --now hydra-journal-vacuum.timer",
+    ]
+    # Firewall.
+    if firewall == "nftables":
+        include = f'include "{ETC_DIR}/nftables.conf"'
+        path, mode = REMOTE_FILES["nftables.conf"]
+        lines += [
+            f'install -m {mode[1:]} -o root -g root "$STAGE/bundle/nftables.conf" {path}',
+            # Moving from ufw: remove our ufw rules only.
+            "if command -v ufw >/dev/null 2>&1; then",
+            *("  " + line for line in ufw_delete_ours_snippet()),
+            "fi",
+            f"nft -c -f {ETC_DIR}/nftables.conf",
+            # Earlier installs appended an include line to the host file. Remove only that line.
+            "[ ! -f /etc/nftables.conf ] || sed -i " + shlex.quote("\\|^" + include + "$|d") + " /etc/nftables.conf",
+            # Our own unit persists our table. The host nftables.service stays as the owner set it.
+            "systemctl daemon-reload",
+            "systemctl enable hydra-nftables.service >/dev/null 2>&1",
+            "systemctl restart hydra-nftables.service",
+            "if systemctl is-enabled nftables.service >/dev/null 2>&1; then "
+            "echo 'note: nftables.service is enabled. It is not changed. Its rules and ours load independently.'; fi",
+        ]
+    else:
+        include = f'include "{ETC_DIR}/nftables.conf"'
+        lines += [
+            # Delete our own earlier rules, highest number first, then add them again. Other rules stay.
+            *ufw_delete_ours_snippet(),
+        ]
+        for command in ufw_add_rules(bundle_manifest):
+            lines.append(shlex.join(command))
+        lines += [
+            # Remove leftover nftables state only if our table exists.
+            "if command -v nft >/dev/null 2>&1 && nft list table inet hydra_services >/dev/null 2>&1; then",
+            "  systemctl disable --now hydra-nftables.service >/dev/null 2>&1 || true",
+            "  nft delete table inet hydra_services 2>/dev/null || true",
+            "  rm -f /etc/systemd/system/hydra-nftables.service; systemctl daemon-reload",
+            "  [ ! -f /etc/nftables.conf ] || sed -i " + shlex.quote("\\|" + include + "|d") + " /etc/nftables.conf",
+            f"  rm -f {ETC_DIR}/nftables.conf",
+            "fi",
+        ]
+    # rsyslog: drop Hydra service messages when rsyslog is installed.
+    rsyslog_path = REMOTE_FILES["rsyslog-hydra-services.conf"][0]
+    lines += [
+        "if dpkg-query -W -f='${Status}' rsyslog 2>/dev/null | grep -q 'install ok installed'; then",
+        f"  install -d -m 0755 {os.path.dirname(rsyslog_path)}",
+        f'  install -m 0644 "$STAGE/bundle/rsyslog-hydra-services.conf" {rsyslog_path}',
+        "  systemctl try-restart rsyslog || true",
+        f"  echo 'rsyslog: installed. {rsyslog_path} drops hydra-* messages.'",
+        "else",
+        "  echo 'rsyslog: not installed. No config needed.'",
+        "fi",
+    ]
+    if cert_mode == "certbot":
+        lines.append(f"install -d -m 0755 -o root -g root {CERTBOT_DIR}")
+        for name in CERTBOT_HOOKS:
+            lines.append(f'install -m 0755 -o root -g root "$STAGE/bundle/{name}" {REMOTE_FILES[name][0]}')
+        lines += [
+            # The packaged timer renews. The hooks are in the renewal config because we pass them at issuance.
+            "systemctl enable --now certbot.timer || "
+            "{ echo 'certbot.timer is missing. Install the apt package certbot, not the snap.' >&2; exit 1; }",
+            *certbot_issue_lines(bundle_manifest["host"], bundle_manifest.get("staging", False)),
+        ]
+    # Start.
+    lines += [
+        "systemctl enable hydra-relay.service hydra-dns.service >/dev/null 2>&1",
+        "systemctl restart hydra-relay.service hydra-dns.service",
+        "sleep 3",
+        # Run the vacuum once now. The namespace journal exists after the services log.
+        "systemctl start hydra-journal-vacuum.service",
+        "systemctl is-active hydra-relay.service hydra-dns.service hydra-journal-vacuum.timer",
+        'rm -rf "$STAGE"',
+        "echo 'hydra-services install complete'",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+SSH_TARGET_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.:-]*")
+
+
+def read_sudo_password(path):
+    """Read a sudo password from a file with mode 0600. Return it without the final newline."""
+    path = Path(path)
+    try:
+        mode = path.stat().st_mode
+    except OSError as error:
+        raise WorkflowError(f"Cannot read --sudo-password-file: {error.strerror}.") from None
+    if not path.is_file() or mode & 0o077:
+        raise WorkflowError("--sudo-password-file must be a regular file with mode 0600.")
+    value = path.read_bytes().decode("utf-8", errors="strict")
+    value = value[:-1] if value.endswith("\n") else value
+    if not value or "\n" in value or "\r" in value:
+        raise WorkflowError("--sudo-password-file must hold one non-empty line.")
+    return value
+
+
+class Remote:
+    """SSH access to a host: an ec2-test stack or a plain USER@HOST. Root commands use sudo."""
+
+    def __init__(self, options, destination, stage_dir, sudo_password=None, label=None):
+        self.options = options
+        self.destination = destination
+        self.stage_dir = stage_dir
+        self.sudo_password = sudo_password
+        self.label = label or destination
+        self.address = destination.split("@", 1)[-1]
+
+    @classmethod
+    def connect(cls, args):
+        """Connect with --ssh USER@HOST or --name STACK. `args` carries ssh, name, region, sudo_password."""
+        password = args.sudo_password
+        if getattr(args, "ssh", None):
+            if not SSH_TARGET_RE.fullmatch(args.ssh):
+                raise WorkflowError("--ssh must look like USER@HOST.")
+            options = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10"]
+            remote = cls(options, args.ssh, None, password, label=args.ssh)
+            code, out, err = remote.run('printf %s "$HOME"', timeout=60)
+            home = out.strip()
+            if code != 0 or not re.fullmatch(r"/[A-Za-z0-9_./-]+", home):
+                raise WorkflowError(f"Cannot log in to {args.ssh} with ssh. {err.strip()[-300:]}")
+            remote.stage_dir = f"{home}/hydra-services-stage"
+            return remote
+        if not os.environ.get("SSH_AUTH_SOCK"):
+            raise WorkflowError("Load the Mac SSH agent environment before connecting.")
+        ec2 = load_ec2_test()
+        try:
+            host = ec2.TestHost(args.region, args.name, ec2.load_settings())
+            instance_id, address = host.address(host.stack())
+            return cls(host.ssh_options(instance_id), f"ubuntu@{address}", STAGE_DIR, password, label=args.name)
+        except ec2.WorkflowError as error:
+            raise WorkflowError(str(error)) from None
+
+    def command(self, remote_command):
+        # The login shell on the host can be zsh, which aborts on unmatched globs and splits words
+        # differently. Hand it one quoted word and let POSIX sh run the command.
+        return ["ssh", *self.options, self.destination, "sh -c " + shlex.quote(remote_command)]
+
+    def scrub(self, text):
+        if self.sudo_password:
+            text = text.replace(self.sudo_password, "[redacted]")
+        return text
+
+    def run(self, remote_command, input=None, timeout=300):
+        try:
+            result = subprocess.run(
+                self.command(remote_command), input=input, capture_output=True, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise WorkflowError(f"ssh timed out after {timeout} seconds.") from None
+        except FileNotFoundError:
+            raise WorkflowError("ssh is not installed or not on PATH.") from None
+        return (result.returncode, self.scrub(result.stdout.decode(errors="replace")),
+                self.scrub(result.stderr.decode(errors="replace")))
+
+    def sudo_command(self, script_path):
+        """Return (remote command, stdin bytes). The password is the only stdin and is never in argv."""
+        if self.sudo_password:
+            return shlex.join(["sudo", "-S", "-p", "", "bash", script_path]), (self.sudo_password + "\n").encode()
+        return shlex.join(["sudo", "-n", "bash", script_path]), None
+
+    def sudo_script_file(self, script_path, timeout=300):
+        """Run a staged script file as root."""
+        command, stdin = self.sudo_command(script_path)
+        code, out, err = self.run(command, input=stdin, timeout=timeout)
+        if code != 0 and re.search(r"a password is required|incorrect password|Sorry, try again", err):
+            hint = ("The sudo password was wrong." if self.sudo_password
+                    else "sudo needs a password on this host. Pass --sudo-password-file FILE.")
+            raise WorkflowError(hint)
+        return code, out, err
+
+    def run_staged_script(self, script, name, timeout=300):
+        """Copy a script into a private remote directory, run it as root, and delete it."""
+        directory = f"{self.stage_dir}-{name}"
+        code, _, err = self.run(f"rm -rf {shlex.quote(directory)} && mkdir -m 0700 {shlex.quote(directory)} "
+                                f"&& cat > {shlex.quote(directory + '/run.sh')}", input=script.encode(), timeout=120)
+        if code != 0:
+            raise WorkflowError(f"Copying the script failed. {err.strip()[-300:]}")
+        try:
+            return self.sudo_script_file(f"{directory}/run.sh", timeout=timeout)
+        finally:
+            self.run(f"rm -rf {shlex.quote(directory)}", timeout=60)
+
+
+def load_ec2_test():
+    loader = importlib.machinery.SourceFileLoader("ec2_test", str(EC2_TEST))
+    spec = importlib.util.spec_from_loader("ec2_test", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def command_install(args):
+    manifest, contents = load_bundle(args.bundle)
+    dist_manifest, arch = load_dist(args.dist)
+    remote = Remote.connect(args)
+    script = install_script(manifest, dist_manifest, arch, remote.stage_dir)
+    stage = shlex.quote(remote.stage_dir)
+    code, _, error = remote.run(
+        f"rm -rf {stage} && mkdir -m 0700 {stage} && tar -xpf - -C {stage}",
+        input=stage_tarball(contents, args.dist, dist_manifest, script), timeout=600,
+    )
+    if code != 0:
+        raise WorkflowError(f"Copying the bundle failed. {error.strip()[-500:]}")
+    code, output, error = remote.sudo_script_file(f"{remote.stage_dir}/run.sh", timeout=900)
+    print(output, end="")
+    if code != 0:
+        raise WorkflowError(f"The remote install failed with status {code}. {error.strip()[-1500:]}")
+    print(f"Installed {manifest['cert_mode']} bundle for {manifest['host']} on {remote.address}.")
+
+
+# ---------------------------------------------------------------------------
+# Audit: collect (remote, read only), then evaluate (local, pure)
+
+SECTION_RE = re.compile(r"^=== (\S+) ===$", re.M)
+LISTEN_UNITS = ("hydra-relay", "hydra-dns")
+
+
+def fetch_manifest_script():
+    return f"cat {ETC_DIR}/manifest.json\n"
+
+
+def collect_script(host, firewall="nftables", cert_mode="manual"):
+    """Return a read-only remote script. It prints `=== name ===` sections of raw output."""
+    kind, host = classify_host(host)
+    sni = "" if kind == "ip" else f"-servername {shlex.quote(host)} "
+    hashed = [REMOTE_FILES[name][0] for name in REMOTE_FILES if name not in SECRET_FILES and name != "manifest.json"
+              and name not in OPTIONAL_REMOTE]
+    hashed += [f"{BIN_DIR}/{name}" for name in BINARIES]
+    lines = [
+        "export LC_ALL=C",
+        # No command below may read standard input. This also keeps a piped sudo password unread.
+        "exec </dev/null",
+        "sec() { printf '\\n=== %s ===\\n' \"$1\"; }",
+        "sec now; date +%s",
+        "sec uname; uname -m",
+    ]
+    for unit in LISTEN_UNITS:
+        lines += [
+            f"sec active.{unit}; systemctl is-active {unit}.service 2>&1",
+            f"sec enabled.{unit}; systemctl is-enabled {unit}.service 2>&1",
+            f"sec show.{unit}; systemctl show {unit}.service -p Environment -p EnvironmentFiles -p MainPID --no-pager 2>&1",
+            f"sec logns.{unit}; systemctl show {unit}.service -p LogNamespace --no-pager 2>&1",
+            f"sec procenv.{unit}; pid=$(systemctl show {unit}.service -p MainPID --value 2>/dev/null); "
+            "if [ -n \"$pid\" ] && [ \"$pid\" -gt 0 ] 2>/dev/null; then tr '\\0' '\\n' < /proc/$pid/environ "
+            "| grep -E '^(RUST_LOG|SSLKEYLOGFILE)=' ; fi",
+        ]
+    lines += [
+        "sec unit_text; systemctl cat hydra-relay.service hydra-dns.service 2>&1",
+        "sec manager_env; systemctl show-environment 2>&1",
+        f"sec relay_config; cat {ETC_DIR}/iroh-relay.toml 2>&1",
+        f"sec dns_config; cat {ETC_DIR}/iroh-dns-server.toml 2>&1",
+        "sec ss; ss -H -lntup 2>&1",
+        "sec systemd_version; systemctl --version | head -n 1",
+        f"sec journald_ns; systemd-analyze cat-config systemd/journald@{JOURNAL_NAMESPACE}.conf 2>&1",
+        f"sec stale_journald; ls -1 {' '.join(STALE_JOURNALD_FILES)} 2>/dev/null",
+        "sec timer_enabled; systemctl is-enabled hydra-journal-vacuum.timer 2>&1",
+        "sec timer_active; systemctl is-active hydra-journal-vacuum.timer 2>&1",
+        f"sec journal_oldest; journalctl --namespace={JOURNAL_NAMESPACE} -u hydra-relay.service -u hydra-dns.service "
+        "--no-pager -q -o short-unix 2>/dev/null | head -n 1",
+        "sec rsyslog_pkg; dpkg-query -W -f='${Status}\\n' rsyslog 2>&1",
+        "sec rsyslog_active; systemctl is-active rsyslog 2>&1",
+        "sec rsyslog_enabled; systemctl is-enabled rsyslog 2>&1",
+        f"sec rsyslog_conf; cat {REMOTE_FILES['rsyslog-hydra-services.conf'][0]} 2>&1",
+        f"sec varlog; grep -rlIE {shlex.quote(VARLOG_PATTERN)} /var/log --exclude-dir=journal 2>/dev/null | head -n 20",
+        f"sec perms; stat -c '%a %U:%G %n' {ETC_DIR}/tls/key.pem {ETC_DIR}/tls/cert.pem {DNS_STATE_DIR} 2>&1",
+        f"sec hashes; sha256sum {' '.join(shlex.quote(path) for path in hashed)} 2>&1",
+        f"sec dist_manifest; cat {DIST_MANIFEST_PATH} 2>&1",
+    ]
+    if firewall == "ufw":
+        lines += [
+            "sec ufw_numbered; ufw status numbered 2>&1",
+            "sec ufw_verbose; ufw status verbose 2>&1",
+        ]
+    else:
+        lines += [
+            "sec nft; nft -j list table inet hydra_services 2>&1",
+            "sec nft_unit_enabled; systemctl is-enabled hydra-nftables.service 2>&1",
+            "sec nft_unit_active; systemctl is-active hydra-nftables.service 2>&1",
+        ]
+    if cert_mode == "certbot":
+        live = shlex.quote(f"/etc/letsencrypt/live/{host}/cert.pem")
+        renewal = shlex.quote(f"/etc/letsencrypt/renewal/{host}.conf")
+        lines += [
+            "sec certbot_timer_enabled; systemctl is-enabled certbot.timer 2>&1",
+            "sec certbot_timer_active; systemctl is-active certbot.timer 2>&1",
+            f"sec renewal_conf; cat {renewal} 2>&1",
+            f"sec live_fp; openssl x509 -in {live} -noout -fingerprint -sha256 2>&1",
+        ]
+    for port in (RELAY_HTTPS_PORT, DNS_HTTPS_PORT):
+        lines.append(
+            f"sec tls.{port}; timeout 15 openssl s_client -connect 127.0.0.1:{port} {sni}</dev/null 2>/dev/null "
+            "| openssl x509 -noout -enddate -fingerprint -sha256 -ext subjectAltName 2>&1"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def parse_sections(output):
+    """Split collector output into {section name: text}."""
+    parts = SECTION_RE.split(output)
+    return {parts[i]: parts[i + 1].strip("\n") for i in range(1, len(parts) - 1, 2)}
+
+
+def parse_toml(text):
+    """Parse TOML with tomllib when present, else with a small subset parser."""
+    try:
+        import tomllib
+    except ImportError:
+        return parse_toml_subset(text)
+    return tomllib.loads(text)
+
+
+def parse_toml_subset(text):
+    """Parse top-level and one-level [table] keys with string, bool, int, and string-list values."""
+    result, table = {}, None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        header = re.fullmatch(r"\[([A-Za-z0-9_.-]+)\]", line)
+        if header:
+            table = result.setdefault(header.group(1), {})
+            continue
+        key, separator, value = line.partition("=")
+        if not separator:
+            raise ValueError(f"Cannot parse TOML line {raw!r}.")
+        value = value.strip()
+        if value.startswith('"') or value.startswith("["):
+            value = json.loads(re.sub(r"\s+#.*$", "", value))
+        elif value in ("true", "false"):
+            value = value == "true"
+        else:
+            value = int(value.split("#")[0].strip())
+        target = table if table is not None else result
+        *parents, leaf = key.strip().split(".")
+        for parent in parents:
+            target = target.setdefault(parent, {})
+        target[leaf] = value
+    return result
+
+
+def parse_timespan(value):
+    """Convert a systemd time span such as `7day` or `1d 12h` to seconds."""
+    units = {
+        "": 1, "s": 1, "sec": 1, "second": 1, "seconds": 1,
+        "m": 60, "min": 60, "minute": 60, "minutes": 60,
+        "h": 3600, "hr": 3600, "hour": 3600, "hours": 3600,
+        "d": 86400, "day": 86400, "days": 86400,
+        "w": 604800, "week": 604800, "weeks": 604800,
+        "month": 2629800, "months": 2629800, "M": 2629800,
+        "y": 31557600, "year": 31557600, "years": 31557600,
+    }
+    total, position = 0.0, 0
+    value = value.strip()
+    for match in re.finditer(r"\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)", value):
+        if match.start() != position or match.group(2) not in units:
+            raise ValueError(f"Cannot parse time span {value!r}.")
+        total += float(match.group(1)) * units[match.group(2)]
+        position = match.end()
+    if position != len(value) or not value:
+        raise ValueError(f"Cannot parse time span {value!r}.")
+    return total
+
+
+def parse_journald(text):
+    """Return the effective [Journal] settings. The last assignment wins."""
+    settings, section = {}, None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        header = re.fullmatch(r"\[(\w+)\]", line)
+        if header:
+            section = header.group(1)
+        elif section == "Journal" and "=" in line:
+            key, _, value = line.partition("=")
+            settings[key.strip()] = value.strip()
+    return settings
+
+
+def parse_listeners(text):
+    """Parse `ss -H -lntup` output into dicts with proto, addr, port, and process."""
+    listeners = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[0] not in ("tcp", "udp"):
+            continue
+        local = fields[4]
+        address, _, port = local.rpartition(":")
+        address = address.strip("[]").split("%")[0]
+        process = re.search(r'users:\(\("([^"]+)"', line)
+        if not port.isdigit():
+            continue
+        listeners.append({
+            "proto": fields[0], "addr": address, "port": int(port),
+            "process": process.group(1) if process else "",
+            "pids": [int(pid) for pid in re.findall(r"pid=(\d+)", line)],
+        })
+    return listeners
+
+
+def is_loopback(address):
+    if address in ("*", "", "0.0.0.0", "::"):
+        return False
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_main_pid(show_text):
+    match = re.search(r"^MainPID=(\d+)$", show_text, re.M)
+    return int(match.group(1)) if match else 0
+
+
+UFW_RULE_RE = re.compile(
+    r"^\[\s*(\d+)\]\s+(\d+)/(tcp|udp)(?: \(v6\))?\s+ALLOW(?: IN)?\s+(.+?)\s+# " + re.escape(UFW_COMMENT) + r"$")
+
+
+def normalize_source(text):
+    """Map a ufw From column to a canonical string: any4, any6, or a CIDR."""
+    text = text.strip()
+    if text == "Anywhere":
+        return "any4"
+    if text == "Anywhere (v6)":
+        return "any6"
+    network = ipaddress.ip_network(text, strict=False)
+    if network.prefixlen == 0:
+        return "any4" if network.version == 4 else "any6"
+    return str(network)
+
+
+def parse_ufw_rules(numbered_text):
+    """Return the set of (proto, port, source) for ufw rules that carry our comment."""
+    rules = set()
+    for line in numbered_text.splitlines():
+        match = UFW_RULE_RE.match(line.strip())
+        if match:
+            rules.add((match.group(3), int(match.group(2)), normalize_source(match.group(4))))
+    return rules
+
+
+def expected_ufw_rules(manifest):
+    sources = (["any4", "any6"] if manifest.get("allow_any")
+               else [normalize_source(cidr) for cidr in manifest["allow"]])
+    return {(proto, port, source) for proto, port in public_ports(manifest.get("quic_addr_discovery", True))
+            for source in sources}
+
+
+def parse_hash_lines(text):
+    hashes = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line.strip())
+        if match:
+            hashes[match.group(2)] = match.group(1)
+    return hashes
+
+
+def nft_networks(table):
+    """Return {set name: set of networks} from `nft -j list table` output."""
+    result = {}
+    for item in table.get("nftables", []):
+        data = item.get("set")
+        if not data:
+            continue
+        networks = set()
+        for element in data.get("elem", []):
+            if isinstance(element, dict) and "elem" in element:
+                element = element["elem"].get("val", element["elem"])
+            if isinstance(element, dict) and "prefix" in element:
+                networks.add(ipaddress.ip_network(f"{element['prefix']['addr']}/{element['prefix']['len']}"))
+            elif isinstance(element, dict) and "range" in element:
+                first, last = (ipaddress.ip_address(value) for value in element["range"])
+                networks.update(ipaddress.summarize_address_range(first, last))
+            elif isinstance(element, str):
+                networks.add(ipaddress.ip_network(element))
+        result[data["name"]] = set(ipaddress.collapse_addresses(sorted(
+            (net for net in networks if net.version == 4), key=str))) | set(ipaddress.collapse_addresses(sorted(
+                (net for net in networks if net.version == 6), key=str)))
+    return result
+
+
+def nft_drops(table):
+    """Return the set of (proto, port) pairs that a rule drops with no other condition."""
+    dropped = set()
+    for item in table.get("nftables", []):
+        rule = item.get("rule")
+        if not rule:
+            continue
+        exprs = rule.get("expr", [])
+        if not any("drop" in expr for expr in exprs):
+            continue
+        matches = [expr["match"] for expr in exprs if "match" in expr]
+        if len(matches) != 1:
+            continue
+        match = matches[0]
+        payload = match.get("left", {}).get("payload", {})
+        if payload.get("field") != "dport" or match.get("op") != "==":
+            continue
+        right = match.get("right")
+        ports = right["set"] if isinstance(right, dict) and "set" in right else [right]
+        for port in ports:
+            if isinstance(port, int):
+                dropped.add((payload.get("protocol"), port))
+    return dropped
+
+
+def rust_log_values(text):
+    return [match.group(1).strip("\"'") for match in re.finditer(r"RUST_LOG=([^\s\"']*)", text)]
+
+
+def result(check_id, rule, ok, detail):
+    return {"id": check_id, "rule": rule, "ok": bool(ok), "detail": detail}
+
+
+def evaluate(facts, expected):
+    """Evaluate collected facts against the policy.
+
+    `expected` holds `manifest` (bundle manifest or None), `dist` (dist manifest or None),
+    and `now` (epoch seconds, optional). Return a list of check results.
+    """
+    checks = []
+
+    def run(check_id, rule, function):
+        try:
+            ok, detail = function()
+        except Exception as error:  # A malformed fact is a failed check, not a crash.
+            ok, detail = False, f"Could not evaluate: {type(error).__name__}: {error}"
+        checks.append(result(check_id, rule, ok, detail))
+
+    manifest = expected.get("manifest")
+    firewall = (manifest or {}).get("firewall", "nftables")
+    quic_enabled = (manifest or {}).get("quic_addr_discovery", True)
+    dist = expected.get("dist")
+    now = expected.get("now") or int(facts.get("now", "0").strip() or 0)
+
+    def need_text(name):
+        text = facts.get(name)
+        if text is None:
+            raise ValueError(f"fact {name} is missing")
+        return text
+
+    def services_active():
+        states = {unit: facts.get(f"active.{unit}", "missing").strip() for unit in LISTEN_UNITS}
+        enabled = {unit: facts.get(f"enabled.{unit}", "missing").strip() for unit in LISTEN_UNITS}
+        bad = [f"{unit} is {state}" for unit, state in states.items() if state != "active"]
+        bad += [f"{unit} is {state}" for unit, state in enabled.items() if state != "enabled"]
+        return not bad, "; ".join(bad) or "both services are active and enabled"
+
+    def manifest_present():
+        if not manifest:
+            return False, "No bundle manifest. Run install, or pass --bundle."
+        return True, f"host {manifest.get('host')}, cert mode {manifest.get('cert_mode')}"
+
+    def mainline_disabled():
+        config = parse_toml(need_text("dns_config"))
+        section = config.get("mainline")
+        if not isinstance(section, dict) or "enabled" not in section:
+            return False, "[mainline] enabled is not set explicitly"
+        if section["enabled"] is not False:
+            return False, "[mainline] enabled is true"
+        return True, "[mainline] enabled = false"
+
+    def log_level():
+        found = []
+        for name, text in facts.items():
+            if name.startswith(("show.", "procenv.")) or name in ("unit_text", "manager_env"):
+                found += [(name, value) for value in rust_log_values(text)]
+        bad = [f"{name}: RUST_LOG={value}" for name, value in found if re.search(r"trace|debug", value, re.I)]
+        if bad:
+            return False, "; ".join(bad)
+        if not found:
+            return False, "No RUST_LOG is set. Set RUST_LOG=info explicitly."
+        keylog = [name for name, text in facts.items() if name.startswith("procenv.") and "SSLKEYLOGFILE=" in text]
+        if keylog:
+            return False, "SSLKEYLOGFILE is set for " + ", ".join(keylog)
+        return True, "RUST_LOG values: " + ", ".join(sorted({value for _, value in found}))
+
+    def retention():
+        settings = parse_journald(need_text("journald_ns"))
+        problems = []
+        retention_seconds = None
+        if "MaxRetentionSec" not in settings:
+            problems.append("MaxRetentionSec is not set (no limit)")
+        else:
+            retention_seconds = parse_timespan(settings["MaxRetentionSec"])
+            if not 0 < retention_seconds <= RETENTION_LIMIT_SECONDS:
+                problems.append(f"MaxRetentionSec={settings['MaxRetentionSec']} exceeds 6 days")
+        if "MaxFileSec" not in settings:
+            problems.append("MaxFileSec is not set (journald rotates monthly, so the cap does not hold)")
+        elif not 0 < parse_timespan(settings["MaxFileSec"]) <= ROTATION_LIMIT_SECONDS:
+            problems.append(f"MaxFileSec={settings['MaxFileSec']} exceeds 1 day")
+        oldest = facts.get("journal_oldest", "").strip()
+        if oldest and now:
+            match = re.match(r"(\d+)(?:\.\d+)?\s", oldest)
+            if match:
+                age = now - int(match.group(1))
+                if age > ENTRY_AGE_LIMIT_SECONDS:
+                    problems.append(f"the oldest service log entry is {age / 86400:.1f} days old")
+        if problems:
+            return False, "; ".join(problems)
+        return True, f"MaxRetentionSec={settings['MaxRetentionSec']}, MaxFileSec={settings['MaxFileSec']}"
+
+    def log_namespace():
+        problems = []
+        match = re.search(r"systemd (\d+)", facts.get("systemd_version", ""))
+        version = int(match.group(1)) if match else 0
+        if version < MIN_SYSTEMD_FOR_NAMESPACE:
+            problems.append(f"systemd {version or 'unknown'} is older than {MIN_SYSTEMD_FOR_NAMESPACE}")
+        for unit in LISTEN_UNITS:
+            value = facts.get(f"logns.{unit}", "").strip()
+            if value != f"LogNamespace={JOURNAL_NAMESPACE}":
+                problems.append(f"{unit} has {value or 'no LogNamespace'}")
+        if problems:
+            return False, "; ".join(problems)
+        return True, f"both units log to the {JOURNAL_NAMESPACE} namespace (systemd {version})"
+
+    def host_journald_untouched():
+        left = [line for line in facts.get("stale_journald", "").splitlines() if line.startswith("/")]
+        if left:
+            return False, "the host-wide journald drop-in still exists: " + ", ".join(left)
+        return True, "no Hydra file in the host-wide journald configuration"
+
+    def vacuum_timer():
+        enabled = facts.get("timer_enabled", "missing").strip()
+        active = facts.get("timer_active", "missing").strip()
+        if enabled != "enabled" or active != "active":
+            return False, f"hydra-journal-vacuum.timer is {enabled} and {active}"
+        return True, "hydra-journal-vacuum.timer is enabled and active"
+
+    def relay_access():
+        if not manifest:
+            return False, "No manifest to compare against."
+        want = manifest.get("relay_access")
+        if not isinstance(want, dict):
+            return False, "The manifest has no relay_access entry. Render and install again."
+        access = parse_toml(need_text("relay_config")).get("access", "everyone")
+        if access == "everyone":
+            if want.get("mode") == "everyone":
+                return True, "open relay access, as the manifest says"
+            return False, "relay access is everyone, but the manifest requires an endpoint allowlist"
+        if isinstance(access, dict) and set(access) == {"allowlist"}:
+            have = {str(key).lower() for key in access["allowlist"]}
+            if want.get("mode") != "allowlist":
+                return False, "relay uses an allowlist, but the manifest says open access"
+            expected_keys = set(want.get("endpoints", []))
+            if have != expected_keys:
+                return False, (f"relay allowlist differs from the manifest: extra {len(have - expected_keys)}, "
+                               f"missing {len(expected_keys - have)}")
+            if not have:
+                return False, "the relay allowlist is empty"
+            return True, f"relay allowlist matches the manifest ({len(have)} endpoints)"
+        return False, f"unsupported relay access setting: {access!r}"
+
+    def syslog_forward():
+        settings = parse_journald(need_text("journald_ns"))
+        value = settings.get("ForwardToSyslog", "no").lower()
+        if value in ("yes", "true", "1", "on"):
+            return False, f"ForwardToSyslog={settings['ForwardToSyslog']}"
+        return True, f"ForwardToSyslog={settings.get('ForwardToSyslog', 'no (default)')}"
+
+    def rsyslog():
+        package = facts.get("rsyslog_pkg", "")
+        if "install ok installed" not in package:
+            return True, "rsyslog is not installed"
+        rule = re.search(r"programname\s+startswith\s+'hydra-'\s+then\s+stop", facts.get("rsyslog_conf", ""))
+        active = facts.get("rsyslog_active", "").strip() == "active"
+        enabled = facts.get("rsyslog_enabled", "").strip() == "enabled"
+        if rule:
+            return True, "rsyslog installed. The 00-hydra-services.conf rule drops hydra-* messages"
+        if not active and not enabled:
+            return True, "rsyslog is installed but disabled"
+        return False, "rsyslog is running and has no rule that drops hydra-* messages"
+
+    def varlog():
+        hits = [line for line in need_text("varlog").splitlines() if line.startswith("/")]
+        if hits:
+            return False, "service output appears in: " + ", ".join(hits[:5])
+        return True, "no file under /var/log holds the services' own output"
+
+    def service_listeners(unit):
+        """Return the listening sockets that belong to a service MainPID."""
+        pid = parse_main_pid(facts.get(f"show.{unit}", ""))
+        if not pid:
+            return []
+        return [item for item in parse_listeners(need_text("ss")) if pid in item["pids"]]
+
+    def dns_loopback():
+        config = parse_toml(need_text("dns_config"))
+        port = config.get("dns", {}).get("port")
+        bind = config.get("dns", {}).get("bind_addr")
+        if bind is None or not is_loopback(bind):
+            return False, f"[dns] bind_addr is {bind!r}, not a loopback address"
+        dns_sockets = [item for item in service_listeners("hydra-dns") if item["port"] == port]
+        if not {item["proto"] for item in dns_sockets} >= {"tcp", "udp"}:
+            return False, f"no running tcp and udp DNS listener on port {port}"
+        public = [f"{i['proto']} {i['addr']}:{i['port']}" for i in dns_sockets if not is_loopback(i["addr"])]
+        if public:
+            return False, "DNS listener is not on loopback: " + ", ".join(public)
+        return True, f"DNS listens on loopback port {port} (tcp and udp)"
+
+    def metrics_loopback():
+        problems = []
+        relay = parse_toml(need_text("relay_config"))
+        if relay.get("enable_metrics", True):
+            bind = relay.get("metrics_bind_addr") or relay.get("http_bind_addr", "[::]:80")
+            host = bind.rpartition(":")[0].strip("[]")
+            if not is_loopback(host):
+                problems.append(f"relay metrics bind to {bind}")
+        dns = parse_toml(need_text("dns_config"))
+        metrics = dns.get("metrics")
+        if metrics is None or not metrics.get("disabled", False):
+            bind = (metrics or {}).get("bind_addr", "127.0.0.1:9117")
+            host = bind.rpartition(":")[0].strip("[]")
+            if not is_loopback(host):
+                problems.append(f"dns-server metrics bind to {bind}")
+        for unit in LISTEN_UNITS:
+            for item in service_listeners(unit):
+                if item["port"] in (9090, 9117) and not is_loopback(item["addr"]):
+                    problems.append(f"{unit} listens on {item['addr']}:{item['port']}")
+        if problems:
+            return False, "; ".join(problems)
+        return True, "metrics are disabled or bound to loopback"
+
+    def public_listeners():
+        wanted = expected_public_listeners(quic_enabled)
+        seen = set()
+        bad = []
+        for unit in LISTEN_UNITS:
+            for item in service_listeners(unit):
+                if is_loopback(item["addr"]):
+                    continue
+                seen.add((unit, item["proto"], item["port"]))
+                if (item["proto"], item["port"]) not in wanted[unit]:
+                    bad.append(f"{unit} {item['proto']} {item['addr']}:{item['port']}")
+        if bad:
+            return False, "unexpected public listeners: " + ", ".join(bad)
+        missing = [f"{unit} {proto}/{port}" for unit, pairs in wanted.items() for proto, port in sorted(pairs)
+                   if (unit, proto, port) not in seen]
+        if missing:
+            return False, "expected listeners are missing: " + ", ".join(missing)
+        label = ", ".join(f"{proto} {port}" for proto, port in public_ports(quic_enabled))
+        return True, f"the services listen publicly on {label} only"
+
+    def parse_nft():
+        text = need_text("nft").strip()
+        if not text.startswith("{"):
+            raise ValueError(text.splitlines()[0] if text else "empty output")
+        return json.loads(text)
+
+    def firewall_active():
+        if firewall == "ufw":
+            verbose = need_text("ufw_verbose")
+            if not re.search(r"^Status: active$", verbose, re.M):
+                return False, "ufw is not active"
+            default = re.search(r"^Default: (\w+) \(incoming\)", verbose, re.M)
+            if not default or default.group(1) not in ("deny", "reject"):
+                return False, f"ufw default incoming policy is {default.group(1) if default else 'unknown'}, not deny"
+            return True, "ufw is active and denies incoming traffic by default"
+        table = parse_nft()
+        drops = nft_drops(table)
+        required = {(proto, port) for proto, port in public_ports(quic_enabled)}
+        if not required <= drops:
+            return False, "missing drop rules for " + ", ".join(f"{p}/{n}" for p, n in sorted(required - drops))
+        enabled = facts.get("nft_unit_enabled", "").strip()
+        active = facts.get("nft_unit_active", "").strip()
+        if enabled != "enabled" or active != "active":
+            return False, f"rules are loaded but hydra-nftables.service is {enabled or 'unknown'} and {active or 'unknown'}, so they may not survive a reboot"
+        label = ", ".join(f"{p} {n}" for p, n in public_ports(quic_enabled))
+        return True, f"table inet hydra_services drops {label} for sources outside the allowlist, and hydra-nftables.service persists it"
+
+    def firewall_allowlist():
+        if not manifest:
+            return False, "No manifest to compare against."
+        if firewall == "ufw":
+            have = parse_ufw_rules(need_text("ufw_numbered"))
+            want = expected_ufw_rules(manifest)
+            if manifest.get("allow_any"):  # ufw lists no (v6) rule when IPV6=no
+                have = {rule for rule in have if rule[2] != "any6"}
+                want = {rule for rule in want if rule[2] != "any6"}
+            if have != want:
+                fmt = lambda rules: sorted(f"{proto}/{port} from {source}" for proto, port, source in rules)
+                return False, ("ufw rules with the hydra-services comment differ from the manifest: extra "
+                               f"{fmt(have - want)}, missing {fmt(want - have)}")
+            return True, f"{len(have)} hydra-services ufw rules match the manifest"
+        sets = nft_networks(parse_nft())
+        if manifest.get("allow_any"):
+            want = {ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0")}
+        else:
+            want = set(ipaddress.collapse_addresses(sorted(
+                (ipaddress.ip_network(c) for c in manifest["allow"] if ":" not in c), key=str))) | set(
+                ipaddress.collapse_addresses(sorted(
+                    (ipaddress.ip_network(c) for c in manifest["allow"] if ":" in c), key=str)))
+        have = set().union(*sets.values()) if sets else set()
+        if not have and not want:
+            return False, "the manifest has no allowlist"
+        if have != want:
+            return False, ("allowlist differs from the manifest: extra "
+                           f"{sorted(map(str, have - want))}, missing {sorted(map(str, want - have))}")
+        label = "any source (allow-any)" if manifest.get("allow_any") else ", ".join(sorted(map(str, want)))
+        return True, f"allowed sources match the manifest: {label}"
+
+    def cert():
+        details, problems, warnings = [], [], []
+        for port in (RELAY_HTTPS_PORT, DNS_HTTPS_PORT):
+            text = facts.get(f"tls.{port}", "")
+            match = re.search(r"notAfter=(.+)", text)
+            if not match:
+                problems.append(f"port {port}: no certificate ({text.strip()[:80] or 'no output'})")
+                continue
+            end = datetime.strptime(" ".join(match.group(1).split()), "%b %d %H:%M:%S %Y GMT").replace(tzinfo=timezone.utc)
+            days = (end.timestamp() - now) / 86400
+            if days < 0:
+                problems.append(f"port {port}: certificate expired {-days:.0f} days ago")
+            elif days < CERT_WARN_DAYS:
+                warnings.append(f"port {port}: certificate expires in {days:.0f} days")
+            details.append(f"port {port}: {days:.0f} days left")
+            host = manifest.get("host") if manifest else None
+            if host:
+                names = {item.strip() for item in re.findall(r"(?:DNS|IP Address):([^,\n]+)", text)}
+                normalized = set()
+                for name in names:
+                    try:
+                        normalized.add(str(ipaddress.ip_address(name)))
+                    except ValueError:
+                        normalized.add(name.lower())
+                if host not in normalized:
+                    problems.append(f"port {port}: certificate names do not include {host}")
+        if problems:
+            return False, "; ".join(problems)
+        return True, "; ".join(["warning: " + w for w in warnings] + details)
+
+    def fingerprint(text):
+        match = re.search(r"(?i)sha256 Fingerprint=([0-9A-F:]+)", text)
+        return match.group(1).upper() if match else None
+
+    def cert_matches_live():
+        live = fingerprint(need_text("live_fp"))
+        if not live:
+            return False, f"cannot read /etc/letsencrypt/live/{manifest['host']}/cert.pem"
+        bad = []
+        for port in (RELAY_HTTPS_PORT, DNS_HTTPS_PORT):
+            served = fingerprint(facts.get(f"tls.{port}", ""))
+            if served != live:
+                bad.append(f"port {port} serves {'another certificate' if served else 'no certificate'}")
+        if bad:
+            return False, "the served certificate is not the certbot certificate: " + ", ".join(bad)
+        return True, "both ports serve the certificate in /etc/letsencrypt/live"
+
+    def acme_renewal():
+        problems = []
+        enabled = facts.get("certbot_timer_enabled", "missing").strip()
+        active = facts.get("certbot_timer_active", "missing").strip()
+        if enabled != "enabled" or active != "active":
+            problems.append(f"certbot.timer is {enabled} and {active}")
+        conf = need_text("renewal_conf")
+        values = {}
+        for line in conf.splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                values[key.strip()] = value.strip()
+        for key, name in (("pre_hook", "pre"), ("post_hook", "post"), ("renew_hook", "deploy")):
+            if values.get(key) != f"{CERTBOT_DIR}/{name}":
+                problems.append(f"renewal config {key} is {values.get(key)!r}, not {CERTBOT_DIR}/{name}")
+        if values.get("authenticator") != "standalone" or "http-01" not in values.get("pref_challs", ""):
+            problems.append("renewal config does not use the standalone http-01 authenticator")
+        if problems:
+            return False, "; ".join(problems)
+        return True, "certbot.timer is active and the renewal config has our three hooks and http-01"
+
+    def acme_port_closed():
+        problems = []
+        ufw_text = facts.get("ufw_numbered", "") if firewall == "ufw" else facts.get("nft", "")
+        if ACME_COMMENT in ufw_text:
+            problems.append(f"a {ACME_COMMENT} firewall rule is present outside a renewal")
+        for item in parse_listeners(need_text("ss")):
+            if item["port"] == 80 and item["proto"] == "tcp":
+                problems.append(f"{item['process'] or 'a process'} listens on {item['addr']}:80")
+        if problems:
+            return False, "; ".join(problems)
+        return True, "no temporary port 80 rule and nothing listens on port 80"
+
+    def key_permissions():
+        if not manifest or manifest.get("cert_mode") not in ("manual", "certbot"):
+            return True, "no private key file on disk in letsencrypt mode, or no manifest"
+        text = need_text("perms")
+        line = next((item for item in text.splitlines() if item.endswith("/tls/key.pem")), None)
+        if line is None:
+            return False, "key file not found"
+        mode = int(line.split()[0], 8)
+        if mode & 0o007:
+            return False, f"key mode {mode:o} lets other users read it"
+        return True, f"key mode {mode:o}"
+
+    def binaries():
+        wanted = {}
+        if dist:
+            wanted = {f"{BIN_DIR}/{name}": dist["binaries"][name]["sha256"] for name in BINARIES}
+            source = "the dist manifest"
+        else:
+            remote = json.loads(need_text("dist_manifest"))
+            wanted = {f"{BIN_DIR}/{name}": remote["binaries"][name]["sha256"] for name in BINARIES}
+            source = "the installed dist manifest"
+        have = parse_hash_lines(need_text("hashes"))
+        bad = [path for path, digest in wanted.items() if have.get(path) != digest]
+        if bad:
+            return False, "hash differs or file is missing: " + ", ".join(bad)
+        return True, f"both binaries match {source}"
+
+    def configs():
+        if not manifest:
+            return False, "No manifest to compare against."
+        have = parse_hash_lines(need_text("hashes"))
+        bad = []
+        for name, info in manifest["files"].items():
+            if name == "manifest.json" or name in OPTIONAL_REMOTE:
+                continue
+            path = REMOTE_FILES[name][0]
+            if have.get(path) != info["sha256"]:
+                bad.append(name)
+        if bad:
+            return False, "installed files differ from the bundle: " + ", ".join(sorted(bad))
+        return True, "installed configs, units, and rules match the bundle manifest"
+
+    run("manifest-installed", 1, manifest_present)
+    run("services-active", 1, services_active)
+    run("binaries-match", 1, binaries)
+    run("configs-match-bundle", 1, configs)
+    run("mainline-disabled", 2, mainline_disabled)
+    run("log-level", 3, log_level)
+    run("journald-retention", 4, retention)
+    run("journal-namespace", 4, log_namespace)
+    run("host-journald-untouched", 4, host_journald_untouched)
+    run("journal-vacuum-timer", 4, vacuum_timer)
+    run("journald-no-syslog-forward", 4, syslog_forward)
+    run("rsyslog-no-disk-logs", 4, rsyslog)
+    run("no-service-names-in-var-log", 4, varlog)
+    run("dns-loopback-only", 6, dns_loopback)
+    run("metrics-loopback-or-off", 6, metrics_loopback)
+    run("relay-access", 6, relay_access)
+    run("public-listeners-expected", 6, public_listeners)
+    run("firewall-active", 6, firewall_active)
+    run("firewall-allowlist-matches-manifest", 6, firewall_allowlist)
+    run("https-cert", 6, cert)
+    run("key-permissions", 6, key_permissions)
+    if manifest and manifest.get("cert_mode") == "certbot":
+        run("acme-renewal", 6, acme_renewal)
+        run("acme-port-closed", 6, acme_port_closed)
+        run("https-cert-is-certbot-cert", 6, cert_matches_live)
+    return checks
+
+
+def command_audit(args):
+    remote = Remote.connect(args)
+    manifest = None
+    if args.bundle:
+        manifest, _ = load_bundle(args.bundle)
+    dist = load_dist(args.dist)[0] if args.dist else None
+    code, text, error = remote.run(fetch_manifest_script(), timeout=60)  # the manifest is world-readable
+    installed = None
+    if code == 0:
+        try:
+            installed = json.loads(text)
+        except ValueError:
+            installed = None
+    if manifest is None:
+        manifest = installed
+    host = (manifest or {}).get("host")
+    if not host:
+        raise WorkflowError("Cannot find the host name. Install a bundle, or pass --bundle.")
+    code, output, error = remote.run_staged_script(
+        collect_script(host, (manifest or {}).get("firewall", "nftables"), (manifest or {}).get("cert_mode", "manual")),
+        "audit", timeout=180)
+    if code != 0 and not output:
+        raise WorkflowError(f"The collection script failed with status {code}. {error.strip()[-500:]}")
+    facts = parse_sections(output)
+    checks = evaluate(facts, {"manifest": manifest, "dist": dist})
+    if installed is not None and args.bundle and installed != manifest:
+        checks.append(result("bundle-matches-installed", 1, False, "the installed manifest differs from --bundle"))
+    report = {"name": args.name or args.ssh, "host": host, "ok": all(item["ok"] for item in checks), "checks": checks}
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else EXIT_FAILURE
+
+
+# ---------------------------------------------------------------------------
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+
+    render = actions.add_parser("render", help="write configs, units, and firewall rules to a bundle directory")
+    render.add_argument("--host", required=True, help="public IP address or DNS name of the services")
+    render.add_argument("--out", required=True, help="new directory for the bundle")
+    render.add_argument("--cert-mode", required=True, choices=list(CERT_MODES))
+    render.add_argument("--staging", action="store_true",
+                        help="certbot mode: use the Let's Encrypt staging environment (--test-cert)")
+    render.add_argument("--cert", help="PEM certificate chain (manual mode)")
+    render.add_argument("--key", help="PEM private key (manual mode)")
+    render.add_argument("--allow", action="append", metavar="CIDR", help="source CIDR allowed to reach the services (repeatable)")
+    render.add_argument("--allow-any", action="store_true", help="allow any source address (operator policy rule 6)")
+    render.add_argument("--contact", help="email address for Let's Encrypt")
+    render.add_argument("--relay-allow-endpoint", action="append", metavar="KEY",
+                        help="Hydra public key (hex, from hydra keygen) allowed to use the relay (repeatable)")
+    render.add_argument("--relay-open-access", action="store_true",
+                        help="let any endpoint use the relay (operator policy rule 6)")
+    render.add_argument("--firewall", choices=list(FIREWALLS), default="nftables",
+                        help="firewall backend (default nftables). ufw must already be active on the host.")
+    render.add_argument("--no-quic-addr-discovery", action="store_true",
+                        help="turn off QUIC address discovery. No UDP 7842 listener or rule.")
+
+    for name, help_text in (("install", "install a bundle and the service binaries on a host"),
+                            ("audit", "check an installed host against the operator policy")):
+        sub = actions.add_parser(name, help=help_text)
+        target = sub.add_mutually_exclusive_group(required=True)
+        target.add_argument("--name", help="ec2-test host name")
+        target.add_argument("--ssh", metavar="USER@HOST", help="any host reachable with plain ssh (key login, known host)")
+        sub.add_argument("--region", default="us-west-2", help="AWS region for --name (default us-west-2)")
+        sub.add_argument("--sudo-password-file", metavar="FILE",
+                         help="file with the sudo password (mode 0600). Default: passwordless sudo -n.")
+        sub.add_argument("--bundle", required=(name == "install"), help="rendered bundle directory")
+        sub.add_argument("--dist", required=(name == "install"), help="target/dist/<arch> directory"
+                         + ("" if name == "install" else " (default: the installed dist manifest)"))
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.action in ("install", "audit"):
+        if args.name is not None:
+            if not re.fullmatch(r"[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+", args.region):
+                parser.error("--region must be an AWS region name")
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,117}", args.name):
+                parser.error("--name must start with a letter and use up to 118 letters, digits, or hyphens")
+        elif not SSH_TARGET_RE.fullmatch(args.ssh):
+            parser.error("--ssh must look like USER@HOST")
+    try:
+        if args.action in ("install", "audit"):
+            args.sudo_password = read_sudo_password(args.sudo_password_file) if args.sudo_password_file else None
+    except (WorkflowError, OSError, ValueError) as error:
+        print(f"{parser.prog}: {error}", file=sys.stderr)
+        return EXIT_FAILURE
+    handler = {"render": command_render, "install": command_install, "audit": command_audit}[args.action]
+    try:
+        return handler(args) or 0
+    except (WorkflowError, OSError, ValueError, KeyboardInterrupt) as error:
+        print(f"{parser.prog}: {str(error) or 'Interrupted.'}", file=sys.stderr)
+        return EXIT_FAILURE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

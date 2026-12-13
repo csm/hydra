@@ -20,7 +20,7 @@ Hydra does not hide network addresses. Relay-only transport keeps addresses away
 
 1. **Use self-hosted services for participant traffic.** Point participant configurations at relays and lookup servers that run under this policy. Use the public n0 services only for synthetic control runs. Their production log retention is unverified.
 2. **Turn off Mainline on lookup servers.** Otherwise the server republishes records to a public DHT that the operator does not control.
-3. **Keep trace logging off by default.** At trace level, `iroh_relay` links source sockets to endpoint IDs. Turn on trace logging only for a declared diagnostic window. Before the window, tell the affected participants its start time, end time, and purpose.
+3. **Keep trace logging off by default.** At trace level, `iroh_relay` links source sockets to endpoint IDs for every connection. Even at the default `info` level, its warnings for refused or failed connections carry the source socket, and some carry an endpoint ID prefix. Rule 4 covers those logs. Turn on trace logging only for a declared diagnostic window. Before the window, tell the affected participants its start time, end time, and purpose.
 4. **Limit retention of identifying logs.** Logs that contain an IP address, a source socket, or an endpoint ID linked to an address can be kept for 7 days at most. Delete them after that. Diagnostic-window logs follow the same limit, counted from the end of the window.
 5. **Keep aggregates without identifiers.** Counters for connections, bytes, packets, and errors that do not contain addresses or endpoint IDs can be kept indefinitely.
 6. **Restrict access.** Serve relay and lookup over HTTPS. During the permissioned phase, allow only enrolled participants' addresses where practical. Only named operators can read logs and evidence.
@@ -37,7 +37,16 @@ Before enrollment, give each participant:
 - The retention limits in this policy.
 - Their transport policy choice, `any` or `relay-only`. Hydra enforces the selected policy after each reconnect and never silently downgrades it.
 
+## n0 public services
+
+n0's public documentation does not let Hydra verify the 7-day limit, so the n0 public relays and `dns.iroh.link` stay limited to synthetic control runs. The pages were checked on December 12, 2026, and none of them carries a date.
+
+- The [iroh FAQ](https://docs.iroh.computer/about/faq) says "we don't record this data on our relays" and that public relays "are free to use for development and testing." It gives no retention period and says nothing about DNS server logs.
+- The [public relays page](https://docs.iroh.computer/iroh-services/relays/public) says the relays "can see connection metadata: source and destination IP addresses, connection times". It also says "We monitor public relays for abuse" and "Public relays are suitable for development and hobby use only." It does not describe logs or retention.
+- The [legal page](https://iroh.computer/legal) gives a retention period only for subscription metrics. It does not cover relay or lookup logs, and it does not say whether `dns.iroh.link` republishes records to Mainline.
+
+`hydra` rejects relay and lookup URLs under `iroh.link` unless `--allow-public-services` is given for a synthetic control run. To use n0 services for participant traffic, get a written statement from n0 that covers three points: log retention for relays and lookup, the Mainline setting on `dns.iroh.link`, and data processing terms. Then update this policy. [Self-hosted services](services.md)
+
 ## Open items
 
-- Verify or document the n0 public relay and lookup retention before Hydra recommends them for any participant traffic.
 - Decide whether federated operators in Phase 6 must adopt this policy or publish their own.

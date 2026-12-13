@@ -134,6 +134,9 @@ class TestHost:
                 peer_cidr = str(peer)
             except ValueError:
                 raise WorkflowError("Set HYDRA_EC2_VEILID_PEER_CIDR to a peer IPv4 address with /32.") from None
+        service_ports = self.setting("HYDRA_EC2_SERVICE_PORTS") or "closed"
+        if service_ports not in ("closed", "open"):
+            raise WorkflowError("Set HYDRA_EC2_SERVICE_PORTS to closed or open.")
         _, instance_type, image_parameter = select_platform(
             self.setting("HYDRA_EC2_ARCH"), self.setting("HYDRA_EC2_INSTANCE_TYPE"),
         )
@@ -153,6 +156,7 @@ class TestHost:
             "KeyName": key_name,
             "SshCidr": str(cidr),
             "VeilidPeerCidr": peer_cidr,
+            "ServicePorts": service_ports,
             "InstanceType": instance_type,
             "ImageId": image_parameter,
         }

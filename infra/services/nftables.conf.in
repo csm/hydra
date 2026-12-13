@@ -1,0 +1,15 @@
+# Rendered by scripts/hydra-services. The input policy stays "accept", so SSH cannot lock out.
+# Only the public service ports depend on the allowlist. Operator policy rule 6.
+table inet hydra_services
+delete table inet hydra_services
+table inet hydra_services {
+$sets
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "lo" accept
+    tcp dport 22 accept
+$accept_rules
+    tcp dport { 443, 8443 } drop
+$quic_drop
+  }
+}

@@ -15,6 +15,7 @@ Set the Hydra settings in your shell or copy `.env.example` to `.env` in the rep
 - `HYDRA_EC2_KEY_NAME`: name of an existing EC2 key pair in the target region.
 - `HYDRA_EC2_SSH_CIDR`: the Mac's single public IPv4 address in `/32` CIDR notation.
 - Set `HYDRA_EC2_VEILID_PEER_CIDR` to one peer public IPv4 `/32` to allow inbound TCP and UDP port 5150. Leave it unset for SSH-only ingress.
+- Set `HYDRA_EC2_SERVICE_PORTS=open` to add security group ingress for TCP 443, TCP 8443, and UDP 7842 from any address. The default is `closed`, which keeps SSH-only ingress. Use `open` only for hosts that run the services in [Hydra services](services.md). The host firewall that `scripts/hydra-services` installs enforces the source allowlist.
 - `HYDRA_EC2_SUBNET_ID`: optional subnet ID. Without it, the script uses a subnet in the default VPC. The subnet must be public.
 - `HYDRA_EC2_ARCH` selects `amd64` (default) or `arm64`. The `arm64` setting uses the Ubuntu Server Minimal 24.04 arm64 AMI and needs a `t4g` size. The default size is `t3.nano` for `amd64` and `t4g.nano` for `arm64`. The script rejects an instance type that does not match the architecture.
 - `HYDRA_EC2_INSTANCE_TYPE` selects the size. The default `t3.nano` or `t4g.nano` has 512 MiB of memory and standard CPU credits. It runs prebuilt static Linux binaries on Ubuntu Server Minimal 24.04 LTS. If the experiment needs more memory, select the smallest adequate size in the same family. [Amazon EC2 T3 specifications](https://aws.amazon.com/ec2/instance-types/t3/)
@@ -55,7 +56,7 @@ If you change the launch settings, run `down` for the old host before you run `u
 
 ## Network and teardown
 
-The stack security group permits inbound TCP port 22 only from the configured IPv4 `/32`. When `HYDRA_EC2_VEILID_PEER_CIDR` is set at creation, it also permits TCP and UDP port 5150 from that single peer. It permits outbound traffic. Existing stacks retain their launch settings when `up` is repeated.
+The stack security group permits inbound TCP port 22 only from the configured IPv4 `/32`. When `HYDRA_EC2_VEILID_PEER_CIDR` is set at creation, it also permits TCP and UDP port 5150 from that single peer. When `HYDRA_EC2_SERVICE_PORTS=open` is set at creation, it also permits TCP 443, TCP 8443, and UDP 7842 from any address. It permits outbound traffic. Existing stacks retain their launch settings when `up` is repeated.
 
 If an EC2 peer's public address becomes available after creation, add temporary ingress rules for its public IPv4 address. Get the `SecurityGroupId` from `status`. Run both commands for each receiving host. Replace the region, group ID, and peer CIDR with that host's values.
 

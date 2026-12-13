@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily journal rotate and vacuum (Hydra operator policy rule 4)
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

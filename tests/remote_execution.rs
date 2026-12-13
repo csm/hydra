@@ -349,3 +349,29 @@ fn remote_worker_discards_corrupt_retained_input() {
     result.verify().unwrap();
     assert!(!partial.exists());
 }
+
+#[test]
+fn fetch_rejects_n0_public_service_without_allow_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = ok(root, &["keygen", "project.key"]);
+    let publisher = ok(root, &["keygen", "endpoint.key"]);
+    let started = Instant::now();
+    let (success, _stdout, stderr) = run(
+        root,
+        &[
+            "fetch-project",
+            project.trim(),
+            publisher.trim(),
+            "replay.json",
+            "--relay-url",
+            "https://use1-1.relay.n0.iroh.link/",
+            "--lookup-url",
+            "https://dns.iroh.link/pkarr",
+        ],
+    );
+    assert!(!success, "n0 public service was accepted: {stderr}");
+    assert!(stderr.contains("--allow-public-services"), "{stderr}");
+    // The policy check runs before any network activity, so this must not wait on the network.
+    assert!(started.elapsed() < Duration::from_secs(10), "{stderr}");
+}

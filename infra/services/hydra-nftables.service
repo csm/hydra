@@ -1,0 +1,20 @@
+[Unit]
+Description=Load the hydra-services nftables table (Hydra operator policy rule 6)
+Documentation=file:///etc/hydra-services/nftables.conf
+# Same ordering as the packaged nftables.service: load before the network comes up.
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The file creates, deletes, and recreates only table inet hydra_services.
+# It never flushes the ruleset of other software.
+ExecStart=/usr/sbin/nft -f /etc/hydra-services/nftables.conf
+ExecStop=-/usr/sbin/nft delete table inet hydra_services
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,38 @@
+[Unit]
+Description=Hydra iroh-dns-server (operator policy deployment)
+Documentation=file:///etc/hydra-services/manifest.json
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hydra-services
+Group=hydra-services
+Environment=RUST_LOG=info
+ExecStart=/opt/hydra-services/bin/iroh-dns-server --config /etc/hydra-services/iroh-dns-server.toml
+Restart=on-failure
+RestartSec=5
+# Keep this service's logs in their own journal namespace. The host journal stays unchanged.
+LogNamespace=hydra-services
+SyslogIdentifier=hydra-dns
+UMask=0077
+# The signed-packet database and the certificate links live here.
+StateDirectory=hydra-dns
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+# Port 8443 is unprivileged. Grant no capability.
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
