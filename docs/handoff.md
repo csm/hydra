@@ -2,7 +2,7 @@
 
 Updated December 13, 2026.
 
-**Phase 1 is signed off. Phase 2 uses llama.cpp, SmolLM2-1.7B-Instruct, and GSM8K.** The project owner signed off Phase 1 and chose the Phase 2 stack on December 12, 2026. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
+**Phase 2 is signed off.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
 
 ## Phase 1 sign-off · December 12, 2026
 
@@ -108,9 +108,24 @@ Local verification on the M3 Max Mac passed `cargo fmt --all --check`, `cargo te
 
 The Metal Mac, SSE4.2 NUC, and arm64 EC2 worker reached terminal decisions on 36 longer GSM8K shards over the `hydra.metastatic.org` participant relay. The batch accepted 105 signed replicas in 1 h 30 min 50 s, with 13 consensus decisions and 23 unresolved. The same rows finished on the serial Mac in 141.59 s using one execution per row. The NUC set the batch pace and peaked at 70 °C. EC2 Standard CPU credits reached zero with work still queued, and CPU utilization held near 20% in the next three five-minute buckets. The Mac and NUC used local TLS forwarding to the participant services after public-address catalog timeouts. EC2 used the public address. The relay configuration was restored and the temporary EC2 resources were verified removed. [Topology, throughput, network measurements, and teardown](handoff-history.md#phase-2-sustained-throughput--december-13-2026)
 
+## Phase 2 sign-off · December 13, 2026
+
+Reviewed and signed off by the project owner at commit `743725a` against the [Phase 2 exit criterion](../DESIGN.md#development-roadmap) ("Multiple heterogeneous machines complete a shared batch with validated, deduplicated results"), the [first concrete experiment](../DESIGN.md#first-concrete-experiment), and the Phase 2 architecture invariants (`hydra-protocol` has no networking or ML runtime dependencies; `Transport::call`, `bulk_connection`, `upload_bulk`, and `FilteredLookup` enforce the configured `Policy` and relay allowlist across reconnects). All local checks passed on the Mac (macOS 26.5.2, arm64, Rust 1.97.1): `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (76/76), `cargo test -p hydra --no-default-features --locked --offline` (14/14), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, `python3 -B scripts/hydra-services-test.py` (131/131), `python3 -B scripts/p1-separate-uplink-test.py`, and `python3 -m py_compile spikes/phase2-inference/benchmark.py`. `cargo zigbuild` was not re-run during this review (last passed on the `743725a` tree as recorded above).
+
+- **Phase 2 deliverable and exit criterion satisfied.**
+  - **Supported model and inference backend.** Pinned `SmolLM2-1.7B-Instruct` Q4_K_M GGUF (`1,055,609,536` bytes, verified by BLAKE3 and SHA-256) and locally installed, operator-approved `llama.cpp` `b13171` (`88405c1`) `llama-server` subprocesses verified by SHA-256 before execution.
+  - **Heterogeneous batch execution with validation and deduplication.** Three distinct architectures/backends (Metal Mac, SSE4.2 NUC without AVX, arm64 NEON EC2) completed both the 12-shard GSM8K pilot (28 accepted completions, 18 min 17.5 s) and the 36-shard longer-generation batch over `hydra.metastatic.org` (105 accepted completions, 1 h 30 min 50 s, 0 deadline hits), with 2-of-3 quorum/tiebreak consensus, independent GSM8K scoring, live process-group lease recovery, and live exact-replay deduplication.
+  - **Cold model distribution and resume.** `work-remote` fetched the `1,055,609,536`-byte GGUF over `hydra/bulk/1` from Mac to NUC (`309.872 s` cold transfer), resumed from `134,231,612` retained bytes after interruption (`285.202 s` suffix), verified size, BLAKE3, and SHA-256 before publishing, reused the warm cache (`0` bytes in `3.499 s`), and left one accepted result across restarts.
+  - **Measurements vs. single-machine baseline.** Serial Mac baselines (`42.7 s` for 12 shards; `141.59 s` for 36 shards), NUC thermals (`70 °C` peak), EC2 Standard CPU credit exhaustion and recovery, and relay socket byte counters (`>= 9,113,494` sent / `>= 7,678,532` received) are recorded.
+- **Carried-forward items (non-blocking for Phase 2 sign-off).**
+  - **Single-authority and static replica slots (Phase 3 scope).** `ReplicaSet` binds each shard to fixed slots (`rotating_workers`), so a permanently offline worker stalls its assigned shards, and the coordinator has no failover or artifact replication yet.
+  - **Catalog RPC size limit.** The 1 MiB response limit prevents publishing all 1,319 GSM8K shards with embedded v1 recipes in one catalog.
+  - **LAN public-address catalog timeouts and signal handling.** Mac and NUC hit catalog timeouts against `hydra.metastatic.org` over the public address on the shared LAN (worked around via local TLS forwarders during the sustained run), and stopping a running worker cleanly requires signaling its process group so `llama-server` exits immediately.
+  - **Accuracy / quorum tuning (Phase 4+ scope) and Phase 1 carry-forwards.** SmolLM2-1.7B GSM8K exact match (`1/12` and `5/36`) and cross-hardware agreement (`8/12` and `3/36` initial) reflect model/recipe behavior on greedy cross-backend inference; Phase 1 carry-forwards (worker resource policies, CLI gossip refresh, partial-byte chunk verification) remain open.
+
 ## Next work
 
-1. **Re-review Phase 2 exit evidence** with the cold-transfer and sustained-throughput measurements recorded before Phase 2 sign-off.
+1. **Phase 3 (Resilience).** Design and implement replicated artifacts, coordinator recovery/failover, fault injection, and resilient scheduling so a designated coordinator can fail over without losing committed results or requiring manual task reconstruction. [Design](../DESIGN.md#development-roadmap)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Earlier phases
