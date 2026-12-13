@@ -9,13 +9,19 @@ use hydra_protocol::{
 use crate::coordinator::{Coordinator, blake3_recipe_output};
 use crate::inference::{
     MAX_SHARD_INPUT_BYTES, decode_shard,
-    executor::{Executor, ExecutorOptions},
+    executor::{Executor, ExecutorOptions, PreparedExecutor},
 };
 
 pub(crate) struct Worker {
     pub cache: Cache,
     pub key: SigningKey,
     executor: Option<Executor>,
+}
+
+pub(crate) struct PreparedWorker {
+    pub cache: Cache,
+    key: SigningKey,
+    executor: Option<PreparedExecutor>,
 }
 
 impl Worker {
@@ -25,6 +31,15 @@ impl Worker {
         catalog: &SignedProject,
         options: ExecutorOptions,
     ) -> Result<Self> {
+        Self::prepare_local(cache_root, key, catalog, options)?.finish()
+    }
+
+    pub(crate) fn prepare_local(
+        cache_root: &Path,
+        key: SigningKey,
+        catalog: &SignedProject,
+        options: ExecutorOptions,
+    ) -> Result<PreparedWorker> {
         let cache = Cache::open(cache_root)?;
         let executor = if catalog
             .project
@@ -32,11 +47,11 @@ impl Worker {
             .iter()
             .any(|task| task.recipe.is_inference())
         {
-            Some(options.prepare(&cache, cache_root)?)
+            Some(options.prepare_local(cache_root)?)
         } else {
             None
         };
-        Ok(Self {
+        Ok(PreparedWorker {
             cache,
             key,
             executor,
@@ -83,6 +98,20 @@ impl Worker {
             },
             &self.key,
         ))
+    }
+}
+
+impl PreparedWorker {
+    pub(crate) fn finish(self) -> Result<Worker> {
+        let executor = self
+            .executor
+            .map(|executor| executor.finish(&self.cache))
+            .transpose()?;
+        Ok(Worker {
+            cache: self.cache,
+            key: self.key,
+            executor,
+        })
     }
 }
 

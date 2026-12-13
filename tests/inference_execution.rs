@@ -544,19 +544,28 @@ fn remote_inference_worker_preflights_binary_and_model_before_claiming() -> Resu
             )?;
         }
         let (success, _, stderr) = run(root, &options)?;
-        assert!(
-            !success && stderr.contains("verify cached inference model"),
-            "{stderr}"
-        );
+        let expected = if corrupt {
+            "verify cached inference model"
+        } else {
+            "model_transfer warm_cache=false status=refused"
+        };
+        assert!(!success && stderr.contains(expected), "{stderr}");
         assert!(!root.join("unexpected-llama-launch").exists());
         assert_eq!(fixture.status()?, initial);
     }
+    let recipe = InferenceRecipe::v1();
+    fs::remove_file(
+        root.join("worker-cache")
+            .join(recipe.model.digest.to_string()),
+    )?;
+    fs::remove_dir_all(root.join("worker-cache/partial"))?;
     fs::write(root.join("llama-server"), b"#!/bin/sh\nexit 2\n")?;
     let (success, _, stderr) = run(root, &options)?;
     assert!(
         !success && stderr.contains("does not match the approved digest"),
         "{stderr}"
     );
+    assert!(!root.join("worker-cache/partial").exists());
     assert_eq!(fixture.status()?, initial);
     Ok(())
 }

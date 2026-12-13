@@ -1,4 +1,9 @@
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -8,7 +13,7 @@ use hydra_network::{
     iroh::{EndpointId, SecretKey},
 };
 use hydra_protocol::{
-    ArtifactRef, PublicKey, SignedProject, SignedResult,
+    ArtifactRef, PublicKey, Recipe, SignedProject, SignedResult,
     work::{Assignment, BulkRequest, LeaseRef, Request, UploadRequest},
 };
 
@@ -56,6 +61,9 @@ pub(crate) struct Work {
     /// Test hook: fail the input transfer after this many bytes are retained.
     #[arg(long, hide = true)]
     interrupt_input_after: Option<u64>,
+    /// Test hook: interrupt a model transfer after this many bytes are retained.
+    #[arg(long, hide = true)]
+    interrupt_model_after: Option<u64>,
     #[command(flatten)]
     executor: ExecutorOptions,
 }
@@ -118,12 +126,50 @@ impl Work {
                 catalog.project.workers.contains(&PublicKey::from(&key)),
                 "worker is outside the project allowlist"
             );
+            let model = catalog
+                .project
+                .tasks
+                .iter()
+                .find_map(|task| match &task.recipe {
+                    Recipe::Gsm8k(recipe) => Some(recipe.as_ref()),
+                    _ => None,
+                });
             let cached_catalog = catalog.clone();
-            let worker = tokio::task::spawn_blocking(move || {
-                Worker::prepare(&self.cache, key, &cached_catalog, self.executor)
+            let prepared = tokio::task::spawn_blocking(move || {
+                Worker::prepare_local(&self.cache, key, &cached_catalog, self.executor)
             })
             .await
-            .context("join worker preparation")??;
+            .context("join local worker preparation")??;
+            let warm_model = if let Some(recipe) = model {
+                recipe.validate().context("validate inference recipe")?;
+                let path = prepared.cache.artifact_path(&recipe.model);
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        fetch_model(
+                            &reader,
+                            &prepared.cache,
+                            &catalog,
+                            recipe,
+                            self.interrupt_model_after,
+                        )
+                        .await?;
+                        false
+                    }
+                    Err(error) => return Err(error).context("inspect cached inference model"),
+                }
+            } else {
+                false
+            };
+            let worker = tokio::task::spawn_blocking(move || prepared.finish())
+                .await
+                .context("join worker preparation")??;
+            if warm_model {
+                eprintln!(concat!(
+                    "model_transfer warm_cache=true status=completed ",
+                    "starting_offset=0 payload_bytes=0 transfer_sync_seconds=0"
+                ));
+            }
             run_worker(
                 &reader,
                 &catalog,
@@ -138,6 +184,58 @@ impl Work {
         let shutdown = reader.transport.shutdown().await;
         outcome.and(shutdown)
     }
+}
+
+async fn fetch_model(
+    reader: &Reader,
+    cache: &Cache,
+    catalog: &SignedProject,
+    recipe: &hydra_protocol::inference::InferenceRecipe,
+    interrupt: Option<u64>,
+) -> Result<()> {
+    let mut partial = match cache.partial(recipe.model) {
+        Ok(partial) => partial,
+        Err(CacheError::Busy) => {
+            bail!("another worker process is already downloading this model into the cache")
+        }
+        Err(error) => return Err(error).context("open partial model"),
+    };
+    let starting_offset = partial.offset();
+    let started = Instant::now();
+    let request = serde_json::to_vec(&BulkRequest::Model {
+        project: catalog.signer,
+        generation: catalog.project.generation,
+    })
+    .context("encode model request")?;
+    let outcome = download(
+        reader,
+        &mut partial,
+        &request,
+        recipe.model,
+        interrupt,
+        "model",
+    )
+    .await;
+    let payload_bytes = partial.offset() - starting_offset;
+    let synced = partial.sync().context("sync partial model");
+    let status = match &outcome {
+        Err(error) if error.is::<InterruptedForTesting>() => "interrupted",
+        Err(error) if error.is::<Refused>() => "refused",
+        Err(_) => "failed",
+        Ok(()) if synced.is_err() => "failed",
+        Ok(()) => "completed",
+    };
+    eprintln!(
+        "model_transfer warm_cache=false status={status} starting_offset={starting_offset} payload_bytes={payload_bytes} transfer_sync_seconds={:.3}",
+        started.elapsed().as_secs_f64()
+    );
+    outcome.context("download inference model")?;
+    synced?;
+    let sha256 = recipe.model_sha256;
+    tokio::task::spawn_blocking(move || partial.finish_pinned(sha256))
+        .await
+        .context("join model verification")?
+        .context("verify and publish downloaded model")
 }
 
 async fn run_worker(
@@ -280,7 +378,7 @@ async fn fetch_input(
     }
     let request =
         serde_json::to_vec(&BulkRequest::Input { lease }).context("encode bulk request")?;
-    let outcome = download(reader, &mut partial, &request, input, interrupt).await;
+    let outcome = download(reader, &mut partial, &request, input, interrupt, "input").await;
     // Retain every byte received so far, whether or not the transfer finished.
     let synced = partial.sync().context("sync partial input");
     outcome?;
@@ -301,6 +399,7 @@ async fn download(
     request: &[u8],
     input: ArtifactRef,
     interrupt: Option<u64>,
+    label: &str,
 ) -> Result<()> {
     let mut retries = 0;
     let mut since_sync = 0u64;
@@ -346,9 +445,11 @@ async fn download(
                     return Err(error);
                 }
                 retries += 1;
-                partial.sync().context("sync partial input")?;
+                partial
+                    .sync()
+                    .with_context(|| format!("sync partial {label}"))?;
                 eprintln!(
-                    "input transfer failed at offset {}, retrying ({retries}/{FETCH_RETRIES}): {error:#}",
+                    "{label} transfer failed at offset {}, retrying ({retries}/{FETCH_RETRIES}): {error:#}",
                     partial.offset()
                 );
                 tokio::time::sleep(RETRY_BACKOFF).await;
@@ -361,7 +462,7 @@ async fn download(
 struct InterruptedForTesting;
 impl std::fmt::Display for InterruptedForTesting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("input transfer interrupted for testing")
+        f.write_str("transfer interrupted for testing")
     }
 }
 impl std::error::Error for InterruptedForTesting {}

@@ -27,7 +27,7 @@ hydra=target/release/hydra
 "$hydra" inference plan test.jsonl recipe.json > plan.json
 ```
 
-Stage the same model before a worker claims inference work. Staging streams the local file, checks its size and both hashes, and publishes it atomically under its BLAKE3 digest. `verify-model` checks both hashes and the length again. The cache belongs to the worker account. Allow room for the downloaded file, staged copy, and any concurrent import temporary files. The pilot uses local pre-staging for the roughly 1 GB model. The default 128 MiB bulk-input limit applies to the small shard artifacts. Measure cold network transfer separately before admitting uncached workers.
+Local `work` requires the model in the worker cache. `work-remote` can also download it from the coordinator. `stage-model` streams the local file, checks its size and both hashes, and publishes it atomically under its BLAKE3 digest. `verify-model` checks both hashes and the length again. The cache belongs to the worker account. Allow room for the staged copy, as well as any source file and concurrent import temporary files.
 
 The default plan takes twelve zero-based rows across the test split outside the eight feasibility rows. During token preflight, rows 165 and 935 exceeded the cap. The pilot uses the first eligible following row in each case, 166 and 937. Use `--rows 55,166` for a shorter run. Each shard consumes one `ShardInput` JSON object containing its `row` and `question`. Its BLAKE3 `artifact` refers to the compact UTF-8 object in field order `row`, `question`, with no trailing newline. Serialize the `ShardInput` with `serde_json::to_vec` to reproduce those bytes. Keep the GSM8K reference answers on the coordinator and use the pinned dataset to retrieve them for scoring.
 
@@ -35,7 +35,7 @@ An inference `ShardOutput` records the input artifact reference, backend profile
 
 ## Run a live batch
 
-Build with network support on each host. Generate the project signing key and coordinator endpoint key on the coordinator. Generate each worker key on its own host and give the coordinator the three public keys in the desired order. Each worker uses its own cache directory and keeps its private key. The coordinator needs the pinned dataset and the plan. Each worker needs the staged model and its locally approved `llama-server` executable.
+Build with network support on each host. Generate the project signing key and coordinator endpoint key on the coordinator. Generate each worker key on its own host and give the coordinator the three public keys in the desired order. Each worker uses its own cache directory, keeps its private key, and needs a locally approved `llama-server` executable. To serve uncached workers, stage the GGUF in the coordinator's artifact cache.
 
 ```sh
 cargo build --locked --release --features network
@@ -44,6 +44,7 @@ project_key=$("$hydra" keygen project.key)
 "$hydra" keygen endpoint.key
 "$hydra" inference publish test.jsonl plan.json coordinator project.key \
   --workers "$worker0,$worker1,$worker2" > signed-catalog.json
+"$hydra" inference stage-model coordinator/artifacts model.gguf > recipe.json
 "$hydra" serve-coordinator coordinator "$project_key" endpoint.key \
   --relay-url "$relay_url" --lookup-url "$lookup_url" --path-policy relay-only
 ```
@@ -59,7 +60,11 @@ On each worker, use the `endpoint_id` from the coordinator's startup output and 
   --backend "$backend" --threads 2
 ```
 
-The worker verifies the model's size and both digests before claiming, checks for changes before each claim, and rehashes the approved executable before launch. One Hydra worker can use an inference cache at a time. `work-remote` polls for eligible work unless `--once` is set. For a single-machine Iroh test, set `--loopback` on the coordinator and each worker, and pass the printed `loopback_addr` as `--loopback-peer` on each worker. For work without Iroh, use `hydra work coordinator "$project_key" worker.key worker-cache` with the same inference options.
+The remote worker verifies its locally approved executable and fetches any missing GGUF over `hydra/bulk/1` before claiming a lease. The coordinator serves the pinned model to enrolled worker endpoints for the current signed inference catalog. Model downloads are bounded by the exact model pin. `--max-input-bytes` and the inference shard limit govern task inputs separately.
+
+The worker keeps partial bytes under `worker-cache/partial/`. It retries transient transfer failures from the retained offset. Restart with the same cache to resume after the worker exits. Before publishing the completed model, Hydra verifies the exact size, BLAKE3 and SHA-256. An invalid existing cache entry stops preflight. A verified warm cache requires zero model payload bytes. The worker checks for file changes before each claim and rehashes the approved executable before launch. One Hydra worker can use an inference cache at a time.
+
+`work-remote` writes a `model_transfer` line with the starting offset, received payload bytes, and time spent transferring and syncing. The worker reports its executor model verification time separately. Upgrade the coordinator before starting uncached workers. `work-remote` polls for eligible work unless `--once` is set. For a single-machine Iroh test, set `--loopback` on the coordinator and each worker, and pass the printed `loopback_addr` as `--loopback-peer` on each worker. For work without Iroh, use `hydra work coordinator "$project_key" worker.key worker-cache` with the same inference options.
 
 `hydra status coordinator "$project_key"` shows the worker, live lease, and signed result for each replica and any final shard decision. The designated worker can recover its live lease after interruption. After expiry, that worker can claim the same replica with a new attempt. Run the worker again with the same cache and key to resume. Exact result replays leave the decision and evidence unchanged.
 

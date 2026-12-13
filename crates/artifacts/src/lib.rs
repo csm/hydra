@@ -300,21 +300,43 @@ impl Partial {
     /// same durability and no-clobber semantics as `Cache::import`; an existing
     /// valid entry is accepted.
     pub fn finish(self) -> Result<(), CacheError> {
+        self.finish_inner(None)
+    }
+
+    /// Verify size, BLAKE3 and SHA-256 before publishing resumable bytes.
+    /// Incomplete staging is retained; complete staging that fails verification
+    /// is discarded. An existing entry must pass the same pinned checks.
+    pub fn finish_pinned(self, expected_sha256: Sha256) -> Result<(), CacheError> {
+        self.finish_inner(Some(expected_sha256))
+    }
+
+    fn finish_inner(self, sha256: Option<Sha256>) -> Result<(), CacheError> {
         if self.offset != self.artifact.size {
             return Err(CacheError::Integrity);
         }
         self.file.sync_all()?;
         let input = File::open(&self.path)?;
-        let actual = hash_copy(input, io::sink(), Some(self.artifact.size))?;
-        if actual != self.artifact {
+        let actual = match sha256 {
+            Some(sha256) => hash_copy_pinned(input, io::sink(), self.artifact.size, sha256),
+            None => hash_copy(input, io::sink(), Some(self.artifact.size)),
+        };
+        if matches!(actual, Err(CacheError::Integrity))
+            || matches!(&actual, Ok(actual) if *actual != self.artifact)
+        {
             fs::remove_file(&self.path)?;
             return Err(CacheError::Integrity);
         }
+        actual?;
         let target = self.cache.path(&self.artifact);
         match fs::hard_link(&self.path, &target) {
             Ok(()) => self.cache.sync_directory()?,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                self.cache.verify_durable(&self.artifact)?;
+                if let Some(sha256) = sha256 {
+                    self.cache.open_pinned(self.artifact, sha256)?.sync_all()?;
+                    self.cache.sync_directory()?;
+                } else {
+                    self.cache.verify_durable(&self.artifact)?;
+                }
             }
             Err(err) => return Err(err.into()),
         }
@@ -655,6 +677,63 @@ mod tests {
         assert_eq!(partial.offset(), 1000);
         partial.finish().unwrap();
         cache.verify(artifact).unwrap();
+        assert!(!staged(&dir, &artifact).exists());
+    }
+
+    #[test]
+    fn pinned_partial_resumes_and_checks_both_hashes() {
+        let (dir, cache) = cache();
+        let (data, artifact) = blob(1000);
+        let mut partial = cache.partial(artifact).unwrap();
+        partial.append(&data[..400]).unwrap();
+        partial.sync().unwrap();
+        assert!(matches!(
+            partial.finish_pinned(sha(&data)),
+            Err(CacheError::Integrity)
+        ));
+        let mut partial = cache.partial(artifact).unwrap();
+        assert_eq!(partial.offset(), 400);
+        partial.append(&data[400..]).unwrap();
+        assert!(matches!(
+            partial.finish_pinned(sha(b"wrong")),
+            Err(CacheError::Integrity)
+        ));
+        assert!(!staged(&dir, &artifact).exists());
+        assert!(!cache.path(&artifact).exists());
+
+        let mut partial = cache.partial(artifact).unwrap();
+        partial.append(&data).unwrap();
+        partial.finish_pinned(sha(&data)).unwrap();
+        cache.open_pinned(artifact, sha(&data)).unwrap();
+    }
+
+    #[test]
+    fn pinned_partial_checks_existing_target_before_accepting_race() {
+        let (dir, cache) = cache();
+        let (data, artifact) = blob(100);
+        let mut partial = cache.partial(artifact).unwrap();
+        partial.append(&data).unwrap();
+        // Another publisher wins after staging is complete.
+        fs::write(cache.path(&artifact), vec![0; data.len()]).unwrap();
+        assert!(matches!(
+            partial.finish_pinned(sha(&data)),
+            Err(CacheError::Integrity)
+        ));
+        assert_eq!(
+            fs::read(cache.path(&artifact)).unwrap(),
+            vec![0; data.len()]
+        );
+        assert!(staged(&dir, &artifact).exists());
+        fs::remove_file(cache.path(&artifact)).unwrap();
+        cache
+            .partial(artifact)
+            .unwrap()
+            .finish_pinned(sha(&data))
+            .unwrap();
+
+        let mut partial = cache.partial(artifact).unwrap();
+        partial.append(&data).unwrap();
+        partial.finish_pinned(sha(&data)).unwrap();
         assert!(!staged(&dir, &artifact).exists());
     }
 

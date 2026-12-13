@@ -107,7 +107,7 @@ impl FileStamp {
 }
 
 impl ExecutorOptions {
-    pub(crate) fn prepare(self, cache: &Cache, cache_root: &Path) -> Result<Executor> {
+    pub(crate) fn prepare_local(self, cache_root: &Path) -> Result<PreparedExecutor> {
         let executable = self
             .llama_server
             .context("inference requires --llama-server")?
@@ -131,6 +131,30 @@ impl ExecutorOptions {
         );
 
         let cache_lock = lock_cache(cache_root)?;
+        Ok(PreparedExecutor {
+            executable,
+            binary_sha256,
+            verified_executable,
+            backend,
+            threads: self.threads,
+            gpu_layers,
+            cache_lock,
+        })
+    }
+}
+
+pub(crate) struct PreparedExecutor {
+    executable: PathBuf,
+    binary_sha256: Sha256,
+    verified_executable: FileStamp,
+    backend: BackendProfile,
+    threads: i32,
+    gpu_layers: i32,
+    cache_lock: CacheLock,
+}
+
+impl PreparedExecutor {
+    pub(crate) fn finish(self, cache: &Cache) -> Result<Executor> {
         let recipe = InferenceRecipe::v1();
         let started = Instant::now();
         let model = cache.artifact_path(&recipe.model);
@@ -144,24 +168,24 @@ impl ExecutorOptions {
             "cached inference model changed during verification"
         );
         let executor = Executor {
-            executable,
-            binary_sha256,
-            verified_executable,
-            backend,
+            executable: self.executable,
+            binary_sha256: self.binary_sha256,
+            verified_executable: self.verified_executable,
+            backend: self.backend,
             threads: self.threads,
-            gpu_layers,
+            gpu_layers: self.gpu_layers,
             model,
             verified_model,
-            _cache_lock: cache_lock,
+            _cache_lock: self.cache_lock,
         };
         executor.verify_assets()?;
         eprintln!(
             "inference model verified in {:.3}s, backend {:?}, binary {}, threads {}, GPU layers {}",
             started.elapsed().as_secs_f64(),
-            backend,
+            executor.backend,
             executor.binary_sha256,
             executor.threads,
-            gpu_layers,
+            executor.gpu_layers,
         );
         Ok(executor)
     }

@@ -238,6 +238,36 @@ impl Coordinator {
     }
 
     #[cfg(feature = "network")]
+    /// Authorize the pinned model for an enrolled worker before it claims work.
+    pub fn authorize_model(
+        &self,
+        worker: PublicKey,
+        project: PublicKey,
+        generation: u64,
+    ) -> Result<ArtifactRef> {
+        let _lock = self.lock()?;
+        let state = self.load()?;
+        state.authorize(worker)?;
+        ensure!(project == state.project.signer, "project key mismatch");
+        ensure!(
+            generation == state.project.project.generation,
+            "project generation mismatch"
+        );
+        let recipe = state
+            .project
+            .project
+            .tasks
+            .iter()
+            .find_map(|task| match &task.recipe {
+                Recipe::Gsm8k(recipe) => Some(recipe),
+                _ => None,
+            })
+            .context("catalog has no inference tasks")?;
+        recipe.validate().context("invalid inference recipe")?;
+        Ok(recipe.model)
+    }
+
+    #[cfg(feature = "network")]
     /// Open the coordinator's cached copy of `artifact` for reading.
     pub fn open_input(&self, artifact: ArtifactRef) -> Result<std::fs::File> {
         Ok(self.cache.open_reader(artifact)?)
@@ -1131,6 +1161,64 @@ mod tests {
         cache.verify(output)?;
         Ok(())
     }
+    #[cfg(feature = "network")]
+    #[test]
+    fn model_authorization_requires_enrollment_and_current_inference_catalog() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (coordinator, workers, _) = inference_coordinator(root.path(), 1)?;
+        let worker = PublicKey::from(&workers[0]);
+        let project = coordinator.project()?.signer;
+        assert_eq!(
+            coordinator.authorize_model(worker, project, 1)?,
+            InferenceRecipe::v1().model
+        );
+        assert!(
+            coordinator
+                .authorize_model(
+                    PublicKey::from(&SigningKey::from_bytes(&[42; 32])),
+                    project,
+                    1
+                )
+                .is_err()
+        );
+        assert!(coordinator.authorize_model(worker, project, 2).is_err());
+        assert!(
+            coordinator
+                .authorize_model(worker, PublicKey::from(&workers[1]), 1)
+                .is_err()
+        );
+
+        let legacy_root = tempfile::tempdir()?;
+        let cache = Cache::open(legacy_root.path().join("artifacts"))?;
+        let input = cache.insert(&b"input"[..])?;
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let project = PublicKey::from(&key);
+        let signed = SignedProject::sign(
+            Project {
+                generation: 1,
+                workers: vec![worker],
+                tasks: vec![Task {
+                    id: 1,
+                    input,
+                    recipe: Recipe::Copy,
+                }],
+            },
+            &key,
+        )?;
+        Coordinator::initialize(
+            legacy_root.path(),
+            project,
+            signed,
+            NonZeroU32::new(60).unwrap(),
+        )?;
+        assert!(
+            Coordinator::open(legacy_root.path(), project)?
+                .authorize_model(worker, project, 1)
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "network")]
     #[test]
     fn remote_identity_lease_and_replay_are_checked() -> Result<()> {

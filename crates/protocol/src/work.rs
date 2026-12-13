@@ -55,7 +55,10 @@ pub enum Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BulkRequest {
+    /// Download the shard or other input of a live lease.
     Input { lease: LeaseRef },
+    /// Download the pinned model for the current inference catalog before claiming work.
+    Model { project: PublicKey, generation: u64 },
 }
 
 /// Signed metadata sent before the raw result artifact.
@@ -95,6 +98,18 @@ mod tests {
             request
         );
         value["lease"]["extra"] = true.into();
+        assert!(serde_json::from_value::<BulkRequest>(value).is_err());
+        let model = BulkRequest::Model {
+            project: assignment.project,
+            generation: assignment.generation,
+        };
+        let mut value = serde_json::to_value(&model).unwrap();
+        assert_eq!(value["type"], "model");
+        assert_eq!(
+            serde_json::from_value::<BulkRequest>(value.clone()).unwrap(),
+            model
+        );
+        value["artifact"] = serde_json::json!({});
         assert!(serde_json::from_value::<BulkRequest>(value).is_err());
         let mut value = serde_json::to_value(&request).unwrap();
         value["extra"] = true.into();

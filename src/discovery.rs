@@ -237,14 +237,22 @@ pub(crate) async fn serve(
                 let coordinator = download_coordinator.clone();
                 async move {
                     tokio::task::spawn_blocking(move || -> Result<Box<dyn Source>> {
-                        let BulkRequest::Input { lease } =
+                        let request =
                             serde_json::from_slice(&request).context("decode bulk request")?;
                         let worker = PublicKey(*peer.as_bytes());
                         // Authorization happens once, when the stream opens. Artifacts
                         // are immutable and content-addressed, so it is fine for the
                         // stream to finish after the lease expires or is reassigned:
                         // the receiver verifies the digest before it publishes.
-                        let artifact = coordinator.authorize_input(worker, lease)?;
+                        let artifact = match request {
+                            BulkRequest::Input { lease } => {
+                                coordinator.authorize_input(worker, lease)?
+                            }
+                            BulkRequest::Model {
+                                project,
+                                generation,
+                            } => coordinator.authorize_model(worker, project, generation)?,
+                        };
                         let file = coordinator.open_input(artifact)?;
                         Ok(Box::new(FileSource::new(file)?))
                     })

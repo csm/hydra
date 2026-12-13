@@ -2,6 +2,34 @@
 
 See the [current handoff](handoff.md) for project status and next steps. Entries here record the results and follow-up plans at the time of each run.
 
+## Phase 2 sustained throughput · December 13, 2026
+
+The distributed batch reached terminal decisions on all 36 GSM8K shards in 5,450.23 s (1 h 30 min 50 s). The coordinator verified and accepted 105 signed completions, comprising 72 initial replicas and 33 tiebreaks. Three initial pairs agreed. The final report contains 13 consensus decisions and 23 unresolved shards. Five consensus answers matched the dataset references. Every execution completed within its deadline.
+
+The Mac screened all 1,319 prompts with the pinned v1 recipe and generated completions for all 1,207 within the 160-token prompt cap. Six reached at least 160 generated tokens and two reached the 192-token limit. The workload included all six and the next 30 longest observed rows. In the distributed run the Mac generated up to 192 tokens, the NUC up to 135, and EC2 up to 151. The longest-output selection stresses throughput and yields a workload-specific agreement and accuracy result.
+
+The ordered zero-based rows were `409,825,746,242,586,110,533,167,1040,31,350,228,289,1202,818,250,903,295,513,132,1238,299,528,1123,441,666,1072,470,787,1044,116,402,1003,509,1157,254`.
+
+The coordinator and all workers used `hydra.metastatic.org` with relay-only Iroh, HTTPS relay 1.7.0, and pkarr lookup 1.5.0. The first launch stopped after Mac and NUC catalog requests timed out via the public address. The measured batch started with a fresh signed catalog and empty result state. Scoped loopback CONNECT forwarders sent the Mac's TLS connections to the NUC over the LAN and the NUC's own TLS connections to its local listeners. EC2 connected directly to the public hostname on its separate uplink. All four Iroh endpoints stayed on the participant relay. The Mac and NUC benchmark builds enabled Iroh's process-local proxy support in a scratch source copy. All hosts used Hydra 0.1.0 based on `b725e22`, Rust 1.97.1, Iroh 1.5.0, and the verified warm SmolLM2-1.7B-Instruct Q4_K_M GGUF.
+
+| Worker | Platform and backend | Accepted initial + tiebreak | Median execution (range) | Generated tokens median (max) | Peak sampled RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M3 Max Mac | macOS 26.5.2 arm64, Metal, 99 GPU layers | 24 + 9 | 0.953 s (0.786–1.420) | 116 (192) | 1,230 MiB |
+| Celeron N4020 NUC | Ubuntu 22.04.5 LTS, `5.8.18-glk`, x86-64 SSE4.2 | 24 + 12 | 136.400 s (90.813–254.274) | 21.5 (135) | 1,155 MiB |
+| EC2 Graviton2 `t4g.small`, `us-west-2` | Ubuntu 24.04.5 LTS, `7.0.0-1021-aws`, arm64 NEON | 24 + 12 | 39.136 s (11.860–103.846) | 15 (151) | 1,616 MiB |
+
+Each worker ran llama.cpp `b13171` (`88405c1`) with two threads. The binary SHA-256 values were `23be56d1b83d4d1ee82befd35e1f24340e601e9e3aae4121b4c58eb1ad5f1932` (Mac), `f4c169e398d1f640438fbb388d922fe2b4110c2a54b1f0cc453f141ae95e1bfc` (NUC), and `6cd3f2c1bef7ff072dd56b9f7fc9059f109db5886ff6891ccce2fc8322bfb7d7` (EC2).
+
+The NUC executed for 5,395.850 s of the batch and set the completion pace. Five-second samples during inference put its package temperature at 52–70 °C, with a 61 °C median, and CPU use averaged 1.96 cores across consecutive samples of the same process. Available memory reached a sampled minimum of 2,846 MiB on the NUC and 399 MiB on EC2. Generated tokens divided by execution time, including model startup and prompt evaluation, were 123.831/s on the Mac, 0.288/s on the NUC, and 1.155/s on EC2.
+
+EC2 ran on Standard CPU credits. The CloudWatch 5-minute balance fell from 2.106 credits in the 19:50 UTC bucket to zero at 19:55 UTC, while queued work remained. Mean CPU utilization fell from 35.7% in the 19:50 bucket to 19.9%, 19.9%, and 19.9% in the next three buckets. The balance rose as EC2 became intermittently idle between tiebreaks and reached about 23.3 credits at 21:20 UTC.
+
+The accepted replicas account for 27,956 bytes of logical shard input and 50,478 bytes of signed output. Five-second samples of the four long-lived TLS sockets at the relay counted at least 9,113,494 acknowledged bytes sent and 7,678,532 bytes received. These counters include both relay legs, keepalives, protocol traffic and coordinator polling. Sampling excludes short connections and bytes outside the sampled intervals, and the aggregate gives no per-operation overhead. The coordinator's three-second status polling measured median lease issue to observed acceptance of 3.70 s on the Mac (16 observed leases), 137.84 s on the NUC (36), and 42.39 s on EC2 (36).
+
+The same 36 rows completed serially on the Mac in 141.59 s. The baseline used one result per row and included one local coordinator setup and warm-cache verification per command. Median execution was 0.968 s, and total execution time was 35.948 s. The distributed wall time was 38.5 times the serial wall time with three hosts, signed replicas and quorum decisions. Median Mac execution stayed near the serial baseline during the distributed run.
+
+The participant relay configuration and manifest matched their preflight SHA-256 values after restoration, and the relay and lookup services were active. The NUC test directory was removed. AWS confirmed the temporary stack was absent, the instance was terminated, and its root volume and security group were removed.
+
 ## Phase 2 three-host pilot · December 12, 2026
 
 The Mac coordinator ran the twelve default GSM8K shards with three enrolled workers. Each machine ran Hydra 0.1.0 from the working tree based on `4e54715`, built with Rust 1.97.1 and Iroh 1.5.0. The workers verified the pinned SmolLM2 GGUF before claiming. The Mac hosted an allowlisted Iroh relay 1.7.0 and pkarr lookup 1.5.0 with a private CA and Mainline disabled. The NUC and EC2 reached the services through SSH reverse forwards to local sockets. All work used relay-only Iroh. The participant relay stayed outside the pilot.

@@ -1,6 +1,6 @@
 # Hydra handoff
 
-Updated December 12, 2026.
+Updated December 13, 2026.
 
 **Phase 1 is signed off. Phase 2 uses llama.cpp, SmolLM2-1.7B-Instruct, and GSM8K.** The project owner signed off Phase 1 and chose the Phase 2 stack on December 12, 2026. [Design](../DESIGN.md) · [Experiment history](handoff-history.md)
 
@@ -79,18 +79,39 @@ Reviewed at commit `edf9230` against the [Phase 2 exit criterion](../DESIGN.md#d
 
 - **Covered by the pilot and test suite.** Three heterogeneous hosts (Metal Mac, SSE4.2 NUC, arm64 EC2) completed the 12-shard GSM8K batch using pinned `SmolLM2-1.7B-Instruct` Q4_K_M and `llama.cpp` `b13171`, with signed output validation, 2-of-3 quorum and tiebreaks, single-worker serial baseline comparison, NUC lease recovery after process-group interruption, and live exact-replay deduplication. Unit and Iroh loopback integration tests cover replica rotation, lease fencing, tiebreak gating, coordinator restart persistence, conflicting/foreign/corrupt rejections, and binary/model preflight checks.
 - **Unmeasured or unimplemented items.**
-  - **Cold model transfer (`1,055,609,536` bytes).** Workers must locally pre-stage the GGUF with `hydra inference stage-model`. `work-remote` caps inference downloads at `MAX_SHARD_INPUT_BYTES` (98,560 bytes), `Coordinator::authorize_input` only authorizes `task.input` on a live lease, and `Partial::finish` verifies BLAKE3 and size rather than SHA-256. Cold network distribution of the model and interrupted model transfer remain unimplemented and unmeasured.
-  - **Sustained heterogeneous throughput.** The 12 pilot shards generated 2–38 tokens with zero deadline hits, and EC2 `t4g.small` CPU credits rose (1.87 to 6.75) while waiting on the NUC. Longer generations near the 192-token cap, sustained NUC thermal/memory behavior, and EC2 credit exhaustion under continuous load remain unmeasured outside the earlier feasibility spike.
+  - **Cold model transfer (`1,055,609,536` bytes).** The pilot pre-staged the model locally. The [cold-transfer follow-up](#phase-2-cold-model-transfer--december-13-2026) covers this gap.
+  - **Sustained heterogeneous throughput.** The 12 pilot shards generated 2–38 tokens, and EC2 `t4g.small` credits rose while waiting on the NUC. The [sustained follow-up](#phase-2-sustained-throughput--december-13-2026) measured a longer workload and credit exhaustion.
   - **Pilot topology and resilience limits.** The 3-host pilot reached Mac-hosted relay and lookup services over SSH reverse forwards rather than `hydra.metastatic.org`. In `ReplicaSet`, each enrolled worker is pinned to a fixed slot per shard (`rotating_workers`), so one permanently offline worker stalls any shard where it holds an initial or needed tiebreak slot. The 1 MiB catalog RPC limit prevents publishing all 1,319 GSM8K rows with embedded recipes in one batch, and `hydra` still expects process-group termination signals so `llama-server` does not stay running.
 
 **Decision (December 12, 2026):** Measure the remaining Phase 2 gaps before Phase 2 sign-off rather than signing off on the 12-shard pilot alone.
 
+## Phase 2 cold model transfer · December 13, 2026
+
+`work-remote` can fetch the pinned GGUF over `hydra/bulk/1` before claiming a lease. The coordinator authorizes the request against the signed project generation and enrolled Iroh identity. The worker resumes from retained bytes and verifies the exact size, BLAKE3 and SHA-256 before publishing the model. It verifies the published model during executor preflight. [Coordinator staging and worker commands](phase-2.md#run-a-live-batch)
+
+The coordinator ran on the M3 Max Mac (macOS 26.5.2, arm64). The worker ran on the Celeron N4020 NUC (Ubuntu 22.04.5 LTS, kernel `5.8.18-glk`, x86-64 SSE4.2). Both ran release builds of Hydra 0.1.0 from the working tree based on `b725e22`, with Rust 1.97.1 and Iroh 1.5.0. The Mac's private allowlisted Iroh relay 1.7.0 and pkarr lookup 1.5.0 used HTTPS with a test CA. The NUC reached the loopback services through SSH reverse forwards on the shared LAN with Iroh set to relay-only.
+
+The test hook (`--interrupt-model-after 134217728`) stopped the receiver after 134,231,612 bytes. The coordinator had issued no lease. The restarted worker requested the suffix at that offset, received 921,377,924 bytes, verified the model, and submitted a signed completion for GSM8K row 55. The NUC used llama.cpp `b13171` (`88405c1`, binary SHA-256 `f4c169e398d1f640438fbb388d922fe2b4110c2a54b1f0cc453f141ae95e1bfc`), with two threads and zero GPU layers.
+
+| Trial | Starting offset | Model payload received | Transfer and staging sync |
+| --- | ---: | ---: | ---: |
+| Uninterrupted cold cache | 0 | 1,055,609,536 bytes | 309.872 s |
+| Interrupted | 0 | 134,231,612 bytes | 43.913 s |
+| Restart and resume | 134,231,612 | 921,377,924 bytes | 285.202 s |
+| Warm cache | — | 0 bytes | 0 s |
+
+The uninterrupted cold command exited in 328.301 s. The warm restart verified the cached model in 3.499 s. Transfer timings include opening the bulk stream and syncing staged bytes. Hash verification and inference are outside the transfer timing. `hydra inference verify-model` passed independently on both NUC caches. The coordinator retained exactly one accepted result across the repeated starts. The temporary services, tunnel, and NUC test directory were removed. The NUC participant relay and lookup stayed active.
+
+Local verification on the M3 Max Mac passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (76 tests), `cargo test -p hydra --no-default-features --locked --offline` (14 tests), and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`. `cargo build --release --locked --offline --features network` passed, as did `cargo zigbuild --release --locked --offline --features network` for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`. The service and separate-uplink harness checks passed (`python3 -B scripts/hydra-services-test.py` and `python3 -B scripts/p1-separate-uplink-test.py`).
+
+## Phase 2 sustained throughput · December 13, 2026
+
+The Metal Mac, SSE4.2 NUC, and arm64 EC2 worker reached terminal decisions on 36 longer GSM8K shards over the `hydra.metastatic.org` participant relay. The batch accepted 105 signed replicas in 1 h 30 min 50 s, with 13 consensus decisions and 23 unresolved. The same rows finished on the serial Mac in 141.59 s using one execution per row. The NUC set the batch pace and peaked at 70 °C. EC2 Standard CPU credits reached zero with work still queued, and CPU utilization held near 20% in the next three five-minute buckets. The Mac and NUC used local TLS forwarding to the participant services after public-address catalog timeouts. EC2 used the public address. The relay configuration was restored and the temporary EC2 resources were verified removed. [Topology, throughput, network measurements, and teardown](handoff-history.md#phase-2-sustained-throughput--december-13-2026)
+
 ## Next work
 
-1. **Support and measure cold model transfer over Iroh.** Allow uncached workers to fetch the pinned `1,055,609,536`-byte `SmolLM2-1.7B-Instruct` Q4_K_M GGUF over `hydra/bulk/1` with resumable staging and SHA-256 + BLAKE3 verification before execution, then measure cold transfer duration, resume after interruption, and warm cache reuse across hosts. [Recipe and pilot guide](phase-2.md)
-2. **Measure sustained heterogeneous throughput over `hydra.metastatic.org`.** Update the relay allowlist on `hydra.metastatic.org` with the real coordinator and worker endpoint keys, then run a larger heterogeneous GSM8K batch (with longer generations near the 192-token cap) to measure sustained NUC throughput/thermals, EC2 `t4g.small` CPU-credit behavior under continuous load, network/relay overhead, and completion latency vs. single-machine baseline. [Service guide](services.md)
-3. **Re-review Phase 2 exit evidence** with the cold-transfer and sustained-throughput measurements recorded before Phase 2 sign-off.
-4. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
+1. **Re-review Phase 2 exit evidence** with the cold-transfer and sustained-throughput measurements recorded before Phase 2 sign-off.
+2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Earlier phases
 
