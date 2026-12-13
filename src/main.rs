@@ -53,8 +53,9 @@ enum Command {
         coordinator: PathBuf,
         project_key: PublicKey,
         signed_project: PathBuf,
-        #[arg(long, default_value = "60")]
-        lease_seconds: NonZeroU32,
+        /// Lease duration in seconds. Defaults to 60 for Phase 1 and 900 for inference.
+        #[arg(long)]
+        lease_seconds: Option<NonZeroU32>,
     },
     /// Poll the coordinator for work using a separate local artifact cache.
     Work {
@@ -65,6 +66,8 @@ enum Command {
         /// Process at most one task and exit.
         #[arg(long)]
         once: bool,
+        #[command(flatten)]
+        executor: inference::executor::ExecutorOptions,
     },
     /// Print leases and accepted results for the pinned project.
     Status {
@@ -119,7 +122,19 @@ fn main() -> Result<()> {
             signed_project,
             lease_seconds,
         } => {
-            let signed = serde_json::from_reader(File::open(signed_project)?)?;
+            let signed: SignedProject = serde_json::from_reader(File::open(signed_project)?)?;
+            let lease_seconds = lease_seconds.unwrap_or_else(|| {
+                if signed
+                    .project
+                    .tasks
+                    .iter()
+                    .any(|task| task.recipe.is_inference())
+                {
+                    inference::LEASE_SECONDS
+                } else {
+                    NonZeroU32::new(60).unwrap()
+                }
+            });
             Coordinator::initialize(&coordinator, project_key, signed, lease_seconds)?;
         }
         Command::Work {
@@ -128,17 +143,18 @@ fn main() -> Result<()> {
             worker_key_file,
             cache,
             once,
+            executor,
         } => {
             let key = read_key(&worker_key_file)?;
             let coordinator = Coordinator::open(&coordinator, project_key)?;
             coordinator.authorize((&key).into())?;
-            let cache = Cache::open(cache)?;
+            let worker = worker::Worker::prepare(&cache, key, &coordinator.project()?, executor)?;
             if once {
-                if let Some(result) = worker::run_once(&coordinator, &cache, &key)? {
+                if let Some(result) = worker::run_once(&coordinator, &worker)? {
                     print_json(&result)?;
                 }
             } else {
-                run_worker(&coordinator, &cache, &key)?;
+                run_worker(&coordinator, &worker)?;
             }
         }
         Command::Status {
@@ -157,9 +173,9 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_worker(coordinator: &Coordinator, cache: &Cache, key: &SigningKey) -> Result<()> {
+fn run_worker(coordinator: &Coordinator, worker: &worker::Worker) -> Result<()> {
     loop {
-        match worker::run_once(coordinator, cache, key) {
+        match worker::run_once(coordinator, worker) {
             Ok(Some(result)) => {
                 print_json(&result)?;
                 continue;

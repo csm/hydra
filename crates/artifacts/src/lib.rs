@@ -42,6 +42,12 @@ impl Cache {
         self.root.join(artifact.digest.to_string())
     }
 
+    /// Resolve the local pathname for a subprocess that needs the artifact as
+    /// a file. The returned path supplies neither a size nor an integrity check.
+    pub fn artifact_path(&self, artifact: &ArtifactRef) -> PathBuf {
+        self.path(artifact)
+    }
+
     /// Stream an artifact into the cache and return its reference.
     pub fn insert(&self, input: impl Read) -> Result<ArtifactRef, CacheError> {
         let mut temp = NamedTempFile::new_in(&self.root)?;

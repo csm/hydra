@@ -46,13 +46,39 @@ The v1 inference types pin llama.cpp, the exact GGUF, the GSM8K test split, and 
 
 On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the CLI staged and reopened the full pinned GGUF, checked its BLAKE3 and SHA-256, and built the plan from the pinned dataset. A loopback smoke test used Metal llama.cpp `b13171` (`88405c1`, binary SHA-256 `e120ac259b13d95cdde94ef4aeab06265b448c17d182aa62e2e26809c828ca7e`). The twelve pilot prompts fit at 104–159 tokens after replacing two over-cap candidates. The offline validator processed one completion per row, with ten valid numbers, one malformed answer, one token-limit stop, and one correct vote. The smoke supplied no cross-worker agreement evidence.
 
-The CLI also parsed all 1,319 GSM8K references and passed an offline replay and quorum check with synthetic replicas. `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline`, and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` passed on that Mac. Live replica assignment, signed inference submission, sustained heterogeneous throughput, and cold model transfer remain open. The existing Phase 1 network checks in the workspace suite use local peers.
+The CLI also parsed all 1,319 GSM8K references and passed an offline replay and quorum check with synthetic replicas. `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline`, and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` passed on that Mac. The existing Phase 1 network checks in the workspace suite use local peers.
+
+## Phase 2 execution and replica scheduling · December 12, 2026
+
+`hydra inference publish` signs a batch from the pinned dataset and initializes the coordinator. `work` and `work-remote` verify the pre-staged GGUF before claiming, use a locally approved `llama-server`, and reserve cleanup time within a 10-minute execution deadline. The coordinator uses a 15-minute lease and rotates the two initial assignments among the three enrolled workers. If the first two votes disagree or either is invalid, the third worker gets the tiebreak. The coordinator verifies signed output artifacts and records at most one terminal decision per generation and row. `hydra inference observations` exports verified evidence for the offline GSM8K scorer. [Live batch commands](phase-2.md#run-a-live-batch)
+
+The signed Iroh loopback test uses three synthetic rows. It verifies replica rotation, a tiebreak after a coordinator restart, exact replay after a second restart, and refusal of conflicting results, foreign identities, and bad artifacts. A separate CLI test confirms that a missing or corrupt GGUF or an executable hash mismatch leaves the work unclaimed. The tests ran on the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1, Iroh 1.5.0).
+
+On the same Mac, Hydra 0.1.0 release builds ran the twelve-shard GSM8K batch through Iroh loopback with three enrolled worker processes. Each used the pinned GGUF and Metal llama.cpp `b13171` (`88405c1`, binary SHA-256 `23be56d1b83d4d1ee82befd35e1f24340e601e9e3aae4121b4c58eb1ad5f1932`), with two threads and 99 GPU layers. Polling through the terminal decisions took 22.4 s. All 26 signed executions completed, with 23 EOS stops and three token-limit stops. Ten initial pairs agreed. Two rows used a tiebreak and remained unresolved. One of the ten consensus answers matched its GSM8K reference. In the interrupted-input check, the worker retained 181 bytes, recovered the original lease, and finalized that attempt after restart.
+
+The same release build without network support completed two local replicas and committed consensus for row 55. The existing gossip test timed out in the combined suite during review. Its fixture now binds and advertises explicit IPv4 loopback sockets. Verification on the Mac passed these commands:
+
+```sh
+cargo test --workspace --all-features --locked --offline
+cargo test -p hydra --no-default-features --locked --offline
+cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+cargo fmt --all --check
+cargo zigbuild --release --locked --offline --features network \
+  --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+```
+
+Both Linux binaries printed `work-remote --help` in Docker on the Mac. A worker interrupted during inference should receive the stop signal as a process group. A signal sent only to Hydra can leave its subprocess running.
+
+## Phase 2 three-host pilot · December 12, 2026
+
+The Metal Mac, no-AVX NUC, and arm64 EC2 worker finished the twelve-shard GSM8K batch through an allowlisted private Iroh relay and lookup on the Mac. The coordinator accepted 28 signed completions in 18 minutes 17.5 seconds. Eight of twelve initial pairs agreed. Four tiebreaks left nine consensus decisions and three unresolved shards. One consensus answer matched its GSM8K reference. The NUC recovered its original lease after a process-group interruption, and the live coordinator acknowledged an exact replay with no change to the stored evidence. [Topology, versions, timings, and teardown](handoff-history.md#phase-2-three-host-pilot--december-12-2026)
 
 ## Next work
 
-1. **Wire up inference execution and replica scheduling.** Run the locally approved llama.cpp subprocess under the v1 recipe, verify the cached model before claiming, and enforce the deadline. Bind recipes and replica assignments to signed work, accept verified output artifacts, and persist one consensus result per logical shard and generation. Then run the three-host pilot. [Recipe and pilot guide](phase-2.md)
-2. **Replace the relay allowlist** on `hydra.metastatic.org` with the real coordinator and worker endpoint keys before participants join. [Service guide](services.md)
-3. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
+1. **Pilot teardown verified.** The temporary `t4g.small` stack in `us-west-2` was deleted after AWS sign-in. The stack is absent, the instance is terminated, and the root volume and security group are removed.
+2. **Review Phase 2 exit evidence.** Sustained heterogeneous throughput and cold model transfer still need measurement. The pilot measured quorum behavior on twelve rows. [Recipe and pilot guide](phase-2.md)
+3. **Replace the relay allowlist** on `hydra.metastatic.org` with the real coordinator and worker endpoint keys before participants join. [Service guide](services.md)
+4. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Earlier phases
 

@@ -2,6 +2,32 @@
 
 See the [current handoff](handoff.md) for project status and next steps. Entries here record the results and follow-up plans at the time of each run.
 
+## Phase 2 three-host pilot · December 12, 2026
+
+The Mac coordinator ran the twelve default GSM8K shards with three enrolled workers. Each machine ran Hydra 0.1.0 from the working tree based on `4e54715`, built with Rust 1.97.1 and Iroh 1.5.0. The workers verified the pinned SmolLM2 GGUF before claiming. The Mac hosted an allowlisted Iroh relay 1.7.0 and pkarr lookup 1.5.0 with a private CA and Mainline disabled. The NUC and EC2 reached the services through SSH reverse forwards to local sockets. All work used relay-only Iroh. The participant relay stayed outside the pilot.
+
+| Worker | OS and backend | Threads / GPU layers | llama.cpp `b13171` binary SHA-256 |
+| --- | --- | --- | --- |
+| M3 Max Mac | macOS 26.5.2, arm64, Metal | 2 / 99 | `23be56d1b83d4d1ee82befd35e1f24340e601e9e3aae4121b4c58eb1ad5f1932` |
+| Celeron N4020 NUC | Ubuntu 22.04.5, kernel `5.8.18-glk`, x86-64 SSE4.2 without AVX | 2 / 0 | `f4c169e398d1f640438fbb388d922fe2b4110c2a54b1f0cc453f141ae95e1bfc` |
+| Graviton2 `t4g.small`, `us-west-2` | Ubuntu 24.04.5, kernel `7.0.0-1021-aws`, arm64 NEON | 1 / 0 | `6cd3f2c1bef7ff072dd56b9f7fc9059f109db5886ff6891ccce2fc8322bfb7d7` |
+
+The batch reached a terminal decision on all twelve rows in 1,097.5 s after starting the workers. The coordinator accepted 24 initial executions and four tiebreaks. Eight initial pairs agreed. The tiebreak on row 385 reached consensus, while rows 715, 1045, and 1265 remained unresolved. Of the nine consensus answers, only row 166 matched the GSM8K reference. All 28 completions hit EOS, with 104–159 prompt tokens, 2–38 generated tokens, and zero deadline hits.
+
+| Worker | Initial + tiebreak | Cache verification | Median server startup | Median execution (range) | Peak sampled RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mac | 8 + 0 | 2.80 s | 0.23 s | 0.393 s (0.319–0.484 s) | 1,230 MiB |
+| NUC | 8 + 1 | 9.60 s | 4.03 s | 113.74 s (94.96–145.16 s) | 1,155 MiB |
+| EC2 | 8 + 3 | 5.51 s | 8.09 s | 21.84 s (17.46–24.20 s) | 1,612 MiB |
+
+Initial leases were issued up to 9.1 s after batch start on the Mac, 161.1 s on EC2, and 865.4 s on the NUC. The NUC figure excludes the recovered lease, which was issued during the interruption check before batch start. Acceptance sampled every three seconds gave median lease-to-observed-acceptance times of 3.17 s on the Mac (three samples), 125.11 s on the NUC (eight samples), and 24.42 s on EC2 (eleven samples). EC2 used Standard CPU credits. The latest available pre-run sample averaged 2.42 credits. Four five-minute samples during the batch averaged 1.87, 3.47, 5.07, and 6.75 credits. Available memory reached a sampled minimum of 400 MiB on EC2 and 2,868 MiB on the NUC. The unique executions used 7,933 bytes of shard input and 9,268 bytes of signed output artifact payload. The exact replay added 322 output bytes. These figures exclude protocol overhead and pre-staged model transfers.
+
+The single-worker Mac baseline completed the same twelve prompts serially and took 42.7 s including cache verification before each command and local coordinator setup. Median execution was 0.395 s, with a range of 0.378–1.288 s. The distributed batch's elapsed time reflects replica scheduling and the NUC's longer inference times, while the Mac's median execution stayed close to the serial baseline.
+
+The NUC process group was stopped after llama.cpp was ready on row 55. The restarted worker recovered the original 15-minute lease and the coordinator committed one result for that replica. After all rows reached a decision, an enrolled Mac endpoint replayed one exact signed result and artifact over the live relay. The coordinator acknowledged it, with identical status and verified observations before and after the replay. The Mac-hosted pilot services stopped and the NUC pilot directory was removed. The NUC's participant relay and lookup units were active afterward.
+
+The AWS CLI session expired during teardown. The guest accepted a poweroff command over SSH after the instance identity was verified. After the owner signed in, the stack was deleted: the stack is absent, the instance is terminated, and the root volume and security group return NotFound.
+
 ## Phase 2 backend and model research · December 12, 2026
 
 These notes are from a research subagent run on December 12, 2026. It checked primary sources but could not verify some items, which are marked below.

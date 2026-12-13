@@ -8,14 +8,16 @@ use hydra_network::{
     iroh::{EndpointId, SecretKey},
 };
 use hydra_protocol::{
-    ArtifactRef, PublicKey, SignedProject, SignedResult, SigningKey,
+    ArtifactRef, PublicKey, SignedProject, SignedResult,
     work::{Assignment, BulkRequest, LeaseRef, Request, UploadRequest},
 };
 
 use crate::{
     coordinator::{Coordinator, DEFAULT_MAX_OUTPUT_BYTES},
     discovery::{self, Fetch, NetworkOptions, Reader},
-    print_json, read_key, worker,
+    inference::{MAX_SHARD_INPUT_BYTES, executor::ExecutorOptions},
+    print_json, read_key,
+    worker::Worker,
 };
 
 // The byte after this marker is the start of a JSON protocol work request.
@@ -54,6 +56,8 @@ pub(crate) struct Work {
     /// Test hook: fail the input transfer after this many bytes are retained.
     #[arg(long, hide = true)]
     interrupt_input_after: Option<u64>,
+    #[command(flatten)]
+    executor: ExecutorOptions,
 }
 
 impl Serve {
@@ -104,19 +108,32 @@ pub(crate) fn respond(
 impl Work {
     pub(crate) async fn run(self) -> Result<()> {
         let key = read_key(&self.worker_key_file)?;
-        let cache = Cache::open(self.cache)?;
         let reader = self
             .reader
             .connect(Some(SecretKey::from_bytes(&key.to_bytes())))
             .await?;
-        let outcome = run_worker(
-            &reader,
-            &cache,
-            &key,
-            self.once,
-            self.max_input_bytes,
-            self.interrupt_input_after,
-        )
+        let outcome = async {
+            let catalog = reader.fetch().await?;
+            ensure!(
+                catalog.project.workers.contains(&PublicKey::from(&key)),
+                "worker is outside the project allowlist"
+            );
+            let cached_catalog = catalog.clone();
+            let worker = tokio::task::spawn_blocking(move || {
+                Worker::prepare(&self.cache, key, &cached_catalog, self.executor)
+            })
+            .await
+            .context("join worker preparation")??;
+            run_worker(
+                &reader,
+                &catalog,
+                &Arc::new(worker),
+                self.once,
+                self.max_input_bytes,
+                self.interrupt_input_after,
+            )
+            .await
+        }
         .await;
         let shutdown = reader.transport.shutdown().await;
         outcome.and(shutdown)
@@ -125,19 +142,14 @@ impl Work {
 
 async fn run_worker(
     reader: &Reader,
-    cache: &Cache,
-    key: &SigningKey,
+    catalog: &SignedProject,
+    worker: &Arc<Worker>,
     once: bool,
     max_input_bytes: u64,
     interrupt: Option<u64>,
 ) -> Result<()> {
-    let catalog = reader.fetch().await?;
-    ensure!(
-        catalog.project.workers.contains(&PublicKey::from(key)),
-        "worker is outside the project allowlist"
-    );
     loop {
-        match run_once(reader, &catalog, cache, key, max_input_bytes, interrupt).await {
+        match run_once(reader, catalog, worker, max_input_bytes, interrupt).await {
             Ok(Some(result)) => print_json(&result)?,
             Ok(None) => {}
             Err(error) if once => return Err(error),
@@ -153,11 +165,11 @@ async fn run_worker(
 async fn run_once(
     reader: &Reader,
     catalog: &SignedProject,
-    cache: &Cache,
-    key: &SigningKey,
+    worker: &Arc<Worker>,
     max_input_bytes: u64,
     interrupt: Option<u64>,
 ) -> Result<Option<SignedResult>> {
+    worker.verify_before_claim()?;
     let claim = encode(&Request::Claim {
         project: catalog.signer,
         generation: catalog.project.generation,
@@ -176,17 +188,32 @@ async fn run_once(
         "assignment does not match the verified catalog"
     );
     let input = assignment.task.input;
+    let limit = if assignment.task.recipe.is_inference() {
+        max_input_bytes.min(MAX_SHARD_INPUT_BYTES)
+    } else {
+        max_input_bytes
+    };
     ensure!(
-        input.size <= max_input_bytes,
+        input.size <= limit,
         "task input exceeds worker's size limit"
     );
-    fetch_input(reader, cache, LeaseRef::from(&assignment), input, interrupt)
+    fetch_input(
+        reader,
+        &worker.cache,
+        LeaseRef::from(&assignment),
+        input,
+        interrupt,
+    )
+    .await
+    .with_context(|| format!("fetch input for task {}", assignment.task.id))?;
+    let task = assignment.task.id;
+    let executor = Arc::clone(worker);
+    let result = tokio::task::spawn_blocking(move || executor.execute(&assignment))
         .await
-        .with_context(|| format!("fetch input for task {}", assignment.task.id))?;
-    let result = worker::execute(&assignment, cache, key)?;
-    upload_output(reader, cache, &result)
+        .context("join worker execution")??;
+    upload_output(reader, &worker.cache, &result)
         .await
-        .with_context(|| format!("submit remote result for task {}", assignment.task.id))?;
+        .with_context(|| format!("submit remote result for task {task}"))?;
     Ok(Some(result))
 }
 

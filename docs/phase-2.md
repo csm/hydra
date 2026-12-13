@@ -1,6 +1,6 @@
 # Phase 2 inference recipe and validation
 
-The pilot uses a standalone v1 inference recipe. The Phase 1 catalog, lease, and result signature formats still apply to Phase 1 tasks. The current Hydra CLI stages and verifies the model, prepares shard plans, and scores coordinator evidence offline. Live inference will need a worker executor and coordinator support for replica assignments.
+The pilot uses a fixed v1 inference recipe. Hydra can stage the model, prepare a batch from the pinned test split, publish signed work, execute replicas, and score verified observations. The Phase 1 catalog, lease, and result formats still apply to Phase 1 tasks.
 
 ## Pinned execution
 
@@ -31,20 +31,55 @@ Stage the same model before a worker claims inference work. Staging streams the 
 
 The default plan takes twelve zero-based rows across the test split outside the eight feasibility rows. During token preflight, rows 165 and 935 exceeded the cap. The pilot uses the first eligible following row in each case, 166 and 937. Use `--rows 55,166` for a shorter run. Each shard consumes one `ShardInput` JSON object containing its `row` and `question`. Its BLAKE3 `artifact` refers to the compact UTF-8 object in field order `row`, `question`, with no trailing newline. Serialize the `ShardInput` with `serde_json::to_vec` to reproduce those bytes. Keep the GSM8K reference answers on the coordinator and use the pinned dataset to retrieve them for scoring.
 
-An inference `ShardOutput` records the input artifact reference, backend profile and binary SHA-256, stop reason, truncation flag, prompt and generated token counts, and completion text. Future signed task catalogs should bind the recipe and shard artifact. Authenticated submission must bind project, generation, logical shard, replica, lease attempt, worker identity, and output artifact before the coordinator can produce trusted observations.
+An inference `ShardOutput` records the input artifact reference, backend profile and binary SHA-256, stop reason, truncation flag, prompt and generated token counts, and completion text. The signed catalog binds the project, generation, row, input artifact, recipe version, worker order, and task order. The recipe version identifies the exact v1 configuration, which Hydra checks before accepting the catalog or executing work. The worker identity and row identify the replica through the signed ordering. The worker signs the row, generation, lease attempt, and output artifact under its enrolled Iroh key. The coordinator verifies the peer identity, the signature, the live lease, and the artifact before updating replica state.
+
+## Run a live batch
+
+Build with network support on each host. Generate the project signing key and coordinator endpoint key on the coordinator. Generate each worker key on its own host and give the coordinator the three public keys in the desired order. Each worker uses its own cache directory and keeps its private key. The coordinator needs the pinned dataset and the plan. Each worker needs the staged model and its locally approved `llama-server` executable.
+
+```sh
+cargo build --locked --release --features network
+hydra=target/release/hydra
+project_key=$("$hydra" keygen project.key)
+"$hydra" keygen endpoint.key
+"$hydra" inference publish test.jsonl plan.json coordinator project.key \
+  --workers "$worker0,$worker1,$worker2" > signed-catalog.json
+"$hydra" serve-coordinator coordinator "$project_key" endpoint.key \
+  --relay-url "$relay_url" --lookup-url "$lookup_url" --path-policy relay-only
+```
+
+`publish` checks the plan against the pinned dataset, stages the input artifacts, and initializes the coordinator with a 15-minute lease. It defaults to generation 1. Use a fresh coordinator directory and a higher `--generation` for a subsequent batch under the same project key. Keep this pilot to small batches. The full test split with a recipe descriptor on every task exceeds the catalog RPC size limit.
+
+On each worker, use the `endpoint_id` from the coordinator's startup output and the approved hash for that host. Use `metal`, `arm64-cpu`, or `x86-64-cpu` for `--backend`. GPU layers default to 99 for Metal and zero for CPU. `--threads` applies to generation and prompt evaluation and defaults to one.
+
+```sh
+"$hydra" work-remote "$project_key" "$endpoint_id" replay.json worker.key worker-cache \
+  --relay-url "$relay_url" --lookup-url "$lookup_url" --path-policy relay-only \
+  --llama-server "$llama_server" --llama-server-sha256 "$approved_sha256" \
+  --backend "$backend" --threads 2
+```
+
+The worker verifies the model's size and both digests before claiming, checks for changes before each claim, and rehashes the approved executable before launch. One Hydra worker can use an inference cache at a time. `work-remote` polls for eligible work unless `--once` is set. For a single-machine Iroh test, set `--loopback` on the coordinator and each worker, and pass the printed `loopback_addr` as `--loopback-peer` on each worker. For work without Iroh, use `hydra work coordinator "$project_key" worker.key worker-cache` with the same inference options.
+
+`hydra status coordinator "$project_key"` shows the worker, live lease, and signed result for each replica and any final shard decision. The designated worker can recover its live lease after interruption. After expiry, that worker can claim the same replica with a new attempt. Run the worker again with the same cache and key to resume. Exact result replays leave the decision and evidence unchanged.
+
+```sh
+"$hydra" inference observations coordinator "$project_key" > observations.json
+"$hydra" inference validate test.jsonl plan.json observations.json > report.json
+```
 
 ## Pilot schedule
 
 - Use the Metal Mac, Celeron NUC, and arm64 EC2 worker with one active subprocess per host. Rotate the three initial worker pairs, four shards per pair. Each worker has eight initial assignments. Run the third worker only on a disagreement or invalid initial result. This gives 24 initial executions and at most 12 tiebreaks, excluding lease retries.
 - Start the 10-minute deadline before local subprocess startup and include generation and cleanup. Terminate and reap the child by the deadline, with time reserved for a forced kill. Use a 15-minute lease for a worker with a verified cached model. The slowest measured rates imply about 6.6 minutes for a 160-token prompt and a 192-token completion, before startup. Reserve up to two hours of NUC execution budget at the deadline cap if it also receives all four eligible tiebreaks.
-- Capture queue and completion times, deadline hits, model cache verification and startup time, prompt and generated tokens, memory, transfer volume, and interrupted attempts. Record the EC2 CPU credit mode and balance if using a burstable instance. Keep a same-recipe single-worker baseline and exercise a worker interruption and an exact result replay. Count useful first completions separately from retry work.
+- Capture queue and completion times, deadline hits, model cache verification and startup time, prompt and generated tokens, memory, transfer volume, and interrupted attempts. Record the EC2 CPU credit mode and balance if using a burstable instance. Keep a same-recipe single-worker baseline and exercise a worker interruption and an exact result replay. To stop a worker during inference, signal its process group so `llama-server` receives the signal too. Count useful first completions separately from retry work.
 
 ## Validate a batch
 
-Use `hydra inference validate test.jsonl plan.json observations.json > report.json`. The observations file is an array ordered by coordinator acceptance of each finalized replica outcome. Each observation has `row`, the enrolled `worker` public key as hex, and an `outcome` object. An outcome has `status: "completed"` plus the `output` object, `status: "execution_failed"`, or `status: "prompt_too_long"` plus the observed `prompt_tokens`. Use an empty array to view the initial report. Lease and transport failures can be retried before an outcome is finalized. An exact replay of a finalized observation is idempotent. A conflicting record from the same worker on the same shard is an evidence error. This command expects a trusted coordinator export with identity, lease, and artifact checks already performed.
+The observations file lists finalized outcomes by shard, with the initial replicas followed by the tiebreak if it ran. Each observation has `row`, the enrolled `worker` public key as hex, and an `outcome` object. An outcome has `status: "completed"` plus the `output` object, `status: "execution_failed"`, or `status: "prompt_too_long"` plus the observed `prompt_tokens`. Use an empty array to view the initial report. Workers can retry lease and transfer failures before finalizing an outcome. A conflicting record from the same worker on the same shard is an evidence error. The scorer expects a trusted coordinator export.
 
 A vote requires an untruncated response ending in `eos` or `word` and a sole `FINAL:` line as the last nonempty line. The line must contain a signed or unsigned decimal with optional properly grouped thousands separators. The validator compares exact decimal strings after removing grouping, leading zeros, insignificant fractional zeros, and the sign from zero. A missing number, token limit, truncated response, out-of-bounds output, or failed execution supplies no vote. An output naming the wrong shard artifact is an evidence error.
 
-Two distinct workers with equal valid values produce consensus, even when their reasoning differs. Use a distinct third worker if the initial pair disagrees or either vote is invalid. A 2-of-3 valid match resolves the shard. Three finalized outcomes without two matching valid values leave it unresolved. The coordinator should commit at most one consensus result per project generation and logical shard and retain replica observations for audit.
+Two distinct workers with equal valid values produce consensus, even when their reasoning differs. The coordinator offers a tiebreak to the third worker if the initial pair disagrees or either vote is invalid. A 2-of-3 valid match resolves the shard. Three finalized outcomes without two matching valid values leave it unresolved. The coordinator commits at most one terminal decision per project generation and row. It retains signed replica results and their verified artifacts for audit.
 
 The report exposes initial matches over rows with two initial outcomes and lists the status and votes for every planned row. It scores each valid vote and each consensus against the GSM8K reference independently. `accuracy.correct_consensus / accuracy.assigned_rows` is the overall exact-match rate for the assigned sample. Dividing by the number of consensus rows instead gives accuracy among resolved rows. Keep the assigned denominator and unresolved count visible. This pilot measures execution and policy behavior with a small sample. Production accuracy and quorum selection require a larger evaluation.

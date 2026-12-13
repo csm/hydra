@@ -1,4 +1,4 @@
-//! Standalone Phase 2 inference contract for staging and offline validation.
+//! Phase 2 inference contract for staging, signed work, and validation.
 //! Call `validate` on untrusted values before using them. Byte limits are separate
 //! from the tokenizer-dependent prompt limit, which the executor must enforce.
 

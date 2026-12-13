@@ -1,21 +1,32 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use hydra_artifacts::Cache;
 use hydra_protocol::inference::{
-    BackendProfile, GSM8K_ROWS, GSM8K_SHA256, InferenceRecipe, MAX_PROMPT_TOKENS, ShardInput,
-    ShardOutput, StopReason,
+    BackendProfile, GSM8K_ROWS, GSM8K_SHA256, InferenceRecipe, MAX_PROMPT_TOKENS,
+    MAX_QUESTION_BYTES, MAX_TEXT_BYTES, ShardInput, ShardOutput, StopReason,
 };
-use hydra_protocol::{ArtifactRef, Digest, PublicKey, Sha256};
+use hydra_protocol::{
+    ArtifactRef, Digest, Project, PublicKey, Recipe, Sha256, SignedProject, Task,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256 as Sha256Hasher};
+
+use crate::coordinator::Coordinator;
+
+pub(crate) mod executor;
 
 // Twelve rows spread across the test split, outside the feasibility sample.
 const PILOT_ROWS: [u32; 12] = [55, 166, 275, 385, 495, 605, 715, 825, 937, 1045, 1155, 1265];
 const DATASET_BYTES: u64 = 749_738;
+pub(crate) const LEASE_SECONDS: NonZeroU32 = NonZeroU32::new(900).unwrap();
+// JSON can use six bytes to escape one byte of text. Allow room for metadata.
+pub(crate) const MAX_SHARD_INPUT_BYTES: u64 = (6 * MAX_QUESTION_BYTES + 256) as u64;
+pub(crate) const MAX_OUTCOME_BYTES: u64 = (6 * MAX_TEXT_BYTES + 1024) as u64;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
@@ -31,7 +42,24 @@ pub(crate) enum Command {
         #[arg(long, value_delimiter = ',')]
         rows: Vec<u32>,
     },
-    /// Score a batch from trusted coordinator observations in arrival order.
+    /// Stage shard inputs and initialize a coordinator with a signed inference catalog.
+    Publish {
+        dataset: PathBuf,
+        plan: PathBuf,
+        coordinator: PathBuf,
+        project_key_file: PathBuf,
+        /// Three distinct enrolled worker keys in scheduling order.
+        #[arg(long, required = true, value_delimiter = ',')]
+        workers: Vec<PublicKey>,
+        #[arg(long, default_value_t = 1)]
+        generation: u64,
+    },
+    /// Export verified observations from a live or stopped inference coordinator.
+    Observations {
+        coordinator: PathBuf,
+        project_key: PublicKey,
+    },
+    /// Score a batch from trusted coordinator observations in replica order.
     Validate {
         dataset: PathBuf,
         plan: PathBuf,
@@ -67,6 +95,47 @@ impl Command {
                 };
                 crate::print_json(&BatchPlan::new(read_json(&recipe)?, &dataset, rows)?)
             }
+            Self::Publish {
+                dataset,
+                plan,
+                coordinator,
+                project_key_file,
+                workers,
+                generation,
+            } => {
+                let dataset = load_dataset(&dataset)?;
+                let plan: BatchPlan = read_json(&plan)?;
+                plan.verify(&dataset)?;
+                let key = crate::read_key(&project_key_file)?;
+                let tasks = plan.shards.iter().map(|shard| Task {
+                    id: u64::from(shard.input.row),
+                    input: shard.artifact,
+                    recipe: Recipe::Gsm8k(Box::new(plan.recipe.clone())),
+                });
+                let catalog = SignedProject::sign(
+                    Project {
+                        generation,
+                        workers,
+                        tasks: tasks.collect(),
+                    },
+                    &key,
+                )?;
+                let cache = Cache::open(coordinator.join("artifacts"))?;
+                for shard in plan.shards {
+                    cache.import(shard.artifact, serde_json::to_vec(&shard.input)?.as_slice())?;
+                }
+                Coordinator::initialize(
+                    &coordinator,
+                    (&key).into(),
+                    catalog.clone(),
+                    LEASE_SECONDS,
+                )?;
+                crate::print_json(&catalog)
+            }
+            Self::Observations {
+                coordinator,
+                project_key,
+            } => crate::print_json(&Coordinator::open(&coordinator, project_key)?.observations()?),
             Self::Validate {
                 dataset,
                 plan,
@@ -156,22 +225,109 @@ impl BatchPlan {
         }
         Ok(Self { recipe, shards })
     }
+
+    fn verify(&self, dataset: &[DatasetRow]) -> Result<()> {
+        let selected: Vec<_> = self.shards.iter().map(|shard| shard.input.row).collect();
+        let expected = Self::new(self.recipe.clone(), dataset, &selected)?;
+        ensure!(
+            expected.shards == self.shards,
+            "plan shards do not match the pinned dataset"
+        );
+        Ok(())
+    }
 }
 
-#[derive(PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Observation {
+pub(crate) fn decode_shard(task: &Task, bytes: &[u8]) -> Result<ShardInput> {
+    ensure!(
+        bytes.len() as u64 <= MAX_SHARD_INPUT_BYTES,
+        "inference input exceeds size limit"
+    );
+    let input: ShardInput =
+        serde_json::from_slice(bytes).context("decode inference shard input")?;
+    input.validate()?;
+    ensure!(
+        u64::from(input.row) == task.id,
+        "inference input row differs from the catalog task ID"
+    );
+    Ok(input)
+}
+
+pub(crate) fn decode_outcome(
     row: u32,
+    input: ArtifactRef,
     worker: PublicKey,
-    outcome: Outcome,
+    bytes: &[u8],
+) -> Result<Observation> {
+    ensure!(
+        bytes.len() as u64 <= MAX_OUTCOME_BYTES,
+        "inference output exceeds size limit"
+    );
+    let outcome: Outcome = serde_json::from_slice(bytes).context("decode inference outcome")?;
+    outcome.verify_input(input)?;
+    Ok(Observation {
+        row,
+        worker,
+        outcome,
+    })
 }
 
-#[derive(PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Observation {
+    pub row: u32,
+    pub worker: PublicKey,
+    pub outcome: Outcome,
+}
+
+impl Observation {
+    pub(crate) fn value(&self) -> Option<String> {
+        self.outcome.vote().1
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum Outcome {
+pub(crate) enum Outcome {
     Completed { output: ShardOutput },
     ExecutionFailed,
     PromptTooLong { prompt_tokens: u32 },
+}
+
+impl Outcome {
+    fn verify_input(&self, input: ArtifactRef) -> Result<()> {
+        match self {
+            Self::Completed { output } => ensure!(
+                output.input == input,
+                "output references a different shard artifact"
+            ),
+            Self::PromptTooLong { prompt_tokens } => ensure!(
+                *prompt_tokens > MAX_PROMPT_TOKENS,
+                "invalid prompt_too_long evidence"
+            ),
+            Self::ExecutionFailed => {}
+        }
+        Ok(())
+    }
+
+    fn vote(&self) -> (VoteStatus, Option<String>) {
+        match self {
+            Self::ExecutionFailed => (VoteStatus::ExecutionFailed, None),
+            Self::PromptTooLong { .. } => (VoteStatus::PromptTooLong, None),
+            Self::Completed { output } if output.validate().is_err() => {
+                (VoteStatus::InvalidOutput, None)
+            }
+            Self::Completed { output }
+                if output.truncated
+                    || !matches!(output.stop, StopReason::Eos | StopReason::Word) =>
+            {
+                (VoteStatus::UncleanStop, None)
+            }
+            Self::Completed { output } => match extract_answer(&output.text) {
+                Some(answer) => (VoteStatus::Valid, Some(answer)),
+                None => (VoteStatus::MalformedAnswer, None),
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -203,50 +359,30 @@ impl Vote {
         artifact: ArtifactRef,
         reference: &str,
     ) -> Result<Self> {
+        observation.outcome.verify_input(artifact)?;
+        let (status, answer) = observation.outcome.vote();
         let mut vote = Self {
             worker: observation.worker,
             backend: None,
             binary_sha256: None,
             prompt_tokens: None,
             generated_tokens: None,
-            status: VoteStatus::ExecutionFailed,
-            answer: None,
-            correct: None,
+            status,
+            correct: answer.as_ref().map(|answer| answer == reference),
+            answer,
         };
-        vote.status = match observation.outcome {
-            Outcome::ExecutionFailed => VoteStatus::ExecutionFailed,
+        match observation.outcome {
+            Outcome::ExecutionFailed => {}
             Outcome::PromptTooLong { prompt_tokens } => {
-                ensure!(
-                    prompt_tokens > MAX_PROMPT_TOKENS,
-                    "invalid prompt_too_long evidence"
-                );
                 vote.prompt_tokens = Some(prompt_tokens);
-                VoteStatus::PromptTooLong
             }
             Outcome::Completed { output } => {
-                ensure!(
-                    output.input == artifact,
-                    "output references a different shard artifact"
-                );
                 vote.backend = Some(output.backend);
                 vote.binary_sha256 = Some(output.binary_sha256);
                 vote.prompt_tokens = Some(output.prompt_tokens);
                 vote.generated_tokens = Some(output.generated_tokens);
-                if output.validate().is_err() {
-                    VoteStatus::InvalidOutput
-                } else if output.truncated
-                    || !matches!(output.stop, StopReason::Eos | StopReason::Word)
-                {
-                    VoteStatus::UncleanStop
-                } else if let Some(answer) = extract_answer(&output.text) {
-                    vote.correct = Some(answer == reference);
-                    vote.answer = Some(answer);
-                    VoteStatus::Valid
-                } else {
-                    VoteStatus::MalformedAnswer
-                }
             }
-        };
+        }
         Ok(vote)
     }
 }
@@ -258,6 +394,34 @@ enum RowStatus {
     NeedsTiebreak,
     Consensus,
     Unresolved,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Decision {
+    AwaitingInitialReplicas,
+    NeedsTiebreak,
+    Consensus(String),
+    Unresolved,
+}
+
+pub(crate) fn decide(values: &[Option<&str>]) -> Result<Decision> {
+    let matches = |a: Option<&str>, b| a.is_some() && a == b;
+    Ok(match values {
+        [] | [_] => Decision::AwaitingInitialReplicas,
+        [Some(a), Some(b)] if a == b => Decision::Consensus((*a).to_owned()),
+        [_, _] => Decision::NeedsTiebreak,
+        [a, b, c] => {
+            ensure!(!matches(*a, *b), "tiebreak after initial consensus");
+            match c {
+                Some(value) if matches(*c, *a) || matches(*c, *b) => {
+                    Decision::Consensus((*value).to_owned())
+                }
+                _ => Decision::Unresolved,
+            }
+        }
+        _ => anyhow::bail!("more than three replica outcomes"),
+    })
 }
 
 #[derive(Serialize)]
@@ -273,22 +437,16 @@ struct RowReport {
 
 impl RowReport {
     fn new(row: u32, reference: String, votes: Vec<Vote>) -> Result<Self> {
-        let agrees = |a: &Vote, b: &Vote| a.answer.is_some() && a.answer == b.answer;
-        let initial_agreement = (votes.len() >= 2).then(|| agrees(&votes[0], &votes[1]));
-        let (status, answer) = match initial_agreement {
-            None => (RowStatus::AwaitingInitialReplicas, None),
-            Some(true) => {
-                ensure!(
-                    votes.len() == 2,
-                    "row {row} has a tiebreak after initial consensus"
-                );
-                (RowStatus::Consensus, votes[0].answer.clone())
-            }
-            Some(false) if votes.len() == 2 => (RowStatus::NeedsTiebreak, None),
-            Some(false) => match votes[..2].iter().find(|vote| agrees(vote, &votes[2])) {
-                Some(vote) => (RowStatus::Consensus, vote.answer.clone()),
-                None => (RowStatus::Unresolved, None),
-            },
+        let values: Vec<_> = votes.iter().map(|vote| vote.answer.as_deref()).collect();
+        let initial_agreement =
+            (values.len() >= 2).then(|| values[0].is_some() && values[0] == values[1]);
+        let (status, answer) = match decide(&values)
+            .with_context(|| format!("invalid replica sequence for row {row}"))?
+        {
+            Decision::AwaitingInitialReplicas => (RowStatus::AwaitingInitialReplicas, None),
+            Decision::Consensus(value) => (RowStatus::Consensus, Some(value)),
+            Decision::NeedsTiebreak => (RowStatus::NeedsTiebreak, None),
+            Decision::Unresolved => (RowStatus::Unresolved, None),
         };
         let correct = answer.as_ref().map(|answer| *answer == reference);
         Ok(Self {
@@ -334,11 +492,7 @@ fn report(
     observations: Vec<Observation>,
 ) -> Result<BatchReport> {
     let selected: Vec<_> = plan.shards.iter().map(|shard| shard.input.row).collect();
-    let expected = BatchPlan::new(plan.recipe, dataset, &selected)?;
-    ensure!(
-        expected.shards == plan.shards,
-        "plan shards do not match the pinned dataset"
-    );
+    plan.verify(dataset)?;
 
     let mut by_row: BTreeMap<_, Vec<Observation>> =
         selected.iter().map(|&row| (row, Vec::new())).collect();
@@ -371,7 +525,7 @@ fn report(
         ..Accuracy::default()
     };
     let mut rows = Vec::new();
-    for shard in &expected.shards {
+    for shard in &plan.shards {
         let row = shard.input.row;
         let reference = dataset[row as usize]
             .answer
@@ -399,7 +553,7 @@ fn report(
         rows.push(result);
     }
     Ok(BatchReport {
-        recipe: expected.recipe,
+        recipe: plan.recipe,
         agreement,
         accuracy,
         rows,

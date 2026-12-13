@@ -157,29 +157,38 @@ mod tests {
         use futures_lite::StreamExt;
         use hydra_protocol::{Project, SigningKey};
         use iroh::{
-            Endpoint, RelayMode, address_lookup::memory::MemoryLookup, endpoint::presets,
-            protocol::Router,
+            Endpoint, EndpointAddr, RelayMode, address_lookup::memory::MemoryLookup,
+            endpoint::presets, protocol::Router,
         };
         use iroh_gossip::Event;
+        use std::net::{Ipv4Addr, SocketAddr};
         use std::time::Duration;
         use tokio::time::timeout;
 
         timeout(Duration::from_secs(15), async {
             let lookup = MemoryLookup::new();
+            let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
             let a = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr(loopback)
+                .unwrap()
                 .bind()
                 .await
                 .unwrap();
             let b = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr(loopback)
+                .unwrap()
                 .bind()
                 .await
                 .unwrap();
             a.address_lookup().unwrap().add(lookup.clone());
             b.address_lookup().unwrap().add(lookup.clone());
-            lookup.set_endpoint_info(a.addr());
-            lookup.set_endpoint_info(b.addr());
+            // Seed lookup from the loopback sockets available immediately after bind.
+            lookup.set_endpoint_info(EndpointAddr::new(a.id()).with_ip_addr(a.bound_sockets()[0]));
+            lookup.set_endpoint_info(EndpointAddr::new(b.id()).with_ip_addr(b.bound_sockets()[0]));
             let ga = Gossip::builder().spawn(a.clone());
             let gb = Gossip::builder().spawn(b.clone());
             let ra = Router::builder(a.clone())

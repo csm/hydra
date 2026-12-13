@@ -1,0 +1,145 @@
+use anyhow::{Context, Result, ensure};
+use hydra_protocol::{PublicKey, SignedResult};
+use serde::{Deserialize, Serialize};
+
+use super::Lease;
+use crate::inference::{Decision, decide};
+
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct ReplicaSet {
+    slots: [Replica; 3],
+    decision: Option<Decision>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct Replica {
+    pub lease: Option<Lease>,
+    pub accepted: Option<FinalizedReplica>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct FinalizedReplica {
+    pub evidence: SignedResult,
+    pub answer: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ShardStatus {
+    replicas: [ReplicaStatus; 3],
+    decision: Option<Decision>,
+}
+
+#[derive(Serialize)]
+struct ReplicaStatus {
+    worker: PublicKey,
+    lease: Option<Lease>,
+    accepted: Option<SignedResult>,
+}
+
+/// Both the worker order and the task order appear in the signed catalog.
+pub(super) fn rotating_workers(workers: &[PublicKey], task_index: usize) -> [PublicKey; 3] {
+    std::array::from_fn(|slot| workers[(task_index + slot) % 3])
+}
+
+impl ReplicaSet {
+    #[cfg(test)]
+    pub fn decision(&self) -> Option<&Decision> {
+        self.decision.as_ref()
+    }
+
+    pub fn slot(&self, index: usize) -> &Replica {
+        &self.slots[index]
+    }
+
+    pub fn available(&self, index: usize, now: u64) -> bool {
+        let slot = self.slot(index);
+        self.eligible(index)
+            && slot.accepted.is_none()
+            && slot.lease.is_none_or(|lease| lease.expires_at_ms <= now)
+    }
+
+    pub fn eligible(&self, index: usize) -> bool {
+        self.decision.is_none()
+            && (index < 2 || self.slots[..2].iter().all(|slot| slot.accepted.is_some()))
+    }
+
+    pub fn lease(&mut self, index: usize, lease: Lease) {
+        self.slots[index].lease = Some(lease);
+    }
+
+    pub fn finalize(
+        &mut self,
+        index: usize,
+        evidence: SignedResult,
+        answer: Option<String>,
+    ) -> Result<()> {
+        ensure!(
+            self.eligible(index),
+            "replica is not eligible for submission"
+        );
+        let slot = &mut self.slots[index];
+        ensure!(slot.accepted.is_none(), "replica already finalized");
+        slot.lease = None;
+        slot.accepted = Some(FinalizedReplica { evidence, answer });
+        let decision = self.evaluate()?;
+        if matches!(decision, Decision::Consensus(_) | Decision::Unresolved) {
+            self.decision = Some(decision);
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self) -> Result<Decision> {
+        let values = self
+            .finalized()
+            .map(|(_, replica)| replica.answer.as_deref())
+            .collect::<Vec<_>>();
+        decide(&values)
+    }
+
+    pub fn finalized(&self) -> impl Iterator<Item = (usize, &FinalizedReplica)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| slot.accepted.as_ref().map(|accepted| (index, accepted)))
+    }
+
+    pub fn verify_decision(&self) -> Result<()> {
+        let decision = self.evaluate()?;
+        let terminal =
+            matches!(decision, Decision::Consensus(_) | Decision::Unresolved).then_some(&decision);
+        ensure!(
+            terminal == self.decision.as_ref(),
+            "stored shard decision disagrees with votes"
+        );
+        ensure!(
+            self.slots[2].accepted.is_none()
+                || self.slots[..2].iter().all(|slot| slot.accepted.is_some()),
+            "tiebreak finalized before both initial replicas"
+        );
+        Ok(())
+    }
+
+    pub fn worker_slot(workers: [PublicKey; 3], worker: PublicKey) -> Result<usize> {
+        workers
+            .iter()
+            .position(|&candidate| candidate == worker)
+            .context("worker has no replica slot")
+    }
+
+    pub fn status(&self, workers: [PublicKey; 3], now: u64) -> ShardStatus {
+        ShardStatus {
+            replicas: std::array::from_fn(|index| {
+                let slot = self.slot(index);
+                ReplicaStatus {
+                    worker: workers[index],
+                    lease: slot.lease.filter(|lease| now < lease.expires_at_ms),
+                    accepted: slot
+                        .accepted
+                        .as_ref()
+                        .map(|accepted| accepted.evidence.clone()),
+                }
+            }),
+            decision: self.decision.clone(),
+        }
+    }
+}

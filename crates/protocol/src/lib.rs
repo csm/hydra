@@ -4,7 +4,9 @@
 //! `hydra/result`, followed by a NUL byte, a big-endian u16 version, then
 //! fields in declaration order. Integers are big-endian u64, keys and digests
 //! are raw 32 bytes, and vectors begin with a big-endian u64 count. A task's
-//! recipe is one byte (1 = BLAKE3, 2 = Copy). An artifact is digest then size. The
+//! recipe starts with a discriminator (1 = BLAKE3, 2 = Copy, 3 = GSM8K).
+//! GSM8K adds a big-endian u16 identifying the exact fixed inference recipe
+//! validated for that version. An artifact is digest then size. The
 //! signer and signature are not part of the signed payload; the verification
 //! key itself binds the signer. Vector order is significant.
 
@@ -83,6 +85,8 @@ pub enum Recipe {
     Blake3,
     /// Produce the verified input bytes unchanged.
     Copy,
+    /// Execute the exact fixed inference recipe on a single GSM8K row.
+    Gsm8k(Box<inference::InferenceRecipe>),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,9 +160,31 @@ impl Project {
             }
         }
         let mut tasks = BTreeSet::new();
+        let has_inference = self.tasks.iter().any(|task| task.recipe.is_inference());
+        if has_inference && self.generation == 0 {
+            return Err(ProtocolError::InvalidCatalog(
+                "inference generation must be positive",
+            ));
+        }
+        if has_inference
+            && (self.workers.len() != 3
+                || self.tasks.iter().any(|task| !task.recipe.is_inference()))
+        {
+            return Err(ProtocolError::InvalidCatalog(
+                "GSM8K catalogs require three workers and only inference tasks",
+            ));
+        }
         for task in &self.tasks {
             if !tasks.insert(task.id) {
                 return Err(ProtocolError::InvalidCatalog("duplicate task id"));
+            }
+            if let Recipe::Gsm8k(recipe) = &task.recipe {
+                if task.id >= u64::from(inference::GSM8K_ROWS) {
+                    return Err(ProtocolError::InvalidCatalog("unknown GSM8K row"));
+                }
+                recipe
+                    .validate()
+                    .map_err(|_| ProtocolError::InvalidCatalog("invalid GSM8K inference recipe"))?;
             }
         }
         Ok(())
@@ -175,12 +201,21 @@ impl Project {
         for task in &self.tasks {
             u64_bytes(&mut out, task.id);
             artifact(&mut out, task.input);
-            out.push(match task.recipe {
-                Recipe::Blake3 => 1,
-                Recipe::Copy => 2,
-            });
+            match &task.recipe {
+                Recipe::Blake3 => out.push(1),
+                Recipe::Copy => out.push(2),
+                Recipe::Gsm8k(recipe) => {
+                    out.push(3);
+                    out.extend_from_slice(&recipe.version.to_be_bytes());
+                }
+            }
         }
         out
+    }
+}
+impl Recipe {
+    pub fn is_inference(&self) -> bool {
+        matches!(self, Self::Gsm8k(_))
     }
 }
 impl TaskResult {
@@ -326,6 +361,39 @@ mod tests {
         let mut tampered = signed;
         tampered.project.tasks[0].recipe = Recipe::Blake3;
         assert!(tampered.verify((&signer).into()).is_err());
+    }
+
+    #[test]
+    fn inference_catalog_binds_pinned_configuration_and_replica_order() {
+        let signer = key(1);
+        let pin = (&signer).into();
+        let mut project = project();
+        project
+            .workers
+            .extend([3, 4].map(|id| PublicKey::from(&key(id))));
+        project.tasks[0].recipe = Recipe::Gsm8k(Box::new(inference::InferenceRecipe::v1()));
+        let mut next = project.tasks[0].clone();
+        next.id += 1;
+        project.tasks.push(next);
+        assert!(project.signing_bytes().ends_with(&[3, 0, 1]));
+
+        let signed = SignedProject::sign(project, &signer).unwrap();
+        signed.verify(pin).unwrap();
+        let mut tampered = signed.clone();
+        tampered.project.workers.swap(0, 1);
+        assert!(tampered.verify(pin).is_err());
+        let mut tampered = signed.clone();
+        tampered.project.tasks.swap(0, 1);
+        assert!(tampered.verify(pin).is_err());
+        let mut tampered = signed.clone();
+        let Recipe::Gsm8k(recipe) = &mut tampered.project.tasks[0].recipe else {
+            panic!("expected inference recipe");
+        };
+        recipe.seed += 1;
+        assert!(tampered.verify(pin).is_err());
+        let mut mixed = signed.project;
+        mixed.tasks[0].recipe = Recipe::Blake3;
+        assert!(SignedProject::sign(mixed, &signer).is_err());
     }
     #[test]
     fn rejects_noncanonical_signature_and_unknown_fields() {
