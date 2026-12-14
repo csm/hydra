@@ -12,7 +12,14 @@ During signed promotion, standby recovery verification rejects same-sized corrup
 
 The GitHub Actions workflow runs the complete locked workspace suite with all features on Ubuntu 24.04 and Rust 1.97.1. [Loopback fault matrix](https://github.com/csm/hydra/actions/workflows/loopback-faults.yml)
 
-On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), the Hydra 0.1.0 workspace with Iroh 1.5.0 passed `cargo test --workspace --all-features --locked --offline` (91 tests) and `cargo fmt --all --check`. `actionlint` 1.7.7 passed on the workflow.
+On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), the Hydra 0.1.0 workspace with Iroh 1.5.0 passed these checks:
+
+- `cargo test --workspace --all-features --locked --offline` (91 tests)
+- `cargo test -p hydra --no-default-features --locked --offline` (17 tests)
+- `cargo fmt --all --check`
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+- `cargo check -p hydra --release --features network --locked --offline`
+- `actionlint` 1.7.7 on the workflow
 
 ## Phase 3 sign-off review · December 13, 2026
 
