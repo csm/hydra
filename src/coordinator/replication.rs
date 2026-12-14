@@ -465,9 +465,20 @@ mod network {
             for result in state.new_evidence(&head.state) {
                 head.state.submission(result, now)?;
             }
+            #[cfg(debug_assertions)]
+            let pause_result_commit =
+                standby.is_loopback() && state.new_evidence(&head.state).next().is_some();
+            #[cfg(debug_assertions)]
+            if pause_result_commit {
+                process_loss_gate("before")?;
+            }
             // A failed call may have committed. The next locked operation first
             // reconciles against the standby rather than deriving another mutation.
             standby.commit(head.revision, head.digest, &candidate)?;
+            #[cfg(debug_assertions)]
+            if pause_result_commit {
+                process_loss_gate("after")?;
+            }
             Head::publish_staged(&self.root, staged)
         }
 
@@ -609,6 +620,24 @@ mod network {
         }
     }
 
+    // Opt-in only in debug builds: integration tests kill this process after
+    // observing the marker. A deadline prevents an abandoned test from hanging.
+    #[cfg(debug_assertions)]
+    fn process_loss_gate(window: &str) -> Result<()> {
+        let Ok(spec) = std::env::var("HYDRA_TEST_RESULT_COMMIT_GATE") else {
+            return Ok(());
+        };
+        let Some((selected, directory)) = spec.split_once(':') else {
+            anyhow::bail!("invalid test commit gate");
+        };
+        if selected == window {
+            std::fs::write(std::path::Path::new(directory).join(window), b"ready")?;
+            std::thread::sleep(std::time::Duration::from_secs(40));
+            anyhow::bail!("test commit gate timed out");
+        }
+        Ok(())
+    }
+
     fn new_outputs(old: &State, new: &State) -> Vec<ArtifactRef> {
         let mut known: BTreeSet<_> = old.outputs().map(|artifact| artifact.digest).collect();
         new.outputs()
@@ -690,3 +719,6 @@ mod network {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

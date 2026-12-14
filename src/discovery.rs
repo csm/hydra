@@ -263,6 +263,8 @@ pub(crate) async fn serve_coordinator(
             authority.project,
             authority.generation,
             authority.epoch,
+            #[cfg(debug_assertions)]
+            loopback,
         ));
     } else if let Some(authority) = authority {
         eprintln!(

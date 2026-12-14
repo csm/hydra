@@ -1,8 +1,27 @@
 # Hydra handoff
 
-Updated December 13, 2026.
+Updated December 14, 2026.
 
 **Phase 3 sign-off is pending.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Phase 3 design](phase-3.md) · [Experiment history](handoff-history.md)
+
+## Phase 3 loopback fault gates · December 14, 2026
+
+Two loopback CLI tests kill the active process at controlled points in a result commit. Before standby publication, the worker receives no success reply and keeps its signed result in the outbox. Promotion retires the lease and the worker completes a higher attempt. After durable standby publication, the worker again receives no success reply. The promoted coordinator accepts the exact signed replay, clears the worker outbox, and preserves the promoted head byte for byte. The fault hook requires explicit opt-in in a debug loopback run. [Process-loss tests](../tests/replication_process_loss.rs)
+
+Both active heads were at revision 2 when the processes were killed. The standby held revision 2 in the first test and revision 3 in the second. Promotion advanced each standby by one revision. The exact replay preserved revision 4 and the 65-byte output with BLAKE3 `23425938e5e4d1339597174acac1e9f65e09c8f8e24209bdff84ba6164572611`.
+
+During signed promotion, standby recovery verification rejects same-sized corrupt bytes at the model address in a valid signed inference catalog. The rejection preserves the durable head and authority. The test uses a sparse file to exercise the fixed v1 model pin without a download. The separate-host pilot below covers recovery with the real model. [Pinned-model test](../src/coordinator/replication/tests.rs)
+
+On GitHub Actions, Ubuntu 24.04.5 x86-64 passed all 91 tests with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0 at `befb7f4`. The workflow uses checkout v7.0.1 for SHA-256 repository support after the initial v4 checkout failed. [Passing loopback fault matrix](https://github.com/csm/hydra/actions/runs/49272220719)
+
+On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), the Hydra 0.1.0 workspace with Iroh 1.5.0 passed these checks:
+
+- `cargo test --workspace --all-features --locked --offline` (91 tests)
+- `cargo test -p hydra --no-default-features --locked --offline` (17 tests)
+- `cargo fmt --all --check`
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+- `cargo check -p hydra --release --features network --locked --offline`
+- `actionlint` 1.7.7 on the workflow
 
 ## Phase 3 sign-off review · December 13, 2026
 
@@ -12,14 +31,14 @@ Promotion retired one outstanding lease, attempt 2, and the promoted coordinator
 
 | Fault gate | Reviewed evidence |
 | --- | --- |
-| Active loss before standby commit | The loopback test blocks the standby artifact, sees no success reply, then promotes and reissues with a higher attempt. The separate-host pilot kills the active after interrupting the worker's input transfer and before a result submission begins. A process kill during the commit window remains untested. [Promotion integration test](../tests/replication.rs#L459) |
-| Active loss after commit before reply | The loopback test restores the saved pre-reply outbox after a successful commit. The promoted service accepts the exact signature, clears the outbox, and leaves the head bytes unchanged. A process kill between standby publication and the worker reply remains untested. [Replay integration test](../tests/replication.rs#L364) |
-| Standby write failure | The rejected artifact leaves both heads at the preceding revision and the worker with a pending result. The retry publishes matching heads and verified bytes. A separately restored stale active head tests reconciliation against the standby. [Standby integration test](../tests/replication.rs#L84) |
-| Former active returns | The live former active cannot acknowledge work after promotion. When the promoted service stops, the worker retains its higher epoch and pending result on a failed reconnect to the former active's socket. The promoted service retires an uncommitted old result and accepts a higher attempt in the other test. [Fencing and reconnection](../tests/replication.rs#L642) · [Worker epoch check](../tests/replication.rs#L411) |
-| Cold or damaged recovery data | Corrupt accepted bytes block promotion. A worker resumes interrupted input and rejects corrupt retained data in separate loopback tests. The two-host pilot covers cold pinned-model retrieval by the worker. A targeted standby-side pinned-model corruption check remains open. [Promotion verification](../tests/replication.rs#L627) · [Input transfer tests](../tests/remote_execution.rs#L300) |
+| Active loss before standby commit | The December 13 loopback test blocked the standby artifact, observed no success reply, then promoted and reissued with a higher attempt. The separate-host pilot killed the active after interrupting the worker's input transfer and before a result submission began. [Promotion integration test](../tests/replication.rs#L386) |
+| Active loss after commit before reply | The December 13 loopback test restored the saved pre-reply outbox after a successful commit. The promoted service accepted the exact signature, cleared the outbox, and left the head bytes unchanged. [Replay integration test](../tests/replication.rs#L297) |
+| Standby write failure | The rejected artifact leaves both heads at the preceding revision and the worker with a pending result. The retry publishes matching heads and verified bytes. A separately restored stale active head tests reconciliation against the standby. [Standby integration test](../tests/replication.rs#L11) |
+| Former active returns | The live former active cannot acknowledge work after promotion. When the promoted service stops, the worker retains its higher epoch and pending result on a failed reconnect to the former active's socket. The promoted service retires an uncommitted old result and accepts a higher attempt in the other test. [Fencing and reconnection](../tests/replication.rs#L576) · [Worker epoch check](../tests/replication.rs#L338) |
+| Cold or damaged recovery data | Corrupt accepted bytes block promotion. A worker resumes interrupted input and rejects corrupt retained data in separate loopback tests. The two-host pilot covers cold pinned-model retrieval by the worker. [Promotion verification](../tests/replication.rs#L554) · [Input transfer tests](../tests/remote_execution.rs#L300) |
 | Worker disappears with an initial or tiebreak lease | The four-worker test uses synthetic lease expiry for both cases, rejects late submissions, preserves distinct voters, and verifies replay after restart. [Elastic replica test](../src/coordinator.rs#L1339) |
 
-On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), Hydra 0.1.0 with Iroh 1.5.0 at `05f4cf2` passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (88 tests), `cargo test -p hydra --no-default-features --locked --offline` (16 tests), and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`. The checkout has no tracked CI workflow, and GitHub returned no push workflow runs or commit statuses for `05f4cf2`. Recommend holding owner sign-off until the loopback fault matrix runs in CI and the remaining commit-window and standby-model checks have evidence. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
+On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), Hydra 0.1.0 with Iroh 1.5.0 at `05f4cf2` passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (88 tests), `cargo test -p hydra --no-default-features --locked --offline` (16 tests), and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`. At the time of this review the checkout lacked a tracked workflow, and GitHub returned no push workflow runs or commit statuses for `05f4cf2`. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
 
 ## Phase 3 replacement standby and replication measurements · December 13, 2026
 
@@ -94,7 +113,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Phase 3 (Resilience).** Add deterministic commit-window process-loss tests and a standby-side pinned-model corruption check, then run the loopback fault matrix in CI. For the next measured pilot, capture fault, claim, and commit timestamps on a common clock and count duplicate submissions, lease expiry, and promotion retirements. [Sign-off review](#phase-3-sign-off-review--december-13-2026)
+1. **Phase 3 (Resilience).** Review the loopback CI result for owner sign-off. For the next measured pilot, record fault, claim, and commit timestamps on a common clock and count duplicate submissions, lease expiries, and promotion retirements. [Fault gates](phase-3.md#implementation-and-fault-gates)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026
