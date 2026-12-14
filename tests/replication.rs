@@ -467,12 +467,19 @@ fn promoted_standby_fences_old_active_and_recovers_work() {
     let pin = project.trim();
     let earlier_data = b"already committed";
     let pending_data = b"interrupted before standby commit";
+    let replacement_data = b"work after restoring redundancy";
     fs::write(root.join("earlier"), earlier_data).unwrap();
     fs::write(root.join("pending"), pending_data).unwrap();
+    fs::write(root.join("replacement-input"), replacement_data).unwrap();
     let earlier_input: ArtifactRef =
         serde_json::from_str(&ok(root, &["cache-add", "active/artifacts", "earlier"])).unwrap();
     let pending_input: ArtifactRef =
         serde_json::from_str(&ok(root, &["cache-add", "active/artifacts", "pending"])).unwrap();
+    let replacement_input: ArtifactRef = serde_json::from_str(&ok(
+        root,
+        &["cache-add", "active/artifacts", "replacement-input"],
+    ))
+    .unwrap();
     let catalog = Project {
         generation: 5,
         workers: vec![worker.trim().parse().unwrap()],
@@ -485,6 +492,16 @@ fn promoted_standby_fences_old_active_and_recovers_work() {
             Task {
                 id: 42,
                 input: pending_input,
+                recipe: Recipe::Blake3,
+            },
+            Task {
+                id: 43,
+                input: replacement_input,
+                recipe: Recipe::Blake3,
+            },
+            Task {
+                id: 44,
+                input: replacement_input,
                 recipe: Recipe::Blake3,
             },
         ],
@@ -715,4 +732,340 @@ fn promoted_standby_fences_old_active_and_recovers_work() {
         serde_json::from_slice::<Value>(&fs::read(&head_path).unwrap()).unwrap(),
         committed
     );
+
+    // An uncommitted submission leaves a live lease on the promoted host.
+    // Replacement must preserve it and the attempt high-water mark.
+    let (single_copy, identity) = serve(
+        root,
+        "replacement-single-copy",
+        &[
+            "serve-coordinator",
+            "standby",
+            pin,
+            "standby.key",
+            "--loopback",
+        ],
+    );
+    let single_addr = identity["loopback_addr"].as_str().unwrap();
+    let output = format!("{}\n", Digest(*blake3::hash(replacement_data).as_bytes()));
+    let output_digest = Digest(*blake3::hash(output.as_bytes()).as_bytes());
+    let blocked = root
+        .join("standby/artifacts")
+        .join(output_digest.to_string());
+    fs::create_dir(&blocked).unwrap();
+    let work = [
+        "work-remote",
+        pin,
+        standby_key.trim(),
+        "replay.json",
+        "worker.key",
+        "worker-cache",
+        "--once",
+        "--loopback",
+        "--loopback-peer",
+        single_addr,
+    ];
+    let (success, _, error) = run(root, &work);
+    assert!(!success, "blocked submission was acknowledged: {error}");
+    fs::remove_dir(&blocked).unwrap();
+    drop(single_copy);
+    let before: Value = serde_json::from_slice(&fs::read(&head_path).unwrap()).unwrap();
+    assert!(before["state"]["last_attempt"].as_u64().unwrap() > previous_attempt);
+    assert!(before["state"]["accepted"].get("43").is_none());
+
+    sign(
+        "replacement.json",
+        3,
+        standby_key.trim(),
+        Some(other_key.trim()),
+        "project.key",
+    );
+    sign(
+        "replacement-gap.json",
+        4,
+        standby_key.trim(),
+        Some(other_key.trim()),
+        "project.key",
+    );
+    sign(
+        "replacement-wrong-active.json",
+        3,
+        active_key.trim(),
+        Some(other_key.trim()),
+        "project.key",
+    );
+    for invalid in ["replacement-gap.json", "replacement-wrong-active.json"] {
+        let (success, _, error) = run(
+            root,
+            &["bootstrap-standby", "standby", "replacement", pin, invalid],
+        );
+        assert!(!success, "replacement accepted {invalid}: {error}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&head_path).unwrap()).unwrap(),
+            before
+        );
+    }
+    // A previously replicated directory from the old authority is not a
+    // replacement seed, and must not change either durable head.
+    let old_active_head = fs::read(root.join("active/replicated-v1/head.json")).unwrap();
+    let (success, _, error) = run(
+        root,
+        &[
+            "bootstrap-standby",
+            "standby",
+            "active",
+            pin,
+            "replacement.json",
+        ],
+    );
+    assert!(
+        !success,
+        "replacement accepted incompatible target: {error}"
+    );
+    assert_eq!(
+        fs::read(root.join("active/replicated-v1/head.json")).unwrap(),
+        old_active_head
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&head_path).unwrap()).unwrap(),
+        before
+    );
+    let blocked_seed = root
+        .join("replacement/artifacts")
+        .join(replacement_input.digest.to_string());
+    fs::create_dir_all(&blocked_seed).unwrap();
+    // Model an interrupted intent write before the source fence, followed by
+    // a single-copy mutation. The retry must use the latest source snapshot.
+    let authority: Value =
+        serde_json::from_slice(&fs::read(root.join("replacement.json")).unwrap()).unwrap();
+    let intent_path = root.join("standby/replicated-v1/bootstrap-intent.json");
+    fs::write(
+        &intent_path,
+        serde_json::to_vec(&json!({
+            "authority": authority,
+            "revision": before["revision"],
+            "digest": before["digest"],
+            "standby": root.join("replacement").canonicalize().unwrap(),
+            "complete": false
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (success, _, error) = run(
+        root,
+        &[
+            "bootstrap-standby",
+            "standby",
+            "replacement",
+            pin,
+            "replacement.json",
+        ],
+    );
+    assert!(!success, "replacement accepted blocked artifact: {error}");
+    let fenced: Value = serde_json::from_slice(&fs::read(&head_path).unwrap()).unwrap();
+    assert_eq!(
+        fenced["revision"].as_u64().unwrap(),
+        before["revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(fenced["state"], before["state"]);
+    fs::remove_dir(&blocked_seed).unwrap();
+    ok(
+        root,
+        &[
+            "bootstrap-standby",
+            "standby",
+            "replacement",
+            pin,
+            "replacement.json",
+        ],
+    );
+    let replaced: Value = serde_json::from_slice(&fs::read(&head_path).unwrap()).unwrap();
+    assert_eq!(replaced, fenced);
+    assert_eq!(
+        replaced["revision"].as_u64().unwrap(),
+        before["revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(replaced["state"], before["state"]);
+    assert_eq!(replaced["authority"]["authority"]["epoch"], 3);
+    let replacement_head = root.join("replacement/replicated-v1/head.json");
+    assert_eq!(
+        fs::read(&replacement_head).unwrap(),
+        fs::read(&head_path).unwrap()
+    );
+    assert_eq!(
+        fs::read(
+            root.join("replacement/artifacts")
+                .join(earlier.result.output.digest.to_string())
+        )
+        .unwrap(),
+        saved
+    );
+    ok(
+        root,
+        &[
+            "bootstrap-standby",
+            "standby",
+            "replacement",
+            pin,
+            "replacement.json",
+        ],
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&head_path).unwrap()).unwrap(),
+        replaced
+    );
+    // Once the pair has been seeded, a missing destination cannot authorize
+    // recreating an old snapshot if the standby has advanced independently.
+    fs::rename(root.join("replacement"), root.join("saved-replacement")).unwrap();
+    let (success, _, error) = run(
+        root,
+        &[
+            "bootstrap-standby",
+            "standby",
+            "replacement",
+            pin,
+            "replacement.json",
+        ],
+    );
+    assert!(
+        !success && error.contains("cannot be seeded again"),
+        "{error}"
+    );
+    fs::remove_dir_all(root.join("replacement")).unwrap();
+    fs::rename(root.join("saved-replacement"), root.join("replacement")).unwrap();
+    ok(root, &["verify-recovery", "replacement", pin]);
+
+    let (replacement_service, identity) = serve(
+        root,
+        "replacement-standby",
+        &[
+            "serve-standby",
+            "replacement",
+            pin,
+            "other.key",
+            "--loopback",
+        ],
+    );
+    let replacement_addr = identity["loopback_addr"].as_str().unwrap();
+    let (restored, identity) = serve(
+        root,
+        "replacement-active",
+        &[
+            "serve-coordinator",
+            "standby",
+            pin,
+            "standby.key",
+            "--loopback",
+            "--standby-loopback-peer",
+            replacement_addr,
+        ],
+    );
+    let restored_addr = identity["loopback_addr"].as_str().unwrap();
+    let result: SignedResult = serde_json::from_str(&ok(
+        root,
+        &[
+            "work-remote",
+            pin,
+            standby_key.trim(),
+            "replay.json",
+            "worker.key",
+            "worker-cache",
+            "--once",
+            "--loopback",
+            "--loopback-peer",
+            restored_addr,
+        ],
+    ))
+    .unwrap();
+    assert_eq!(result.result.task, 43);
+    assert_eq!(
+        result.result.attempt,
+        before["state"]["last_attempt"].as_u64().unwrap()
+    );
+    assert_eq!(result.result.output.digest, output_digest);
+    assert_eq!(
+        fs::read(&head_path).unwrap(),
+        fs::read(&replacement_head).unwrap()
+    );
+    assert_eq!(
+        fs::read(
+            root.join("replacement/artifacts")
+                .join(output_digest.to_string())
+        )
+        .unwrap(),
+        output.as_bytes()
+    );
+    let worker_state = fs::read_dir(root.join("worker-cache/worker-state"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let state: Value = serde_json::from_slice(&fs::read(&worker_state).unwrap()).unwrap();
+    assert_eq!(state["authority"]["authority"]["epoch"], 3);
+
+    // The worker has learned epoch 3. Promote the replacement while the old
+    // active remains live, then reconnect using endpoint-specific addresses.
+    drop(replacement_service);
+    sign(
+        "second-promotion.json",
+        4,
+        other_key.trim(),
+        None,
+        "project.key",
+    );
+    ok(
+        root,
+        &[
+            "promote-standby",
+            "replacement",
+            pin,
+            "second-promotion.json",
+        ],
+    );
+    let promoted_again: Value =
+        serde_json::from_slice(&fs::read(&replacement_head).unwrap()).unwrap();
+    assert_eq!(
+        promoted_again["state"]["accepted"]["43"],
+        serde_json::to_value(&result).unwrap()
+    );
+    let (new_active, identity) = serve(
+        root,
+        "replacement-promoted",
+        &[
+            "serve-coordinator",
+            "replacement",
+            pin,
+            "other.key",
+            "--loopback",
+        ],
+    );
+    let new_addr = identity["loopback_addr"].as_str().unwrap();
+    let new_binding = format!("{}={}", other_key.trim(), new_addr);
+    let result: SignedResult = serde_json::from_str(&ok(
+        root,
+        &[
+            "work-remote",
+            pin,
+            standby_key.trim(),
+            "replay.json",
+            "worker.key",
+            "worker-cache",
+            "--once",
+            "--loopback",
+            "--loopback-peer",
+            restored_addr,
+            "--coordinator-loopback-peer",
+            &new_binding,
+        ],
+    ))
+    .unwrap();
+    assert_eq!(result.result.task, 44);
+    let final_head: Value = serde_json::from_slice(&fs::read(&replacement_head).unwrap()).unwrap();
+    assert_eq!(
+        final_head["state"]["accepted"]["44"],
+        serde_json::to_value(&result).unwrap()
+    );
+    assert_eq!(final_head["authority"]["authority"]["epoch"], 4);
+    drop(new_active);
+    drop(restored);
 }

@@ -84,31 +84,35 @@ impl Head {
 
     pub(super) fn publish(&self, root: &Path, initial: bool) -> Result<()> {
         if initial {
-            self.verify(self.authority.authority.project)?;
-            let directory = root.join(DIRECTORY);
             ensure!(self.revision == 1, "initial replicated revision must be 1");
-            ensure!(!exists(root)?, "replicated state marker already exists");
-            let staged_dir = tempfile::Builder::new()
-                .prefix(".replicated-bootstrap-")
-                .tempdir_in(root)
-                .context("create temporary replicated state directory")?;
-            let temp = self.write_temp(staged_dir.path())?;
-            temp.persist_noclobber(staged_dir.path().join(HEAD))
-                .context("stage initial replicated head")?;
-            File::open(staged_dir.path())?
-                .sync_all()
-                .context("sync initial replicated state directory")?;
-            // The common coordinator lock excludes concurrent initial publishers.
-            fs::rename(staged_dir.path(), &directory)
-                .context("publish initial replicated state")?;
-            File::open(root)?
-                .sync_all()
-                .context("sync coordinator root")?;
-            Ok(())
+            self.publish_seed(root)
         } else {
             let temp = self.stage(root)?;
             Self::publish_staged(root, temp)
         }
+    }
+
+    /// Seed an empty replica from an already committed head at any revision.
+    pub(super) fn publish_seed(&self, root: &Path) -> Result<()> {
+        self.verify(self.authority.authority.project)?;
+        let directory = root.join(DIRECTORY);
+        ensure!(!exists(root)?, "replicated state marker already exists");
+        let staged_dir = tempfile::Builder::new()
+            .prefix(".replicated-bootstrap-")
+            .tempdir_in(root)
+            .context("create temporary replicated state directory")?;
+        let temp = self.write_temp(staged_dir.path())?;
+        temp.persist_noclobber(staged_dir.path().join(HEAD))
+            .context("stage initial replicated head")?;
+        File::open(staged_dir.path())?
+            .sync_all()
+            .context("sync initial replicated state directory")?;
+        // The common coordinator lock excludes concurrent initial publishers.
+        fs::rename(staged_dir.path(), &directory).context("publish initial replicated state")?;
+        File::open(root)?
+            .sync_all()
+            .context("sync coordinator root")?;
+        Ok(())
     }
 
     /// Durably write the candidate before sending it to the standby.

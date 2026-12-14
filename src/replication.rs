@@ -1,6 +1,6 @@
 //! Bounded replication requests between the active coordinator and its standby.
 //! Synchronous client methods must run on a blocking thread.
-use std::{fs::File, io, sync::Arc};
+use std::{fs::File, io, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use hydra_network::{
@@ -119,13 +119,14 @@ impl Link {
         }
     }
 
-    fn call(&self, request: &impl Serialize) -> Result<Response> {
+    fn call(&self, request: &impl Serialize) -> Result<(Response, Measurement)> {
         let mut bytes = vec![OPERATION];
         serde_json::to_writer(&mut bytes, request).context("encode replication request")?;
         ensure!(
             bytes.len() <= MAX_RPC_BYTES,
             "replication request exceeds limit"
         );
+        let started = Instant::now();
         let reply = self
             .runtime
             .block_on(self.transport.call(self.standby.clone(), &bytes))
@@ -134,18 +135,30 @@ impl Link {
             reply.len() <= MAX_RPC_BYTES,
             "replication response exceeds limit"
         );
-        serde_json::from_slice(&reply).context("decode replication response")
+        let response = serde_json::from_slice(&reply).context("decode replication response")?;
+        Ok((
+            response,
+            Measurement {
+                sent: bytes.len() as u128,
+                received: reply.len() as u128,
+                latency_us: started.elapsed().as_micros(),
+            },
+        ))
     }
 
     pub(crate) fn head(&self) -> Result<Head> {
-        match self.call(&Request::<&Head>::Head {
+        let (response, measurement) = self.call(&Request::<&Head>::Head {
             version: VERSION,
             scope: self.scope,
-        })? {
+        })?;
+        match response {
             Response::Head {
                 version: VERSION,
                 head,
-            } => Ok(*head),
+            } => {
+                measurement.log("head");
+                Ok(*head)
+            }
             _ => bail!("invalid replication head response"),
         }
     }
@@ -156,18 +169,22 @@ impl Link {
         predecessor_digest: Digest,
         head: &Head,
     ) -> Result<()> {
-        match self.call(&Request::Commit {
+        let (response, measurement) = self.call(&Request::Commit {
             version: VERSION,
             scope: self.scope,
             predecessor,
             predecessor_digest,
             candidate: head,
-        })? {
+        })?;
+        match response {
             Response::Committed {
                 version: VERSION,
                 revision,
                 digest,
-            } if revision == head.revision && digest == head.digest => Ok(()),
+            } if revision == head.revision && digest == head.digest => {
+                measurement.log("commit");
+                Ok(())
+            }
             _ => bail!("invalid replication commit response"),
         }
     }
@@ -178,15 +195,19 @@ impl Link {
             source.len() == artifact.size,
             "replication source size mismatch"
         );
-        let offset = match self.call(&Request::<&Head>::Offset {
+        let (response, measurement) = self.call(&Request::<&Head>::Offset {
             version: VERSION,
             scope: self.scope,
             artifact,
-        })? {
+        })?;
+        let offset = match response {
             Response::Offset {
                 version: VERSION,
                 offset,
-            } => offset,
+            } => {
+                measurement.log("offset");
+                offset
+            }
             _ => bail!("invalid replication offset response"),
         };
         let Some(offset) = offset else {
@@ -210,6 +231,7 @@ impl Link {
             request.len() <= MAX_UPLOAD_REQUEST_BYTES + 1,
             "replication upload request exceeds limit"
         );
+        let started = Instant::now();
         self.runtime
             .block_on(self.transport.upload_bulk(
                 self.standby.clone(),
@@ -220,7 +242,36 @@ impl Link {
                     len: artifact.size - offset,
                 },
             ))
-            .context("replication upload")
+            .context("replication upload")?;
+        // A successful upload sends the 12-byte header, request and remaining
+        // payload; both successful status frames are three bytes each.
+        Measurement {
+            sent: 12 + request.len() as u128 + (artifact.size - offset) as u128,
+            received: 6,
+            latency_us: started.elapsed().as_micros(),
+        }
+        .log("upload");
+        Ok(())
+    }
+}
+
+// Successful application-stream bytes in the active-to-standby direction. RPC
+// requests contain the operation byte and JSON; responses contain JSON. Upload
+// accounting includes its length/size header, request, payload and statuses.
+// It excludes failed attempts, QUIC/TLS/relay overhead and retransmissions.
+// Latency starts immediately before the transport call and ends on its reply,
+// including connection/queue time and standby persistence, but not local publish.
+struct Measurement {
+    sent: u128,
+    received: u128,
+    latency_us: u128,
+}
+impl Measurement {
+    fn log(&self, operation: &str) {
+        eprintln!(
+            "replication operation={operation} sent_bytes={} received_bytes={} ack_latency_us={}",
+            self.sent, self.received, self.latency_us
+        );
     }
 }
 

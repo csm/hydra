@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, pin::pin, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, pin::pin, str::FromStr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use hydra_network::iroh::{EndpointAddr, EndpointId};
@@ -9,24 +9,63 @@ use crate::discovery::Reader;
 
 const ALTERNATE_DELAY: Duration = Duration::from_millis(500);
 
+#[derive(Clone)]
+pub(super) struct LoopbackPeer {
+    id: EndpointId,
+    address: SocketAddr,
+}
+
+impl FromStr for LoopbackPeer {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let (id, address) = value.split_once('=').context("expected ENDPOINT=SOCKET")?;
+        let key: PublicKey = id.parse().context("invalid coordinator endpoint key")?;
+        let id = EndpointId::from_bytes(&key.0)?;
+        let address: SocketAddr = address.parse().context("invalid coordinator socket")?;
+        ensure!(
+            address.ip().is_loopback() && address.port() != 0,
+            "coordinator must use a loopback socket with a port"
+        );
+        Ok(Self { id, address })
+    }
+}
+
 pub(super) struct Routes {
     pub(super) reader: Reader,
     original: EndpointAddr,
     alternate_loopback: Option<SocketAddr>,
+    loopback_peers: BTreeMap<EndpointId, SocketAddr>,
 }
 
 impl Routes {
-    pub(super) fn new(reader: Reader, alternate_loopback: Option<SocketAddr>) -> Result<Self> {
+    pub(super) fn new(
+        reader: Reader,
+        alternate_loopback: Option<SocketAddr>,
+        peers: Vec<LoopbackPeer>,
+    ) -> Result<Self> {
         if let Some(addr) = alternate_loopback {
             ensure!(
                 addr.ip().is_loopback() && addr.port() != 0,
                 "standby must use a loopback socket with a port"
             );
         }
+        let mut loopback_peers = BTreeMap::new();
+        for peer in peers {
+            ensure!(
+                peer.id != reader.publisher.id,
+                "the publisher already has its own loopback socket"
+            );
+            ensure!(
+                loopback_peers.insert(peer.id, peer.address).is_none(),
+                "duplicate coordinator loopback endpoint"
+            );
+        }
         Ok(Self {
             original: reader.publisher.clone(),
             reader,
             alternate_loopback,
+            loopback_peers,
         })
     }
 
@@ -95,7 +134,12 @@ impl Routes {
         if id == self.original.id {
             return Ok(self.original.clone());
         }
-        if let Some(addr) = self.alternate_loopback {
+        if let Some(addr) = self
+            .loopback_peers
+            .get(&id)
+            .copied()
+            .or(self.alternate_loopback)
+        {
             endpoint = endpoint.with_ip_addr(addr);
         }
         Ok(endpoint)

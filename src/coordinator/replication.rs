@@ -1,5 +1,8 @@
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 
 use hydra_artifacts::CacheError;
 use hydra_protocol::{Sha256, authority::SignedAuthority};
@@ -7,6 +10,40 @@ use hydra_protocol::{Sha256, authority::SignedAuthority};
 use super::*;
 
 const ARTIFACT_SYNC_INTERVAL: u64 = 8 * 1024 * 1024;
+const BOOTSTRAP_INTENT: &str = "replicated-v1/bootstrap-intent.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootstrapIntent {
+    authority: SignedAuthority,
+    revision: u64,
+    digest: Digest,
+    standby: PathBuf,
+    complete: bool,
+}
+
+impl BootstrapIntent {
+    fn load(root: &Path) -> Result<Option<Self>> {
+        match File::open(root.join(BOOTSTRAP_INTENT)) {
+            Ok(file) => Ok(Some(
+                serde_json::from_reader(file).context("read bootstrap intent")?,
+            )),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn publish(&self, root: &Path) -> Result<()> {
+        let path = root.join(BOOTSTRAP_INTENT);
+        let directory = path.parent().context("bootstrap intent has no parent")?;
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(temp.as_file_mut(), self)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path).context("publish bootstrap intent")?;
+        File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+}
 
 impl Coordinator {
     pub fn promote_standby(
@@ -59,10 +96,8 @@ impl Coordinator {
     ) -> Result<()> {
         authority.verify(project)?;
         ensure!(
-            authority.authority.epoch == 1
-                && authority.authority.generation > 0
-                && authority.authority.standby.is_some(),
-            "bootstrap requires a positive generation, epoch 1, and a designated standby"
+            authority.authority.generation > 0 && authority.authority.standby.is_some(),
+            "bootstrap requires a positive generation and a designated standby"
         );
         let active = active.canonicalize().context("open active directory")?;
         let parent = standby
@@ -101,15 +136,93 @@ impl Coordinator {
             "standby directory already contains standalone state"
         );
         let is_frozen = revision::exists(&active.root)?;
-        let head = if is_frozen {
-            let head = Head::load(&active.root, project)?;
-            ensure!(
-                head.revision == 1 && head.authority == authority,
-                "active directory already has a different replicated head"
-            );
-            head
+        let old_head = if is_frozen {
+            Some(Head::load(&active.root, project)?)
         } else {
-            Head::new(authority, 1, active.load_standalone()?)?
+            None
+        };
+        let mut intent = if is_frozen {
+            BootstrapIntent::load(&active.root)?
+        } else {
+            None
+        };
+        let applying_replacement = old_head
+            .as_ref()
+            .is_some_and(|head| head.authority != authority);
+        let replacement = old_head
+            .as_ref()
+            .is_some_and(|head| head.authority != authority || authority.authority.epoch != 1);
+        let head = if let Some(old) = old_head {
+            if old.authority == authority {
+                if replacement {
+                    let saved = intent
+                        .as_ref()
+                        .context("replacement bootstrap intent is missing")?;
+                    ensure!(
+                        saved.authority == authority && saved.standby == standby.root,
+                        "replacement bootstrap does not match the recorded intent"
+                    );
+                    ensure!(
+                        old.revision >= saved.revision,
+                        "active head precedes the replacement bootstrap"
+                    );
+                    if old.revision == saved.revision {
+                        ensure!(
+                            old.digest == saved.digest,
+                            "replacement bootstrap head changed"
+                        );
+                    }
+                } else {
+                    ensure!(
+                        old.revision == 1,
+                        "active directory already has a different replicated head"
+                    );
+                }
+                old
+            } else {
+                let previous = &old.authority.authority;
+                let next = &authority.authority;
+                ensure!(
+                    previous.standby.is_none()
+                        && previous.project == next.project
+                        && previous.generation == next.generation
+                        && previous.active == next.active
+                        && previous.epoch.checked_add(1) == Some(next.epoch),
+                    "invalid replacement standby authority"
+                );
+                let candidate = Head::new(
+                    authority.clone(),
+                    old.revision.checked_add(1).context("revision overflow")?,
+                    old.state,
+                )?;
+                if let Some(saved) = &intent {
+                    // A completed previous replacement does not prevent a later replacement.
+                    if !saved.complete {
+                        ensure!(
+                            saved.authority == authority && saved.standby == standby.root,
+                            "another replacement bootstrap is pending"
+                        );
+                        // Before the source fence, single-copy serving may have
+                        // advanced after an interruption. No target head may
+                        // have been published while the source still has the old
+                        // authority, so recompute the seed from its current head.
+                        if saved.revision != candidate.revision || saved.digest != candidate.digest
+                        {
+                            ensure!(
+                                !revision::exists(&standby.root)?,
+                                "cannot refresh bootstrap intent with a published target"
+                            );
+                        }
+                    }
+                }
+                candidate
+            }
+        } else {
+            ensure!(
+                authority.authority.epoch == 1,
+                "initial bootstrap requires epoch 1"
+            );
+            Head::new(authority.clone(), 1, active.load_standalone()?)?
         };
         active.verify_snapshot(&head.state)?;
 
@@ -122,19 +235,61 @@ impl Coordinator {
                     && seeded.authority == head.authority,
                 "standby directory already has a different replicated head"
             );
+            if applying_replacement {
+                standby.verify_snapshot(&seeded.state)?;
+            }
+        } else if replacement
+            && !applying_replacement
+            && let Some(saved) = &intent
+        {
+            ensure!(
+                !saved.complete && head.revision == saved.revision && head.digest == saved.digest,
+                "completed or advanced replacement cannot be seeded again"
+            );
         }
-        if is_frozen {
+        if replacement {
+            let need_intent = applying_replacement
+                && intent.as_ref().is_none_or(|saved| {
+                    saved.authority != authority
+                        || saved.revision != head.revision
+                        || saved.digest != head.digest
+                });
+            if need_intent {
+                let saved = BootstrapIntent {
+                    authority: authority.clone(),
+                    revision: head.revision,
+                    digest: head.digest,
+                    standby: standby.root.clone(),
+                    complete: false,
+                };
+                saved.publish(&active.root)?;
+                intent = Some(saved);
+            }
+            if applying_replacement {
+                // Fence single-copy writes before publishing any replacement head.
+                head.publish(&active.root, false)?;
+            } else {
+                Head::sync(&active.root)?;
+            }
+        } else if is_frozen {
             Head::sync(&active.root)?;
         } else {
-            // Freeze first. After an interrupted copy the original CLI cannot advance state.
             head.publish(&active.root, true)?;
         }
         active.copy_recovery_set(&standby, &head.state)?;
         standby.verify_snapshot(&head.state)?;
         if standby_exists {
             Head::sync(&standby.root)?;
+        } else if replacement {
+            head.publish_seed(&standby.root)?;
         } else {
             head.publish(&standby.root, true)?;
+        }
+        if let Some(mut saved) = intent.filter(|_| replacement)
+            && !saved.complete
+        {
+            saved.complete = true;
+            saved.publish(&active.root)?;
         }
         Ok(())
     }

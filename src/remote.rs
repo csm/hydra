@@ -31,7 +31,7 @@ use crate::{
     print_json, read_key,
     worker::Worker,
 };
-use routes::Routes;
+use routes::{LoopbackPeer, Routes};
 use state::WorkerState;
 
 pub(crate) const WORK_OPERATION: u8 = 2;
@@ -86,6 +86,9 @@ pub(crate) struct Work {
     /// Socket of the alternate signed coordinator in loopback mode.
     #[arg(long, requires = "loopback")]
     standby_loopback_peer: Option<SocketAddr>,
+    /// Address of a signed coordinator in loopback mode. Repeat for additional endpoints.
+    #[arg(long, requires = "loopback", value_name = "ENDPOINT=SOCKET")]
+    coordinator_loopback_peer: Vec<LoopbackPeer>,
     /// Process at most one task and exit.
     #[arg(long)]
     once: bool,
@@ -173,7 +176,11 @@ impl Work {
             .reader
             .connect(Some(SecretKey::from_bytes(&key.to_bytes())))
             .await?;
-        let mut routes = Routes::new(reader, self.standby_loopback_peer)?;
+        let mut routes = Routes::new(
+            reader,
+            self.standby_loopback_peer,
+            self.coordinator_loopback_peer,
+        )?;
         let outcome = async {
             let worker_id = PublicKey::from(&key);
             let (catalog, state) =

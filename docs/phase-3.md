@@ -69,7 +69,7 @@ hydra serve-coordinator standby-dir "$project_key" standby.key \
   --relay-url "$relay_url" --lookup-url "$lookup_url" --path-policy relay-only
 ```
 
-The service reports single-copy durability. The original active needs confirmation from the standby for work and cannot commit after the fence. Replacement standby bootstrap is still pending.
+The service reports single-copy durability. The original active needs confirmation from the standby for work and cannot commit after the fence.
 
 Existing workers learn both identities from the active and store the current authority alongside their pending result in the worker cache. Keep the cache directory and catalog replay file across restarts. For a worker starting while the original active is already unavailable, pass the signed initial record with `--authority signed-authority.json` and use its original active endpoint ID as the publisher argument. The same relay URL, lookup URL, CA, and path policy govern both candidates and all bulk transfers.
 
@@ -80,6 +80,24 @@ hydra work-remote "$project_key" "$active_endpoint" replay.json worker.key worke
 ```
 
 In loopback mode, pass the original active's socket via `--loopback-peer` and the promoted endpoint's socket via `--standby-loopback-peer`. The worker resubmits the same signed result and verified output before claiming again. An exact replay preserves the accepted revision. When the current coordinator confirms an uncommitted result is obsolete, the worker clears it and can claim a new attempt.
+
+### Restore two-copy durability
+
+Stop the promoted coordinator. On the project owner's machine, sign a new authority with the same project, generation, and active endpoint. Increment the epoch by one and set `standby` to the replacement's distinct endpoint key. The former active can return as the replacement. Stop its old service and use a fresh coordinator directory for the seed.
+
+```sh
+hydra sign-authority project.key replacement.json > signed-replacement.json
+hydra bootstrap-standby promoted-dir replacement-dir "$project_key" signed-replacement.json
+hydra verify-recovery replacement-dir "$project_key"
+```
+
+Bootstrap advances the promoted head by one revision and preserves the exact scheduler state, including live leases, attempt numbers, and signed result evidence. The promoted directory switches to the new authority before bootstrap publishes the verified replacement head. If copying is interrupted, rerun the same command with the same directories and signed record. If bootstrap returns after switching authority, claims and commits need the replacement. The completed pair cannot be used to seed an empty replacement a second time.
+
+Move the seeded directory to the replacement host's independent storage and verify it there. Start `serve-standby` with the replacement's endpoint key, then restart `serve-coordinator` with the promoted host's endpoint key. Use the same relay, lookup, and path policy on both. Claims and accepted results again require a matching durable standby revision. In loopback mode, pass the replacement's reported socket to `serve-coordinator --standby-loopback-peer`.
+
+Workers learn the new pair when they contact the current active. In loopback tests, supply each additional candidate's socket with `work-remote --coordinator-loopback-peer ENDPOINT=SOCKET`. Workers coming back online after all their known candidates have become unavailable need a fresh signed authority with a reachable candidate and a publisher ID in that authority. Keep their replay file and cache for pending result recovery.
+
+The active logs one `replication` line for each successful head, offset, upload, or commit acknowledgment. `sent_bytes` and `received_bytes` count application-stream bytes from the active's perspective, including framing and any resumed artifact suffix. `ack_latency_us` measures the elapsed microseconds from the start of the transport call to receipt and decoding of the response. A commit acknowledgment follows durable standby publication. The measurement ends before local publication and excludes failed requests, retransmissions, and QUIC, TLS, and relay overhead.
 
 ## Worker retries and scheduling
 

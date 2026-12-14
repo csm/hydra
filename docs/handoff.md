@@ -4,6 +4,28 @@ Updated December 13, 2026.
 
 **Phase 3 has started.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Phase 3 design](phase-3.md) · [Experiment history](handoff-history.md)
 
+## Phase 3 replacement standby and replication measurements · December 13, 2026
+
+`bootstrap-standby` now installs a replacement for a promoted coordinator under a new signed epoch. It preserves the scheduler state and signed result evidence, fences single-copy writes, and verifies the replacement before publishing its head. If seeding is interrupted, retry with the same directories and authority. The loopback CLI test covered an interrupted seed and retry, a live lease carried into the restored pair, a synchronous result commit, and worker reconnection after a second promotion. The active now logs application-stream bytes and acknowledgment latency for replication RPCs and result uploads. [Replacement run guide](phase-3.md#restore-two-copy-durability)
+
+The separate-host pilot used an M3 Max Mac (macOS 26.5.2 arm64) and a Celeron N4020 NUC (Ubuntu 22.04.5 LTS x86-64, kernel `5.8.18-glk`). Both ran Hydra 0.1.0 release builds from the working tree based on `7ee3b25`, built with Rust 1.97.1 and Iroh 1.5.0. The allowlisted Iroh relay 1.7.0 and pkarr lookup 1.5.0 used a private CA, with Mainline disabled. The NUC reached the HTTPS services through SSH reverse forwards over the shared LAN. The pilot killed the active process while retaining the Mac as a relay host.
+
+Before the fault, the Mac replicated a GSM8K row 55 result at revision 3. Its lease commit sent 3,664 application bytes and received 116 in 34.359 ms. The result upload sent 571 bytes, including the 322-byte artifact, and received 6 in 115.091 ms. The result commit sent 4,027 bytes and received 116 in 17.663 ms. The relay saw 135,764 datagram payload bytes in each direction over that interval, including worker traffic and connection setup. A second worker stopped mid-input transfer at revision 4. After the active process was killed, promotion published revision 5 in 9.225 s, retained the acknowledged evidence, and fenced a restart of the former active.
+
+The cold Mac worker downloaded and verified the pinned 1,055,609,536-byte SmolLM2 model from the promoted NUC. It retained 134,218,153 bytes at the injected interruption. The pilot's 620 s wait limit stopped the first retry at 956,538,693 bytes. After the private HTTPS services and worker restarted, the final 99,070,843 bytes took 83.678 s to transfer and sync. The worker verified the model's BLAKE3 and SHA-256 and ran llama.cpp `b13171` (`88405c1`) with Metal and two threads. The first reissued claim and result acknowledgment were both observed by 849.6 s after the fault, including the test restarts. Hydra replaced attempt 2 with attempt 3 and accepted the new signed result at revision 7.
+
+Replacement bootstrap seeded revision 8 under epoch 3 in 20.0 s on the NUC. The Mac rejoined with its original endpoint key and a fresh coordinator directory. The restored pair acknowledged two additional replicas for row 166. Its four lease and result commits sent 20,236 application bytes and received 467, with acknowledgments from 25.907 to 36.881 ms. The 321-byte result upload sent 570 bytes and received 6 in 61.832 ms. The second result reused the same artifact bytes. Both rows reached consensus. Both hosts passed `verify-recovery` with byte-identical revision 12 heads 97.0 s after replacement bootstrap began.
+
+| GSM8K row | Accepted attempts | Result bytes | BLAKE3 |
+| --- | --- | ---: | --- |
+| 55 | 1, 3 | 322 | `4c3b68b5fcd0989d35f0b33601261fc048e444a9dda06fabeae435a0dd3e70b4` |
+| 166 | 4, 5 | 321 | `6df945e12019400c1c47a25149f91137409ea252c2b0a840a96d5c31ca1b43c6` |
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (88 passed)
+- `cargo test -p hydra --no-default-features --locked --offline` (16 passed)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
 ## Phase 3 promotion, worker recovery, and elastic replicas · December 13, 2026
 
 `promote-standby` applies an owner-signed epoch change under the replication lock. It verifies the recovery set, preserves committed evidence and the attempt counter, and retires outstanding leases. The promoted host serves from the persisted head with single-copy durability. The worker discovers the active through the signed candidate identities, persists its highest epoch and exact pending result, and replays pending evidence before claiming. The worker discards an obsolete result only after the current coordinator confirms that it cannot be committed or replayed. [Promotion and worker commands](phase-3.md#promote-and-reconnect)
@@ -25,7 +47,7 @@ On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1, Hydra 0.1.0 debug with Iroh 
 - `cargo test -p hydra --no-default-features --locked --offline` (16 passed)
 - `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
 
-Replacement standby bootstrap, cold pinned-model failover, separate-host relay-only recovery, and end-to-end replication wire-byte and acknowledgment measurements remain open. The relay-only run above used separate directories on one host. A separate-host pilot requires access to independent participant hosts and their relay and lookup service.
+The relay-only run above used separate directories on one host. It predates replacement bootstrap and replication measurements.
 
 ## Phase 3 standby replication · December 13, 2026
 
@@ -55,7 +77,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Phase 3 (Resilience).** Restore two-copy durability by adding a verified replacement standby under a new signed epoch. Run the remaining fault cases on separate hosts, including relay-only recovery and the pinned GSM8K model with a cold worker cache. Record replication wire bytes and acknowledgment latency before sign-off. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
+1. **Phase 3 (Resilience).** Review the loopback fault tests and separate-host relay-only GSM8K pilot for owner sign-off. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026
