@@ -88,6 +88,8 @@ pub(crate) struct Link {
     standby: EndpointAddr,
     scope: Scope,
     runtime: Handle,
+    #[cfg(debug_assertions)]
+    loopback: bool,
 }
 
 impl Link {
@@ -106,6 +108,7 @@ impl Link {
         project: PublicKey,
         generation: u64,
         epoch: u64,
+        #[cfg(debug_assertions)] loopback: bool,
     ) -> Self {
         Self {
             transport,
@@ -116,7 +119,14 @@ impl Link {
                 epoch,
             },
             runtime: Handle::current(),
+            #[cfg(debug_assertions)]
+            loopback,
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn is_loopback(&self) -> bool {
+        self.loopback
     }
 
     fn call(&self, request: &impl Serialize) -> Result<(Response, Measurement)> {
