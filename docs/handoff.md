@@ -8,9 +8,11 @@ Updated December 14, 2026.
 
 Two loopback CLI tests kill the active process at controlled points in a result commit. Before standby publication, the worker receives no success reply and keeps its signed result in the outbox. Promotion retires the lease and the worker completes a higher attempt. After durable standby publication, the worker again receives no success reply. The promoted coordinator accepts the exact signed replay, clears the worker outbox, and preserves the promoted head byte for byte. The fault hook requires explicit opt-in in a debug loopback run. [Process-loss tests](../tests/replication_process_loss.rs)
 
+Both active heads were at revision 2 when the processes were killed. The standby held revision 2 in the first test and revision 3 in the second. Promotion advanced each standby by one revision. The exact replay preserved revision 4 and the 65-byte output with BLAKE3 `23425938e5e4d1339597174acac1e9f65e09c8f8e24209bdff84ba6164572611`.
+
 During signed promotion, standby recovery verification rejects same-sized corrupt bytes at the model address in a valid signed inference catalog. The rejection preserves the durable head and authority. The test uses a sparse file to exercise the fixed v1 model pin without a download. The separate-host pilot below covers recovery with the real model. [Pinned-model test](../src/coordinator/replication/tests.rs)
 
-The GitHub Actions workflow runs the complete locked workspace suite with all features on Ubuntu 24.04 and Rust 1.97.1. [Loopback fault matrix](https://github.com/csm/hydra/actions/workflows/loopback-faults.yml)
+On GitHub Actions, Ubuntu 24.04.5 x86-64 passed all 91 tests with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0 at `befb7f4`. The workflow uses checkout v7.0.1 for SHA-256 repository support after the initial v4 checkout failed. [Passing loopback fault matrix](https://github.com/csm/hydra/actions/runs/49272220719)
 
 On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), the Hydra 0.1.0 workspace with Iroh 1.5.0 passed these checks:
 
