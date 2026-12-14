@@ -4,6 +4,34 @@ Updated December 14, 2026.
 
 **Phase 3 sign-off is pending.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Phase 3 design](phase-3.md) · [Experiment history](handoff-history.md)
 
+## Phase 3 measured process recovery · December 14, 2026
+
+The Mac and NUC completed a three-task synthetic BLAKE3 batch using independent coordinator storage and relay-only transport. The Mac hosted an allowlisted Iroh relay 1.7.0 and pkarr lookup 1.5.0 with a private CA and Mainline disabled. The NUC reached these pilot services through SSH reverse forwards. The fault killed the active coordinator process while the relay and lookup stayed up. The earlier GSM8K pilot below covers the cold pinned-model download.
+
+Both hosts ran Hydra 0.1.0 release builds from `8b47f6e` plus the `--observe-claims` change, with Rust 1.97.1 and Iroh 1.5.0. The active started on an M3 Max Mac (macOS 26.5.2 arm64). The standby ran on a Celeron N4020 NUC (Ubuntu 22.04.5 LTS x86-64, kernel `5.8.18-glk`). Binary SHA-256 was `752b3df9e1318820549944d32d343d2b8c47900d82d34f04f6bc0ae3326b2882` on the Mac and `b324b9e4a1d2ea77ffae7e6d4fb2afc8475b9530686961c812d1aedea7ff14ec` on the NUC.
+
+The Mac collector used one monotonic clock for the signal, the promotion command response, and the worker's claim and result reports. These are observation times. Promotion includes SSH response time, and worker reports include local output delivery and, for results, outbox clearing. The restarted worker resumed the task input at byte 1,423.
+
+| Milestone | Since fault | Revision | Attempt |
+| --- | ---: | ---: | ---: |
+| Collector sent `SIGKILL` after confirming matching heads | 0.000 s | 5 | 3 |
+| Signed promotion returned successfully | 0.413 s | 6 | |
+| First successful claim reply after promotion | 3.850 s | 7 | 4 |
+| First new result acknowledged | 4.046 s | 8 | 4 |
+| Both copies verified after replacement | 16.484 s | 11 | |
+
+The controlled run recorded one expiry, one live promotion retirement, and one exact duplicate submission. Task 41's 30 s lease expired before attempt 2 replaced attempt 1. Promotion cleared task 42's attempt 3 with at least 28.3 s left after allowing for clock offset. The collector restored the already acknowledged task 41 result to the stopped worker's outbox and restarted it once. The exact signed replay succeeded, cleared the outbox, and left revision 8 byte-identical. The worker reported zero upload retries.
+
+Six replicated lease and result commits sent 13,795 application bytes and received 698, with acknowledgment latency from 12.358 to 22.662 ms. Two result uploads each sent 313 application bytes and received 6, acknowledged in 35.881 and 48.881 ms. Across the run, relay counters increased by 665,539 sent and 670,339 received bytes. Both hosts passed `verify-recovery` against byte-identical revision 11 heads. Pilot services stopped and the NUC staging directory was removed.
+
+| Task | Accepted attempt | Result bytes | BLAKE3 |
+| --- | ---: | ---: | --- |
+| 41 | 2 | 65 | `9024d6f682ac7b2f079c7906b8d63fb5eef279b6cca0c89fb097ec9beef520cf` |
+| 42 | 4 | 65 | `ef173048739950638b718d4aa75a0b731212996e0fbaa467ed9178166baaad17` |
+| 43 | 5 | 65 | `f44ea99e7d997f8dd687dd4a91f2fbc05f3340e8df53dfea4569ef0b9e70bc22` |
+
+The observation change passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (91 tests), `cargo test -p hydra --no-default-features --locked --offline` (17 tests), and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` on the Mac. Both release builds passed, using `cargo build -p hydra --release --features network --locked --offline` for macOS and `cargo zigbuild -p hydra --release --features network --target x86_64-unknown-linux-musl --locked --offline` for Linux.
+
 ## Phase 3 loopback fault gates · December 14, 2026
 
 Two loopback CLI tests kill the active process at controlled points in a result commit. Before standby publication, the worker receives no success reply and keeps its signed result in the outbox. Promotion retires the lease and the worker completes a higher attempt. After durable standby publication, the worker again receives no success reply. The promoted coordinator accepts the exact signed replay, clears the worker outbox, and preserves the promoted head byte for byte. The fault hook requires explicit opt-in in a debug loopback run. [Process-loss tests](../tests/replication_process_loss.rs)
@@ -12,7 +40,7 @@ Both active heads were at revision 2 when the processes were killed. The standby
 
 During signed promotion, standby recovery verification rejects same-sized corrupt bytes at the model address in a valid signed inference catalog. The rejection preserves the durable head and authority. The test uses a sparse file to exercise the fixed v1 model pin without a download. The separate-host pilot below covers recovery with the real model. [Pinned-model test](../src/coordinator/replication/tests.rs)
 
-On GitHub Actions, Ubuntu 24.04.5 x86-64 passed all 91 tests with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0 at `befb7f4`. The workflow uses checkout v7.0.1 for SHA-256 repository support after the initial v4 checkout failed. [Passing loopback fault matrix](https://github.com/csm/hydra/actions/runs/49272220719)
+On GitHub Actions, Ubuntu 24.04.5 x86-64 passed all 91 tests with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0 on `main` at `8b47f6e`. The review confirmed both process-loss windows, standby write rejection, former-active fencing, damaged pinned-model rejection, interrupted input recovery, and simulated expiry of initial and tiebreak leases. The workflow uses checkout v7.0.1 for SHA-256 repository support after the initial v4 checkout failed. [Main loopback fault matrix](https://github.com/csm/hydra/actions/runs/49275070349) · [First passing run](https://github.com/csm/hydra/actions/runs/49272220719)
 
 On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), the Hydra 0.1.0 workspace with Iroh 1.5.0 passed these checks:
 
@@ -113,7 +141,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Phase 3 (Resilience).** Review the loopback CI result for owner sign-off. For the next measured pilot, record fault, claim, and commit timestamps on a common clock and count duplicate submissions, lease expiries, and promotion retirements. [Fault gates](phase-3.md#implementation-and-fault-gates)
+1. **Phase 3 (Resilience).** Owner review and sign-off are pending. The evidence includes the passing `main` fault matrix, the measured process-recovery pilot, and the earlier pinned-model pilot. [Fault gates](phase-3.md#implementation-and-fault-gates)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026

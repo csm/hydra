@@ -92,6 +92,9 @@ pub(crate) struct Work {
     /// Process at most one task and exit.
     #[arg(long)]
     once: bool,
+    /// Emit validated claim observations to stderr.
+    #[arg(long)]
+    observe_claims: bool,
     /// Maximum input artifact size in bytes. Larger inputs are refused before download.
     #[arg(long, default_value_t = 128 * 1024 * 1024)]
     max_input_bytes: u64,
@@ -265,6 +268,7 @@ impl Work {
                 &catalog,
                 &Arc::new(worker),
                 self.once,
+                self.observe_claims,
                 self.max_input_bytes,
                 self.interrupt_input_after,
             )
@@ -473,11 +477,21 @@ async fn run_worker(
     catalog: &SignedProject,
     worker: &Arc<Worker>,
     once: bool,
+    observe_claims: bool,
     max_input_bytes: u64,
     interrupt: Option<u64>,
 ) -> Result<()> {
     loop {
-        match run_once(session, catalog, worker, max_input_bytes, interrupt).await {
+        match run_once(
+            session,
+            catalog,
+            worker,
+            observe_claims,
+            max_input_bytes,
+            interrupt,
+        )
+        .await
+        {
             Ok(Some(result)) => print_json(&result)?,
             Ok(None) => {}
             Err(error) => {
@@ -496,6 +510,7 @@ async fn run_once(
     session: &mut Session<'_>,
     catalog: &SignedProject,
     worker: &Arc<Worker>,
+    observe_claims: bool,
     max_input_bytes: u64,
     interrupt: Option<u64>,
 ) -> Result<Option<SignedResult>> {
@@ -535,6 +550,18 @@ async fn run_once(
         input.size <= limit,
         "task input exceeds worker's size limit"
     );
+    if observe_claims {
+        match epoch {
+            Some(epoch) => eprintln!(
+                "claim task={} attempt={} authority_epoch={epoch}",
+                assignment.task.id, assignment.attempt
+            ),
+            None => eprintln!(
+                "claim task={} attempt={}",
+                assignment.task.id, assignment.attempt
+            ),
+        }
+    }
     fetch_input(
         reader,
         &worker.cache,
