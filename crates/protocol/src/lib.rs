@@ -10,6 +10,7 @@
 //! signer and signature are not part of the signed payload; the verification
 //! key itself binds the signer. Vector order is significant.
 
+pub mod authority;
 pub mod inference;
 pub mod work;
 
@@ -26,6 +27,8 @@ pub enum ProtocolError {
     UnsupportedVersion,
     #[error("invalid catalog: {0}")]
     InvalidCatalog(&'static str),
+    #[error("invalid authority: {0}")]
+    InvalidAuthority(&'static str),
     #[error("project signer does not match trusted project key")]
     WrongProject,
     #[error("invalid signature or public key")]

@@ -1,4 +1,11 @@
 mod replicas;
+mod replication;
+mod revision;
+
+#[cfg(feature = "network")]
+pub(crate) use revision::Head;
+#[cfg(not(feature = "network"))]
+use revision::Head;
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -69,6 +76,8 @@ pub(crate) struct Coordinator {
     max_output_bytes: u64,
     #[cfg(feature = "network")]
     active_uploads: Arc<AtomicUsize>,
+    #[cfg(feature = "network")]
+    standby: Option<crate::replication::Link>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -78,7 +87,7 @@ struct Lease {
     expires_at_ms: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct State {
     project: SignedProject,
     lease_seconds: NonZeroU32,
@@ -123,6 +132,7 @@ impl Coordinator {
         validate_lease_duration(&project, lease_seconds)?;
         let coordinator = Self::at(root, trusted_project)?;
         let _lock = coordinator.lock()?;
+        coordinator.require_standalone()?;
         ensure!(
             !coordinator.state_path().try_exists()?,
             "coordinator is already initialized"
@@ -147,9 +157,10 @@ impl Coordinator {
     }
 
     pub fn open(root: &Path, trusted_project: PublicKey) -> Result<Self> {
-        root.join("state.json")
-            .metadata()
-            .context("open coordinator state")?;
+        ensure!(
+            revision::exists(root)? || root.join("state.json").try_exists()?,
+            "coordinator state is missing"
+        );
         let coordinator = Self::at(root, trusted_project)?;
         let _lock = coordinator.lock()?;
         coordinator.load()?;
@@ -165,6 +176,8 @@ impl Coordinator {
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             #[cfg(feature = "network")]
             active_uploads: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "network")]
+            standby: None,
         })
     }
 
@@ -184,6 +197,15 @@ impl Coordinator {
     pub fn project(&self) -> Result<SignedProject> {
         let _lock = self.lock()?;
         Ok(self.load()?.project)
+    }
+
+    #[cfg(feature = "network")]
+    pub fn confirm_authority(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        if self.standby.is_some() || revision::exists(&self.root)? {
+            self.load()?;
+        }
+        Ok(())
     }
 
     #[cfg(feature = "network")]
@@ -488,39 +510,47 @@ impl Coordinator {
 
     /// Verify a single locked snapshot without writing its state or artifacts.
     pub fn verify_recovery(root: &Path, trusted_project: PublicKey) -> Result<()> {
-        root.join("state.json")
-            .metadata()
-            .context("open coordinator state")?;
         ensure!(
             root.join("artifacts").is_dir(),
             "coordinator artifact cache is missing"
         );
         let coordinator = Self::at(root, trusted_project)?;
         let _lock = coordinator.lock()?;
-        let state = coordinator
-            .load()
-            .context("verify coordinator catalog and state")?;
+        let state = if revision::exists(root)? {
+            Head::load(root, trusted_project)?.state
+        } else {
+            coordinator.load_standalone()?
+        };
+        coordinator.verify_snapshot(&state)
+    }
+
+    fn verify_snapshot(&self, state: &State) -> Result<()> {
+        self.verify_snapshot_with_inputs(state, true)
+    }
+
+    fn verify_snapshot_with_inputs(&self, state: &State, verify_inputs: bool) -> Result<()> {
+        state.verify_shape()?;
         let mut models = Vec::new();
         for (index, task) in state.project.project.tasks.iter().enumerate() {
             if let Recipe::Gsm8k(recipe) = &task.recipe {
-                ensure!(
-                    task.input.size <= MAX_SHARD_INPUT_BYTES,
-                    "shard input exceeds size limit"
-                );
-                let mut bytes = Vec::new();
-                coordinator
-                    .cache
-                    .copy_verified(task.input, &mut bytes)
-                    .with_context(|| format!("verify input for task {}", task.id))?;
-                decode_shard(task, &bytes)
-                    .with_context(|| format!("decode input for task {}", task.id))?;
-                let model = (recipe.model, recipe.model_sha256);
-                if !models.contains(&model) {
-                    coordinator
-                        .cache
-                        .open_pinned(model.0, model.1)
-                        .with_context(|| format!("verify model for task {}", task.id))?;
-                    models.push(model);
+                if verify_inputs {
+                    ensure!(
+                        task.input.size <= MAX_SHARD_INPUT_BYTES,
+                        "shard input exceeds size limit"
+                    );
+                    let mut bytes = Vec::new();
+                    self.cache
+                        .copy_verified(task.input, &mut bytes)
+                        .with_context(|| format!("verify input for task {}", task.id))?;
+                    decode_shard(task, &bytes)
+                        .with_context(|| format!("decode input for task {}", task.id))?;
+                    let model = (recipe.model, recipe.model_sha256);
+                    if !models.contains(&model) {
+                        self.cache
+                            .open_pinned(model.0, model.1)
+                            .with_context(|| format!("verify model for task {}", task.id))?;
+                        models.push(model);
+                    }
                 }
                 let replicas = &state.replicas[&task.id];
                 let workers = state.workers(index);
@@ -542,9 +572,8 @@ impl Coordinator {
                         );
                     }
                 }
-            } else {
-                coordinator
-                    .cache
+            } else if verify_inputs {
+                self.cache
                     .verify(task.input)
                     .with_context(|| format!("verify input for task {}", task.id))?;
             }
@@ -589,13 +618,11 @@ impl Coordinator {
             );
             verify_legacy_output(task, signed.result.output)
                 .with_context(|| format!("verify recipe output for task {task_id}"))?;
-            coordinator
-                .cache
+            self.cache
                 .verify(signed.result.output)
                 .with_context(|| format!("verify accepted output for task {task_id}"))?;
         }
-        coordinator
-            .observations_locked(&state)
+        self.observations_locked(state)
             .context("verify inference evidence")?;
         Ok(())
     }
@@ -616,34 +643,45 @@ impl Coordinator {
     }
 
     fn load(&self) -> Result<State> {
+        #[cfg(feature = "network")]
+        if let Some(standby) = &self.standby {
+            return Ok(self.reconcile(standby)?.state);
+        }
+        self.require_standalone()?;
+        self.load_standalone()
+    }
+
+    fn require_standalone(&self) -> Result<()> {
+        ensure!(
+            !revision::exists(&self.root)?,
+            "replicated state requires an active coordinator with its authorized standby"
+        );
+        Ok(())
+    }
+
+    fn load_standalone(&self) -> Result<State> {
         let file = File::open(self.state_path()).context("open coordinator state")?;
         let state: State = serde_json::from_reader(file).context("read coordinator state")?;
         state.project.verify(self.trusted_project)?;
-        validate_lease_duration(&state.project, state.lease_seconds)?;
-        ensure!(
-            state.replicas.len()
-                == state
-                    .project
-                    .project
-                    .tasks
-                    .iter()
-                    .filter(|task| task.recipe.is_inference())
-                    .count()
-                && state.project.project.tasks.iter().all(|task| {
-                    state.replicas.contains_key(&task.id) == task.recipe.is_inference()
-                }),
-            "coordinator replica state does not match the catalog"
-        );
+        state.verify_shape()?;
         Ok(state)
     }
 
     fn sync_state(&self) -> Result<()> {
+        #[cfg(feature = "network")]
+        if self.standby.is_some() {
+            return Head::sync(&self.root);
+        }
         File::open(self.state_path())?.sync_all()?;
         File::open(&self.root)?.sync_all()?;
         Ok(())
     }
 
     fn save(&self, state: &State, initial: bool) -> Result<()> {
+        #[cfg(feature = "network")]
+        if let Some(standby) = &self.standby {
+            return self.replicate(standby, state);
+        }
         let mut temp = NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(temp.as_file_mut(), state)?;
         temp.as_file().sync_all()?;
@@ -695,6 +733,25 @@ impl hydra_network::bulk::UploadSink for OutputUpload {
 }
 
 impl State {
+    fn verify_shape(&self) -> Result<()> {
+        validate_lease_duration(&self.project, self.lease_seconds)?;
+        ensure!(
+            self.replicas.len()
+                == self
+                    .project
+                    .project
+                    .tasks
+                    .iter()
+                    .filter(|task| task.recipe.is_inference())
+                    .count()
+                && self.project.project.tasks.iter().all(|task| {
+                    self.replicas.contains_key(&task.id) == task.recipe.is_inference()
+                }),
+            "coordinator replica state does not match the catalog"
+        );
+        Ok(())
+    }
+
     fn new(project: SignedProject, lease_seconds: NonZeroU32) -> Self {
         let replicas = project
             .project

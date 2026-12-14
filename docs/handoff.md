@@ -4,6 +4,19 @@ Updated December 13, 2026.
 
 **Phase 3 has started.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Phase 3 design](phase-3.md) · [Experiment history](handoff-history.md)
 
+## Phase 3 standby replication · December 13, 2026
+
+`sign-authority` binds the project, generation, epoch, and coordinator endpoint keys. `bootstrap-standby` freezes the standalone coordinator at revision 1 and verifies the recovery set on both copies. `serve-standby` accepts replication only from the authorized active. The normal `serve-coordinator` and `work-remote` path synchronously replicates lease claims and accepted results. It publishes the active's next revision after the standby confirms the exact durable revision and digest. The active checks the standby before serving work and reconciles when its local head is behind. [Run guide](phase-3.md#run-with-a-standby)
+
+On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), Hydra 0.1.0 with Iroh 1.5.0 passed the loopback replication test using separate coordinator directories. Bootstrap preserved a previously accepted result and its signed evidence. A blocked standby output write left both heads at revision 2 with the faulted task still pending. The retry used a retained 17-byte prefix, committed revision 3, and left identical heads and a verified 65-byte output with BLAKE3 `2716b488df8e975ada80deeeb3961e2a3de87d22177b64141eadad2616a3ea50`. Restarting the active with a valid revision 2 head recovered revision 3 from the live standby. The test also rejects the wrong standby endpoint key and detects revision metadata damage during offline recovery verification.
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (80 passed)
+- `cargo test -p hydra --no-default-features --locked --offline` (14 passed)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
+Promotion, worker authority discovery and durable pending submissions, and elastic replica assignment remain open. Coordinator loss and relay-only reconnect across separate hosts, cold pinned-model transfer, and failover timing remain untested. Bootstrap currently seeds the standby on disk before deployment.
+
 ## Phase 3 kickoff · December 13, 2026
 
 The design starts with one active coordinator, one synchronously replicated standby, and operator-triggered promotion. The standby serializes replication and the epoch change so acknowledged results survive promotion and the former primary cannot commit after it. A promoted coordinator reports single-copy durability until a verified replacement standby is installed. The design also specifies worker reconnect and result replay, reassignable inference replica slots, and the fault matrix for sign-off. [Phase 3 design](phase-3.md)
@@ -17,11 +30,9 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 - `cargo test -p hydra --no-default-features --locked --offline` (14 tests)
 - `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
 
-Standby replication, promotion, and elastic scheduling still need implementation. Separate-host failover, coordinator-loss fault injection, and cold standby transfer remain pending on that implementation.
-
 ## Next work
 
-1. **Phase 3 (Resilience).** Implement versioned authority and committed revision storage, then bootstrap a standby and replicate referenced artifacts before acknowledgment. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
+1. **Phase 3 (Resilience).** Implement operator-signed standby promotion and epoch fencing on the replication lock. Then add worker reconnect and durable pending-result replay, followed by elastic replica assignment and the fault matrix. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026

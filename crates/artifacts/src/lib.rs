@@ -130,7 +130,8 @@ impl Cache {
         Ok(())
     }
 
-    fn verify_durable(&self, artifact: &ArtifactRef) -> Result<(), CacheError> {
+    /// Verify and sync an existing artifact and its containing directory.
+    pub fn verify_durable(&self, artifact: &ArtifactRef) -> Result<(), CacheError> {
         let mut input = File::open(self.path(artifact))?;
         let actual = hash_copy(&mut input, io::sink(), Some(artifact.size))?;
         if &actual != artifact {
@@ -159,7 +160,8 @@ impl Cache {
     /// The receiver must verify the complete artifact before publishing it.
     pub fn open_reader(&self, artifact: ArtifactRef) -> Result<File, CacheError> {
         let file = File::open(self.path(&artifact))?;
-        if file.metadata()?.len() != artifact.size {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != artifact.size {
             return Err(CacheError::Integrity);
         }
         Ok(file)
@@ -291,6 +293,8 @@ impl Partial {
     /// Fsync retained data so `offset()` survives a crash.
     pub fn sync(&mut self) -> Result<(), CacheError> {
         self.file.sync_all()?;
+        File::open(self.cache.root.join("partial"))?.sync_all()?;
+        self.cache.sync_directory()?;
         Ok(())
     }
 

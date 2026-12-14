@@ -1,4 +1,10 @@
-use std::{fs::File, future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    fs::File,
+    future::Future,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
@@ -26,7 +32,7 @@ use serde::Serialize;
 use tokio::time::timeout;
 use url::Url;
 
-use crate::{coordinator::Coordinator, print_json, read_key, remote};
+use crate::{coordinator::Coordinator, print_json, read_key, remote, replication};
 
 #[derive(Args)]
 pub(crate) struct Serve {
@@ -109,6 +115,7 @@ impl NetworkOptions {
         self,
         key: Option<SecretKey>,
         publish: bool,
+        resolve: bool,
         limits: Limits,
     ) -> Result<Transport> {
         let mut used_public_service = false;
@@ -166,8 +173,11 @@ impl NetworkOptions {
         Transport::bind(config, |lookups| {
             if let Some(url) = self.lookup_url {
                 if publish {
-                    lookups.add(PkarrPublisher::builder(url).addr_filter(AddrFilter::relay_only()));
-                } else {
+                    lookups.add(
+                        PkarrPublisher::builder(url.clone()).addr_filter(AddrFilter::relay_only()),
+                    );
+                }
+                if resolve {
                     lookups.add(PkarrResolver::builder(url));
                 }
             }
@@ -182,29 +192,149 @@ impl Serve {
             File::open(self.signed_catalog).context("open signed project catalog")?,
         )
         .context("read signed project catalog")?;
-        serve(
-            self.network,
-            self.endpoint_key_file,
-            self.project_key,
-            catalog,
-            None,
-        )
-        .await
+        let key = server_key(&self.endpoint_key_file, self.project_key)?;
+        let loopback = self.network.loopback;
+        let transport = self
+            .network
+            .bind(Some(key), true, false, Limits::default())
+            .await?;
+        serve(&transport, loopback, self.project_key, catalog, None).await
     }
 }
 
-pub(crate) async fn serve(
+fn server_key(path: &Path, project: PublicKey) -> Result<SecretKey> {
+    let key = SecretKey::from_bytes(&read_key(path)?.to_bytes());
+    ensure!(
+        key.public().as_bytes() != &project.0,
+        "use a separate key for the endpoint"
+    );
+    Ok(key)
+}
+
+pub(crate) async fn serve_coordinator(
     network: NetworkOptions,
     endpoint_key_file: PathBuf,
+    project_key: PublicKey,
+    root: PathBuf,
+    max_output_bytes: u64,
+    standby_loopback_peer: Option<SocketAddr>,
+) -> Result<()> {
+    let key = server_key(&endpoint_key_file, project_key)?;
+    let local = PublicKey(*key.public().as_bytes());
+    let (coordinator, catalog, authority) = tokio::task::spawn_blocking(move || {
+        Coordinator::open_for_serving(&root, project_key, local, false)
+    })
+    .await
+    .context("join active coordinator verification")??;
+    let mut coordinator = coordinator.with_max_output_bytes(max_output_bytes);
+    let loopback = network.loopback;
+    ensure!(
+        standby_loopback_peer.is_some() == (loopback && authority.is_some()),
+        "replicated loopback serving requires --standby-loopback-peer"
+    );
+    let limits = if authority.is_some() {
+        replication::limits()
+    } else {
+        Limits::default()
+    };
+    let transport = Arc::new(
+        network
+            .bind(Some(key), true, authority.is_some(), limits)
+            .await?,
+    );
+    if let Some(authority) = authority {
+        let authority = authority.authority;
+        let standby = authority.standby.context("authority has no standby")?;
+        let mut peer = EndpointAddr::new(EndpointId::from_bytes(&standby.0)?);
+        if let Some(addr) = standby_loopback_peer {
+            ensure!(
+                addr.ip().is_loopback() && addr.port() != 0,
+                "standby must use a loopback socket with a port"
+            );
+            peer = peer.with_ip_addr(addr);
+        }
+        coordinator.attach_standby(replication::Link::new(
+            Arc::clone(&transport),
+            peer,
+            authority.project,
+            authority.generation,
+            authority.epoch,
+        ));
+    }
+    serve(
+        &transport,
+        loopback,
+        project_key,
+        catalog,
+        Some(Arc::new(coordinator)),
+    )
+    .await
+}
+
+pub(crate) async fn serve_standby(
+    network: NetworkOptions,
+    endpoint_key_file: PathBuf,
+    project_key: PublicKey,
+    root: PathBuf,
+    max_output_bytes: u64,
+) -> Result<()> {
+    let key = server_key(&endpoint_key_file, project_key)?;
+    let local = PublicKey(*key.public().as_bytes());
+    let (coordinator, _, _) = tokio::task::spawn_blocking(move || {
+        Coordinator::open_for_serving(&root, project_key, local, true)
+    })
+    .await
+    .context("join standby coordinator verification")??;
+    let coordinator = Arc::new(coordinator.with_max_output_bytes(max_output_bytes));
+    let loopback = network.loopback;
+    let limits = replication::limits();
+    let transport = network.bind(Some(key), true, false, limits).await?;
+    let rpc_coordinator = coordinator.clone();
+    let handler = RpcHandler::new(limits, move |peer, request: Vec<u8>| {
+        let coordinator = rpc_coordinator.clone();
+        async move {
+            ensure!(
+                request.first() == Some(&replication::OPERATION),
+                "unknown standby request"
+            );
+            tokio::task::spawn_blocking(move || {
+                replication::respond(&coordinator, local, peer, &request[1..])
+            })
+            .await
+            .context("join standby request")?
+        }
+    })?;
+    let upload = UploadHandler::new(
+        BulkLimits::default(),
+        move |peer, request: Vec<u8>, size| {
+            let coordinator = coordinator.clone();
+            async move {
+                ensure!(
+                    request.first() == Some(&replication::OPERATION),
+                    "unknown standby upload"
+                );
+                tokio::task::spawn_blocking(move || {
+                    replication::upload(&coordinator, local, peer, &request[1..], size)
+                })
+                .await
+                .context("join standby upload")?
+            }
+        },
+    )?;
+    let router = Router::builder(transport.endpoint().clone())
+        .accept(ALPN, handler)
+        .accept(UPLOAD_ALPN, upload)
+        .spawn();
+    advertise_and_wait(router, loopback, limits).await
+}
+
+async fn serve(
+    transport: &Transport,
+    loopback: bool,
     project_key: PublicKey,
     catalog: SignedProject,
     coordinator: Option<Arc<Coordinator>>,
 ) -> Result<()> {
-    let endpoint_key = SecretKey::from_bytes(&read_key(&endpoint_key_file)?.to_bytes());
-    ensure!(
-        endpoint_key.public().as_bytes() != &project_key.0,
-        "use a separate key for the endpoint"
-    );
     let limits = Limits::default();
     let catalog = Catalog::new(project_key, &catalog, limits.max_response_bytes)?;
     let bulk_coordinator = coordinator.clone();
@@ -221,14 +351,17 @@ pub(crate) async fn serve(
                 .await
                 .context("join coordinator request")?
             } else {
-                catalog.respond(&request)
+                let response = catalog.respond(&request)?;
+                if let Some(coordinator) = coordinator {
+                    tokio::task::spawn_blocking(move || coordinator.confirm_authority())
+                        .await
+                        .context("join catalog authority check")??;
+                }
+                Ok(response)
             }
         }
     })?;
-    let loopback = network.loopback;
-    let transport = network.bind(Some(endpoint_key), true, limits).await?;
-    let endpoint = transport.endpoint();
-    let mut router = Router::builder(endpoint.clone()).accept(ALPN, handler);
+    let mut router = Router::builder(transport.endpoint().clone()).accept(ALPN, handler);
     if let Some(coordinator) = bulk_coordinator {
         let download_coordinator = coordinator.clone();
         let bulk = BulkHandler::new(
@@ -281,7 +414,11 @@ pub(crate) async fn serve(
         )?;
         router = router.accept(BULK_ALPN, bulk).accept(UPLOAD_ALPN, upload);
     }
-    let router = router.spawn();
+    advertise_and_wait(router.spawn(), loopback, limits).await
+}
+
+async fn advertise_and_wait(router: Router, loopback: bool, limits: Limits) -> Result<()> {
+    let endpoint = router.endpoint();
     let outcome = async {
         let loopback_addr = if loopback {
             Some(
@@ -340,7 +477,10 @@ impl Fetch {
             publisher = publisher.with_ip_addr(addr);
         }
         Ok(Reader {
-            transport: self.network.bind(key, false, Limits::default()).await?,
+            transport: self
+                .network
+                .bind(key, false, true, Limits::default())
+                .await?,
             publisher,
             project_key: self.project_key,
             replay: Arc::new(ReplayGuard::open(self.replay_state)),

@@ -22,6 +22,36 @@ The recovery set includes all task inputs, distinct pinned models, and all accep
 
 The first implementation step is `hydra verify-recovery <coordinator> <project_key>`. It verifies the on-disk catalog, referenced artifacts, and stored evidence. It can verify an independently copied coordinator directory before the replication path exists. Authority and revision checks establish whether a verified directory can serve work.
 
+## Run with a standby
+
+Build with `--features network`. Create distinct endpoint keys on the active and standby hosts. On the project owner's machine, create an authority JSON file using the catalog generation and the hexadecimal public keys printed by `hydra keygen`. Keep the project signing key on the owner's machine.
+
+```sh
+hydra sign-authority project.key authority.json > signed-authority.json
+```
+
+The authority JSON has `project`, `generation`, `epoch`, `active`, and `standby` fields. Use epoch 1 for the initial pair. The project catalog must have a positive generation.
+
+Stop the standalone coordinator and run bootstrap with its directory and a second directory on disk. Bootstrap verifies the source, freezes standalone work, and copies and verifies the recovery set. For separate hosts, place the seeded standby directory on the standby host's independent storage before starting either service. Move only coordinator state and cache files. Each host uses its own endpoint key. An interrupted bootstrap can be rerun with the same directories and authority while the pair is still at revision 1.
+
+```sh
+hydra bootstrap-standby active-dir standby-dir "$project_key" signed-authority.json
+hydra verify-recovery standby-dir "$project_key"
+```
+
+Start the standby before starting the active. Use the same authorized relay and lookup services on both hosts.
+
+```sh
+hydra serve-standby standby-dir "$project_key" standby.key \
+  --relay-url "$relay_url" --lookup-url "$lookup_url" --path-policy relay-only
+hydra serve-coordinator active-dir "$project_key" active.key \
+  --relay-url "$relay_url" --lookup-url "$lookup_url" --path-policy relay-only
+```
+
+For a single-host test, use `--loopback` on both services and pass the standby's printed `loopback_addr` to `serve-coordinator --standby-loopback-peer`. Workers continue to use `work-remote` with the active endpoint. If you raise the result size limit, set `--max-output-bytes` on both services. The pilot caps replication RPC messages at 16 MiB and streams result artifacts separately.
+
+Both directories hold an atomic head at `replicated-v1/head.json`. Revision 1 is the bootstrap snapshot. Each new lease or accepted result advances it. A worker receives a successful mutation reply after the standby confirms the revision and the active publishes its local head. Worker requests pause if the standby becomes unavailable. When it returns, the active reconciles its local head with the standby before serving work. Offline `verify-recovery` checks each directory's authority signature, revision digest, and stored contents. Live peer confirmation establishes freshness.
+
 ## Worker retries and scheduling
 
 - Use versioned work and bulk envelopes for the authority epoch. Preserve existing catalog generation and signed result fields. A live assignment still binds project, generation, task, attempt, and worker. Promotion preserves the globally increasing attempt counter, so an old uncommitted result cannot match a newly issued lease.

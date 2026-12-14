@@ -5,19 +5,19 @@ use serde::{Deserialize, Serialize};
 use super::Lease;
 use crate::inference::{Decision, decide};
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct ReplicaSet {
     slots: [Replica; 3],
     decision: Option<Decision>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Replica {
     pub lease: Option<Lease>,
     pub accepted: Option<FinalizedReplica>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct FinalizedReplica {
     pub evidence: SignedResult,
     pub answer: Option<String>,

@@ -4,6 +4,8 @@ mod discovery;
 mod inference;
 #[cfg(feature = "network")]
 mod remote;
+#[cfg(feature = "network")]
+mod replication;
 mod worker;
 
 use std::fs::File;
@@ -16,6 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use hydra_artifacts::Cache;
+use hydra_protocol::authority::{Authority, SignedAuthority};
 use hydra_protocol::{ArtifactRef, PublicKey, SignedProject, SigningKey};
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -35,6 +38,11 @@ enum Command {
     Keygen { key_file: PathBuf },
     /// Sign a JSON project catalog and print its signed envelope.
     SignProject { key_file: PathBuf, catalog: PathBuf },
+    /// Sign a coordinator authority record using the project key.
+    SignAuthority {
+        key_file: PathBuf,
+        authority: PathBuf,
+    },
     /// Add a file to a cache and print its artifact reference.
     CacheAdd { cache: PathBuf, input: PathBuf },
     /// Verify an artifact and write it to a new output file.
@@ -74,6 +82,13 @@ enum Command {
         coordinator: PathBuf,
         project_key: PublicKey,
     },
+    /// Freeze a quiesced coordinator and seed a verified standby directory.
+    BootstrapStandby {
+        active: PathBuf,
+        standby: PathBuf,
+        project_key: PublicKey,
+        signed_authority: PathBuf,
+    },
     /// Print leases and accepted results for the pinned project.
     Status {
         coordinator: PathBuf,
@@ -88,6 +103,9 @@ enum Command {
     /// Serve a coordinator and its signed project catalog over Iroh.
     #[cfg(feature = "network")]
     ServeCoordinator(remote::Serve),
+    /// Serve replication requests for a bootstrapped standby.
+    #[cfg(feature = "network")]
+    ServeStandby(remote::ServeStandby),
     /// Claim tasks and exchange verified artifacts with a remote coordinator.
     #[cfg(feature = "network")]
     WorkRemote(remote::Work),
@@ -106,6 +124,13 @@ fn main() -> Result<()> {
             let project = serde_json::from_reader(File::open(catalog)?)?;
             let signed = SignedProject::sign(project, &read_key(&key_file)?)?;
             print_json(&signed)?;
+        }
+        Command::SignAuthority {
+            key_file,
+            authority,
+        } => {
+            let authority: Authority = serde_json::from_reader(File::open(authority)?)?;
+            print_json(&SignedAuthority::sign(authority, &read_key(&key_file)?)?)?;
         }
         Command::CacheAdd { cache, input } => {
             let artifact = Cache::open(cache)?.insert(File::open(input)?)?;
@@ -168,6 +193,17 @@ fn main() -> Result<()> {
         } => {
             Coordinator::verify_recovery(&coordinator, project_key)?;
         }
+        Command::BootstrapStandby {
+            active,
+            standby,
+            project_key,
+            signed_authority,
+        } => Coordinator::bootstrap_standby(
+            &active,
+            &standby,
+            project_key,
+            serde_json::from_reader(File::open(signed_authority)?)?,
+        )?,
         Command::Status {
             coordinator,
             project_key,
@@ -178,6 +214,8 @@ fn main() -> Result<()> {
         Command::FetchProject(args) => discovery::run(args.run())?,
         #[cfg(feature = "network")]
         Command::ServeCoordinator(args) => discovery::run(args.run())?,
+        #[cfg(feature = "network")]
+        Command::ServeStandby(args) => discovery::run(args.run())?,
         #[cfg(feature = "network")]
         Command::WorkRemote(args) => discovery::run(args.run())?,
     }

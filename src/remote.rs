@@ -1,5 +1,6 @@
 use std::{
     io,
+    net::SocketAddr,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -41,6 +42,22 @@ pub(crate) struct Serve {
     /// Maximum size of a bulk result upload in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_OUTPUT_BYTES)]
     max_output_bytes: u64,
+    /// Loopback socket printed by the authorized standby.
+    #[arg(long, requires = "loopback")]
+    standby_loopback_peer: Option<SocketAddr>,
+    #[command(flatten)]
+    network: NetworkOptions,
+}
+
+#[derive(Args)]
+pub(crate) struct ServeStandby {
+    coordinator: PathBuf,
+    project_key: PublicKey,
+    /// Private standby endpoint key named in the signed authority.
+    endpoint_key_file: PathBuf,
+    /// Maximum size of a replicated result artifact.
+    #[arg(long, default_value_t = DEFAULT_MAX_OUTPUT_BYTES)]
+    max_output_bytes: u64,
     #[command(flatten)]
     network: NetworkOptions,
 }
@@ -70,17 +87,26 @@ pub(crate) struct Work {
 
 impl Serve {
     pub(crate) async fn run(self) -> Result<()> {
-        let coordinator = Arc::new(
-            Coordinator::open(&self.coordinator, self.project_key)?
-                .with_max_output_bytes(self.max_output_bytes),
-        );
-        let catalog = coordinator.project()?;
-        discovery::serve(
+        discovery::serve_coordinator(
             self.network,
             self.endpoint_key_file,
             self.project_key,
-            catalog,
-            Some(coordinator),
+            self.coordinator,
+            self.max_output_bytes,
+            self.standby_loopback_peer,
+        )
+        .await
+    }
+}
+
+impl ServeStandby {
+    pub(crate) async fn run(self) -> Result<()> {
+        discovery::serve_standby(
+            self.network,
+            self.endpoint_key_file,
+            self.project_key,
+            self.coordinator,
+            self.max_output_bytes,
         )
         .await
     }
