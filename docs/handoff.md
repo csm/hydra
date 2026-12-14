@@ -2,7 +2,24 @@
 
 Updated December 13, 2026.
 
-**Phase 3 has started.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Phase 3 design](phase-3.md) · [Experiment history](handoff-history.md)
+**Phase 3 sign-off is pending.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Phase 3 design](phase-3.md) · [Experiment history](handoff-history.md)
+
+## Phase 3 sign-off review · December 13, 2026
+
+The Mac–NUC GSM8K pilot met the separate-host recovery goal. Both rows reached consensus on the same catalog after the Mac coordinator process was killed. The saved heads showed that the signed row 55 result from revision 3 survived promotion at revision 5 and remained unchanged at revision 12. Both final heads were byte-identical after the replacement standby joined. A cold worker resumed the interrupted pinned-model transfer and verified both hashes before claiming work. The harness configured relay-only transport and recorded relay traffic. The relay stayed on the Mac during the coordinator process fault.
+
+Promotion retired one outstanding lease, attempt 2, and the promoted coordinator reissued the work as attempt 3. The final heads hold one accepted result per finalized slot, covering attempts 1, 3, 4, and 5. Duplicate submission and lease expiry counts remain unknown. The harness observed both the reissued claim and the new commit reply by about 849.6 s. It polled the coordinator head and reconstructed elapsed time across the harness restart, so the two observations bound recovery time without resolving the claim-to-commit interval. The working-tree base and component versions below are the available build identifiers.
+
+| Fault gate | Reviewed evidence |
+| --- | --- |
+| Active loss before standby commit | The loopback test blocks the standby artifact, sees no success reply, then promotes and reissues with a higher attempt. The separate-host pilot kills the active after interrupting the worker's input transfer and before a result submission begins. A process kill during the commit window remains untested. [Promotion integration test](../tests/replication.rs#L459) |
+| Active loss after commit before reply | The loopback test restores the saved pre-reply outbox after a successful commit. The promoted service accepts the exact signature, clears the outbox, and leaves the head bytes unchanged. A process kill between standby publication and the worker reply remains untested. [Replay integration test](../tests/replication.rs#L364) |
+| Standby write failure | The rejected artifact leaves both heads at the preceding revision and the worker with a pending result. The retry publishes matching heads and verified bytes. A separately restored stale active head tests reconciliation against the standby. [Standby integration test](../tests/replication.rs#L84) |
+| Former active returns | The live former active cannot acknowledge work after promotion. When the promoted service stops, the worker retains its higher epoch and pending result on a failed reconnect to the former active's socket. The promoted service retires an uncommitted old result and accepts a higher attempt in the other test. [Fencing and reconnection](../tests/replication.rs#L642) · [Worker epoch check](../tests/replication.rs#L411) |
+| Cold or damaged recovery data | Corrupt accepted bytes block promotion. A worker resumes interrupted input and rejects corrupt retained data in separate loopback tests. The two-host pilot covers cold pinned-model retrieval by the worker. A targeted standby-side pinned-model corruption check remains open. [Promotion verification](../tests/replication.rs#L627) · [Input transfer tests](../tests/remote_execution.rs#L300) |
+| Worker disappears with an initial or tiebreak lease | The four-worker test uses synthetic lease expiry for both cases, rejects late submissions, preserves distinct voters, and verifies replay after restart. [Elastic replica test](../src/coordinator.rs#L1339) |
+
+On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), Hydra 0.1.0 with Iroh 1.5.0 at `05f4cf2` passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (88 tests), `cargo test -p hydra --no-default-features --locked --offline` (16 tests), and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`. The checkout has no tracked CI workflow, and GitHub returned no push workflow runs or commit statuses for `05f4cf2`. Recommend holding owner sign-off until the loopback fault matrix runs in CI and the remaining commit-window and standby-model checks have evidence. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
 
 ## Phase 3 replacement standby and replication measurements · December 13, 2026
 
@@ -77,7 +94,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Phase 3 (Resilience).** Review the loopback fault tests and separate-host relay-only GSM8K pilot for owner sign-off. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
+1. **Phase 3 (Resilience).** Add deterministic commit-window process-loss tests and a standby-side pinned-model corruption check, then run the loopback fault matrix in CI. For the next measured pilot, capture fault, claim, and commit timestamps on a common clock and count duplicate submissions, lease expiry, and promotion retirements. [Sign-off review](#phase-3-sign-off-review--december-13-2026)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026
