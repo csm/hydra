@@ -20,6 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{collections::BTreeSet, fmt, str::FromStr};
 
 pub const VERSION: u16 = 1;
+const ELASTIC_PROJECT_VERSION: u16 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -145,7 +146,7 @@ fn prefix(domain: &[u8], version: u16) -> Vec<u8> {
     out
 }
 impl Project {
-    fn validate(&self) -> Result<(), ProtocolError> {
+    fn validate(&self, version: u16) -> Result<(), ProtocolError> {
         if !self.tasks.is_empty() && self.workers.is_empty() {
             return Err(ProtocolError::InvalidCatalog(
                 "tasks require authorized workers",
@@ -169,13 +170,24 @@ impl Project {
                 "inference generation must be positive",
             ));
         }
-        if has_inference
-            && (self.workers.len() != 3
-                || self.tasks.iter().any(|task| !task.recipe.is_inference()))
-        {
+        if has_inference && self.tasks.iter().any(|task| !task.recipe.is_inference()) {
             return Err(ProtocolError::InvalidCatalog(
-                "GSM8K catalogs require three workers and only inference tasks",
+                "GSM8K catalogs require only inference tasks",
             ));
+        }
+        match version {
+            VERSION if has_inference && self.workers.len() != 3 => {
+                return Err(ProtocolError::InvalidCatalog(
+                    "v1 GSM8K catalogs require three workers",
+                ));
+            }
+            ELASTIC_PROJECT_VERSION if !has_inference || self.workers.len() < 3 => {
+                return Err(ProtocolError::InvalidCatalog(
+                    "elastic catalogs require GSM8K tasks and at least three workers",
+                ));
+            }
+            VERSION | ELASTIC_PROJECT_VERSION => {}
+            _ => return Err(ProtocolError::UnsupportedVersion),
         }
         for task in &self.tasks {
             if !tasks.insert(task.id) {
@@ -194,7 +206,11 @@ impl Project {
     }
     /// Canonical v1 signing bytes, including the domain and version.
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut out = prefix(b"hydra/project", VERSION);
+        self.signing_bytes_for(VERSION)
+    }
+
+    fn signing_bytes_for(&self, version: u16) -> Vec<u8> {
+        let mut out = prefix(b"hydra/project", version);
         u64_bytes(&mut out, self.generation);
         u64_bytes(&mut out, self.workers.len() as u64);
         for worker in &self.workers {
@@ -249,24 +265,46 @@ fn verify(key: PublicKey, signature: &str, bytes: &[u8]) -> Result<(), ProtocolE
 }
 impl SignedProject {
     pub fn sign(project: Project, key: &SigningKey) -> Result<Self, ProtocolError> {
-        project.validate()?;
-        let signature = hex::encode(key.sign(&project.signing_bytes()).to_bytes());
+        Self::sign_version(project, key, VERSION)
+    }
+
+    pub fn sign_elastic(project: Project, key: &SigningKey) -> Result<Self, ProtocolError> {
+        Self::sign_version(project, key, ELASTIC_PROJECT_VERSION)
+    }
+
+    fn sign_version(
+        project: Project,
+        key: &SigningKey,
+        version: u16,
+    ) -> Result<Self, ProtocolError> {
+        project.validate(version)?;
+        let signature = hex::encode(key.sign(&project.signing_bytes_for(version)).to_bytes());
         Ok(Self {
-            version: VERSION,
+            version,
             project,
             signer: key.into(),
             signature,
         })
     }
+
+    pub fn uses_elastic_replicas(&self) -> bool {
+        self.version == ELASTIC_PROJECT_VERSION
+    }
+
+    /// Canonical catalog bytes for this envelope's version.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        self.project.signing_bytes_for(self.version)
+    }
+
     pub fn verify(&self, trusted_project: PublicKey) -> Result<(), ProtocolError> {
-        if self.version != VERSION {
+        if !matches!(self.version, VERSION | ELASTIC_PROJECT_VERSION) {
             return Err(ProtocolError::UnsupportedVersion);
         }
         if self.signer != trusted_project {
             return Err(ProtocolError::WrongProject);
         }
-        self.project.validate()?;
-        verify(self.signer, &self.signature, &self.project.signing_bytes())
+        self.project.validate(self.version)?;
+        verify(self.signer, &self.signature, &self.signing_bytes())
     }
 }
 impl SignedResult {
@@ -397,6 +435,35 @@ mod tests {
         let mut mixed = signed.project;
         mixed.tasks[0].recipe = Recipe::Blake3;
         assert!(SignedProject::sign(mixed, &signer).is_err());
+    }
+
+    #[test]
+    fn elastic_catalog_has_versioned_signing_and_admission() {
+        let signer = key(1);
+        let pin = (&signer).into();
+        let mut catalog = project();
+        catalog
+            .workers
+            .extend([3, 4].map(|id| PublicKey::from(&key(id))));
+        assert!(SignedProject::sign_elastic(catalog.clone(), &signer).is_err());
+        catalog.tasks[0].recipe = Recipe::Gsm8k(Box::new(inference::InferenceRecipe::v1()));
+        let v1 = SignedProject::sign(catalog.clone(), &signer).unwrap();
+        let mut v2 = SignedProject::sign_elastic(catalog.clone(), &signer).unwrap();
+        assert_ne!(v1.signing_bytes(), v2.signing_bytes());
+        v2.verify(pin).unwrap();
+        v2.version = v1.version;
+        assert!(v2.verify(pin).is_err());
+
+        catalog.workers.push(PublicKey::from(&key(5)));
+        assert!(SignedProject::sign(catalog.clone(), &signer).is_err());
+        let mut v2 = SignedProject::sign_elastic(catalog.clone(), &signer).unwrap();
+        assert!(v2.uses_elastic_replicas());
+        v2.verify(pin).unwrap();
+        v2.project.workers.reverse();
+        assert!(v2.verify(pin).is_err());
+
+        catalog.workers.truncate(2);
+        assert!(SignedProject::sign_elastic(catalog, &signer).is_err());
     }
     #[test]
     fn rejects_noncanonical_signature_and_unknown_fields() {

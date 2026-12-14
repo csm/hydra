@@ -251,6 +251,18 @@ fn standby_replication_recovers_after_rejected_artifact_write() {
         standby_head["state"]["accepted"]["41"],
         serde_json::to_value(&earlier).unwrap()
     );
+    let state_dir = root.join("worker-cache/worker-state");
+    let state_path = fs::read_dir(&state_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .expect("worker state JSON");
+    let pending_state = fs::read(&state_path).unwrap();
+    let pending: Value = serde_json::from_slice(&pending_state).unwrap();
+    let pending_result: SignedResult = serde_json::from_value(pending["pending"].clone()).unwrap();
+    pending_result.verify().unwrap();
+    assert_eq!(pending_result.result.task, 42);
+    assert_eq!(pending["authority"]["authority"]["epoch"], 1);
     let active_head_path = root.join("active/replicated-v1/head.json");
     let stale_head = fs::read(&active_head_path).unwrap();
     fs::remove_dir(&blocked).unwrap();
@@ -262,6 +274,9 @@ fn standby_replication_recovers_after_rejected_artifact_write() {
     fs::write(&partial, &output.as_bytes()[..17]).unwrap();
     let result: SignedResult = serde_json::from_str(&ok(root, &work)).unwrap();
     result.verify().unwrap();
+    assert_eq!(serde_json::to_value(&result).unwrap(), pending["pending"]);
+    let resolved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(resolved["pending"].is_null());
     assert!(!partial.exists(), "completed partial was not removed");
     assert_eq!(result.result.task, 42);
     assert_eq!(result.result.output.digest, output_digest);
@@ -333,14 +348,103 @@ fn standby_replication_recovers_after_rejected_artifact_write() {
         .unwrap(),
         output.as_bytes()
     );
-    drop(active);
     drop(standby);
+    fs::write(
+        root.join("promotion-raw.json"),
+        serde_json::to_vec(&json!({"project": pin, "generation": 5, "epoch": 2, "active": standby_key.trim(), "standby": null})).unwrap(),
+    ).unwrap();
+    fs::write(
+        root.join("promotion.json"),
+        ok(
+            root,
+            &["sign-authority", "project.key", "promotion-raw.json"],
+        ),
+    )
+    .unwrap();
+    ok(root, &["promote-standby", "standby", pin, "promotion.json"]);
+    let promoted_path = root.join("standby/replicated-v1/head.json");
+    let promoted_head = fs::read(&promoted_path).unwrap();
+    let promoted: Value = serde_json::from_slice(&promoted_head).unwrap();
+    assert_eq!(promoted["revision"], 4);
+    assert_eq!(promoted["state"]["accepted"]["42"], pending["pending"]);
+    // Restore the exact durable worker state from before its successful reply.
+    fs::write(&state_path, &pending_state).unwrap();
+    let (promoted_service, promoted_identity) = serve(
+        root,
+        "replay-promoted",
+        &[
+            "serve-coordinator",
+            "standby",
+            pin,
+            "standby.key",
+            "--loopback",
+        ],
+    );
+    let promoted_addr = promoted_identity["loopback_addr"].as_str().unwrap();
+    let replayed: SignedResult = serde_json::from_str(&ok(
+        root,
+        &[
+            "work-remote",
+            pin,
+            restarted_endpoint,
+            "replay.json",
+            "worker.key",
+            "worker-cache",
+            "--once",
+            "--loopback",
+            "--loopback-peer",
+            restarted_addr,
+            "--standby-loopback-peer",
+            promoted_addr,
+            "--authority",
+            "signed-authority.json",
+        ],
+    ))
+    .unwrap();
+    replayed.verify().unwrap();
+    assert_eq!(serde_json::to_value(&replayed).unwrap(), pending["pending"]);
+    assert_eq!(fs::read(&promoted_path).unwrap(), promoted_head);
+    let after_replay: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(after_replay["pending"].is_null());
+    assert_eq!(after_replay["authority"]["authority"]["epoch"], 2);
+
+    // Preserve the higher authority and reintroduce the outstanding signed result.
+    // A connection to the former active cannot retire it or roll back the epoch.
+    let mut regression = after_replay.clone();
+    regression["pending"] = pending["pending"].clone();
+    fs::write(&state_path, serde_json::to_vec(&regression).unwrap()).unwrap();
+    drop(promoted_service);
+    let (success, _, error) = run(
+        root,
+        &[
+            "work-remote",
+            pin,
+            standby_key.trim(),
+            "replay.json",
+            "worker.key",
+            "worker-cache",
+            "--once",
+            "--loopback",
+            "--loopback-peer",
+            restarted_addr,
+        ],
+    );
+    assert!(
+        !success,
+        "former active resolved a higher-epoch pending result: {error}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&state_path).unwrap()).unwrap(),
+        regression
+    );
+    assert_eq!(fs::read(&promoted_path).unwrap(), promoted_head);
+    drop(active);
     ok(root, &["verify-recovery", "active", pin]);
     ok(root, &["verify-recovery", "standby", pin]);
     let head_path = root.join("standby/replicated-v1/head.json");
     let original = fs::read(&head_path).unwrap();
     let mut changed: Value = serde_json::from_slice(&original).unwrap();
-    changed["revision"] = json!(4);
+    changed["revision"] = json!(5);
     fs::write(&head_path, serde_json::to_vec(&changed).unwrap()).unwrap();
     let (success, _, error) = run(root, &["verify-recovery", "standby", pin]);
     assert!(
@@ -349,4 +453,266 @@ fn standby_replication_recovers_after_rejected_artifact_write() {
     );
     fs::write(&head_path, &original).unwrap();
     ok(root, &["verify-recovery", "standby", pin]);
+}
+
+#[test]
+fn promoted_standby_fences_old_active_and_recovers_work() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let project = ok(root, &["keygen", "project.key"]);
+    let worker = ok(root, &["keygen", "worker.key"]);
+    let active_key = ok(root, &["keygen", "active.key"]);
+    let standby_key = ok(root, &["keygen", "standby.key"]);
+    let other_key = ok(root, &["keygen", "other.key"]);
+    let pin = project.trim();
+    let earlier_data = b"already committed";
+    let pending_data = b"interrupted before standby commit";
+    fs::write(root.join("earlier"), earlier_data).unwrap();
+    fs::write(root.join("pending"), pending_data).unwrap();
+    let earlier_input: ArtifactRef =
+        serde_json::from_str(&ok(root, &["cache-add", "active/artifacts", "earlier"])).unwrap();
+    let pending_input: ArtifactRef =
+        serde_json::from_str(&ok(root, &["cache-add", "active/artifacts", "pending"])).unwrap();
+    let catalog = Project {
+        generation: 5,
+        workers: vec![worker.trim().parse().unwrap()],
+        tasks: vec![
+            Task {
+                id: 41,
+                input: earlier_input,
+                recipe: Recipe::Blake3,
+            },
+            Task {
+                id: 42,
+                input: pending_input,
+                recipe: Recipe::Blake3,
+            },
+        ],
+    };
+    fs::write(
+        root.join("catalog.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("project.json"),
+        ok(root, &["sign-project", "project.key", "catalog.json"]),
+    )
+    .unwrap();
+    ok(root, &["init", "active", pin, "project.json"]);
+    let earlier: SignedResult = serde_json::from_str(&ok(
+        root,
+        &["work", "active", pin, "worker.key", "local-cache", "--once"],
+    ))
+    .unwrap();
+    earlier.verify().unwrap();
+    let sign = |file: &str, epoch: u64, active: &str, standby: Option<&str>, key: &str| {
+        let raw = format!("{file}.raw");
+        fs::write(root.join(&raw), serde_json::to_vec(&json!({"project": pin, "generation": 5, "epoch": epoch, "active": active, "standby": standby})).unwrap()).unwrap();
+        fs::write(root.join(file), ok(root, &["sign-authority", key, &raw])).unwrap();
+    };
+    sign(
+        "initial.json",
+        1,
+        active_key.trim(),
+        Some(standby_key.trim()),
+        "project.key",
+    );
+    sign("promoted.json", 2, standby_key.trim(), None, "project.key");
+    sign("stale.json", 1, standby_key.trim(), None, "project.key");
+    sign(
+        "wrong-active.json",
+        2,
+        other_key.trim(),
+        None,
+        "project.key",
+    );
+    let mut forged: Value =
+        serde_json::from_slice(&fs::read(root.join("promoted.json")).unwrap()).unwrap();
+    forged["authority"]["active"] = json!(other_key.trim());
+    fs::write(
+        root.join("wrong-signer.json"),
+        serde_json::to_vec(&forged).unwrap(),
+    )
+    .unwrap();
+    ok(
+        root,
+        &[
+            "bootstrap-standby",
+            "active",
+            "standby",
+            pin,
+            "initial.json",
+        ],
+    );
+    let (standby, standby_identity) = serve(
+        root,
+        "promotion-standby",
+        &["serve-standby", "standby", pin, "standby.key", "--loopback"],
+    );
+    let standby_addr = standby_identity["loopback_addr"].as_str().unwrap();
+    let (active, active_identity) = serve(
+        root,
+        "promotion-active",
+        &[
+            "serve-coordinator",
+            "active",
+            pin,
+            "active.key",
+            "--loopback",
+            "--standby-loopback-peer",
+            standby_addr,
+        ],
+    );
+    let active_addr = active_identity["loopback_addr"].as_str().unwrap();
+    let active_endpoint = active_identity["endpoint_id"].as_str().unwrap();
+    let output = format!("{}\n", Digest(*blake3::hash(pending_data).as_bytes()));
+    let digest = Digest(*blake3::hash(output.as_bytes()).as_bytes());
+    let blocked = root.join("standby/artifacts").join(digest.to_string());
+    fs::create_dir(&blocked).unwrap();
+    let (success, _, _) = run(
+        root,
+        &[
+            "work-remote",
+            pin,
+            active_endpoint,
+            "replay.json",
+            "worker.key",
+            "worker-cache",
+            "--once",
+            "--loopback",
+            "--loopback-peer",
+            active_addr,
+        ],
+    );
+    assert!(
+        !success,
+        "a result without a standby commit was acknowledged"
+    );
+    fs::remove_dir(&blocked).unwrap();
+    let head_path = root.join("standby/replicated-v1/head.json");
+    let old_head: Value = serde_json::from_slice(&fs::read(&head_path).unwrap()).unwrap();
+    assert_eq!(old_head["revision"], 2);
+    assert_eq!(
+        old_head["state"]["accepted"]["41"],
+        serde_json::to_value(&earlier).unwrap()
+    );
+    assert!(old_head["state"]["accepted"].get("42").is_none());
+    let previous_attempt = old_head["state"]["last_attempt"].as_u64().unwrap();
+    for invalid in ["stale.json", "wrong-active.json", "wrong-signer.json"] {
+        let (success, _, error) = run(root, &["promote-standby", "standby", pin, invalid]);
+        assert!(!success, "promotion accepted {invalid}: {error}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&head_path).unwrap()).unwrap(),
+            old_head
+        );
+    }
+    let earlier_path = root
+        .join("standby/artifacts")
+        .join(earlier.result.output.digest.to_string());
+    let saved = fs::read(&earlier_path).unwrap();
+    fs::write(&earlier_path, vec![0; saved.len()]).unwrap();
+    let (success, _, error) = run(root, &["promote-standby", "standby", pin, "promoted.json"]);
+    assert!(
+        !success,
+        "promotion accepted corrupted recovery data: {error}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&head_path).unwrap()).unwrap(),
+        old_head
+    );
+    fs::write(&earlier_path, &saved).unwrap();
+    ok(root, &["promote-standby", "standby", pin, "promoted.json"]);
+    let promoted: Value = serde_json::from_slice(&fs::read(&head_path).unwrap()).unwrap();
+    assert_eq!(promoted["revision"], 3);
+    assert_eq!(
+        promoted["state"]["accepted"]["41"],
+        serde_json::to_value(&earlier).unwrap()
+    );
+    // Both original processes remain live. The standby reads the durable
+    // fence and refuses to confirm authority for the old active.
+    let (success, _, error) = run(
+        root,
+        &[
+            "work-remote",
+            pin,
+            active_endpoint,
+            "old-replay.json",
+            "worker.key",
+            "old-cache",
+            "--once",
+            "--loopback",
+            "--loopback-peer",
+            active_addr,
+        ],
+    );
+    assert!(
+        !success,
+        "old active acknowledged work after promotion: {error}"
+    );
+    drop(standby);
+    let (promoted_service, identity) = serve(
+        root,
+        "promoted",
+        &[
+            "serve-coordinator",
+            "standby",
+            pin,
+            "standby.key",
+            "--loopback",
+        ],
+    );
+    let promoted_addr = identity["loopback_addr"].as_str().unwrap();
+    let result: SignedResult = serde_json::from_str(&ok(
+        root,
+        &[
+            "work-remote",
+            pin,
+            active_endpoint,
+            "replay.json",
+            "worker.key",
+            "worker-cache",
+            "--once",
+            "--loopback",
+            "--loopback-peer",
+            active_addr,
+            "--standby-loopback-peer",
+            promoted_addr,
+            "--authority",
+            "initial.json",
+        ],
+    ))
+    .unwrap();
+    result.verify().unwrap();
+    assert_eq!(result.result.task, 42);
+    assert!(result.result.attempt > previous_attempt);
+    assert_eq!(result.result.output.digest, digest);
+    let committed: Value = serde_json::from_slice(&fs::read(&head_path).unwrap()).unwrap();
+    assert_eq!(
+        committed["state"]["accepted"]["41"],
+        serde_json::to_value(&earlier).unwrap()
+    );
+    assert_eq!(
+        committed["state"]["accepted"]["42"],
+        serde_json::to_value(&result).unwrap()
+    );
+    drop(promoted_service);
+    drop(active);
+    ok(root, &["verify-recovery", "standby", pin]);
+    let (restarted, _) = serve(
+        root,
+        "promoted-restarted",
+        &[
+            "serve-coordinator",
+            "standby",
+            pin,
+            "standby.key",
+            "--loopback",
+        ],
+    );
+    drop(restarted);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&head_path).unwrap()).unwrap(),
+        committed
+    );
 }

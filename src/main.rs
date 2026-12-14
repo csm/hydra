@@ -37,7 +37,13 @@ enum Command {
     /// Create a private Ed25519 key file and print its public key.
     Keygen { key_file: PathBuf },
     /// Sign a JSON project catalog and print its signed envelope.
-    SignProject { key_file: PathBuf, catalog: PathBuf },
+    SignProject {
+        key_file: PathBuf,
+        catalog: PathBuf,
+        /// Sign a v2 inference catalog with reassignable replica slots.
+        #[arg(long)]
+        elastic: bool,
+    },
     /// Sign a coordinator authority record using the project key.
     SignAuthority {
         key_file: PathBuf,
@@ -89,6 +95,12 @@ enum Command {
         project_key: PublicKey,
         signed_authority: PathBuf,
     },
+    /// Apply a project-signed promotion to the standby's verified head.
+    PromoteStandby {
+        coordinator: PathBuf,
+        project_key: PublicKey,
+        signed_authority: PathBuf,
+    },
     /// Print leases and accepted results for the pinned project.
     Status {
         coordinator: PathBuf,
@@ -108,7 +120,7 @@ enum Command {
     ServeStandby(remote::ServeStandby),
     /// Claim tasks and exchange verified artifacts with a remote coordinator.
     #[cfg(feature = "network")]
-    WorkRemote(remote::Work),
+    WorkRemote(Box<remote::Work>),
 }
 
 fn main() -> Result<()> {
@@ -120,9 +132,18 @@ fn main() -> Result<()> {
             let key = SigningKey::from_bytes(&seed);
             writeln!(io::stdout().lock(), "{}", PublicKey::from(&key))?;
         }
-        Command::SignProject { key_file, catalog } => {
+        Command::SignProject {
+            key_file,
+            catalog,
+            elastic,
+        } => {
             let project = serde_json::from_reader(File::open(catalog)?)?;
-            let signed = SignedProject::sign(project, &read_key(&key_file)?)?;
+            let key = read_key(&key_file)?;
+            let signed = if elastic {
+                SignedProject::sign_elastic(project, &key)?
+            } else {
+                SignedProject::sign(project, &key)?
+            };
             print_json(&signed)?;
         }
         Command::SignAuthority {
@@ -201,6 +222,15 @@ fn main() -> Result<()> {
         } => Coordinator::bootstrap_standby(
             &active,
             &standby,
+            project_key,
+            serde_json::from_reader(File::open(signed_authority)?)?,
+        )?,
+        Command::PromoteStandby {
+            coordinator,
+            project_key,
+            signed_authority,
+        } => Coordinator::promote_standby(
+            &coordinator,
             project_key,
             serde_json::from_reader(File::open(signed_authority)?)?,
         )?,

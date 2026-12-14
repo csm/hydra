@@ -48,9 +48,12 @@ pub(crate) enum Command {
         plan: PathBuf,
         coordinator: PathBuf,
         project_key_file: PathBuf,
-        /// Three distinct enrolled worker keys in scheduling order.
+        /// Distinct enrolled worker keys in scheduling order. Use four or more for failover.
         #[arg(long, required = true, value_delimiter = ',')]
         workers: Vec<PublicKey>,
+        /// Publish a v2 inference catalog with reassignable replica slots.
+        #[arg(long)]
+        elastic: bool,
         #[arg(long, default_value_t = 1)]
         generation: u64,
     },
@@ -101,6 +104,7 @@ impl Command {
                 coordinator,
                 project_key_file,
                 workers,
+                elastic,
                 generation,
             } => {
                 let dataset = load_dataset(&dataset)?;
@@ -112,14 +116,16 @@ impl Command {
                     input: shard.artifact,
                     recipe: Recipe::Gsm8k(Box::new(plan.recipe.clone())),
                 });
-                let catalog = SignedProject::sign(
-                    Project {
-                        generation,
-                        workers,
-                        tasks: tasks.collect(),
-                    },
-                    &key,
-                )?;
+                let project = Project {
+                    generation,
+                    workers,
+                    tasks: tasks.collect(),
+                };
+                let catalog = if elastic {
+                    SignedProject::sign_elastic(project, &key)?
+                } else {
+                    SignedProject::sign(project, &key)?
+                };
                 let cache = Cache::open(coordinator.join("artifacts"))?;
                 for shard in plan.shards {
                     cache.import(shard.artifact, serde_json::to_vec(&shard.input)?.as_slice())?;

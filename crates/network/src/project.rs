@@ -62,8 +62,24 @@ pub async fn fetch(
     project: PublicKey,
     replay: Arc<ReplayGuard>,
 ) -> Result<SignedProject> {
+    fetch_in_generation(transport, publisher, project, replay, None).await
+}
+
+/// Fetch a catalog scoped to a generation already authenticated by the caller.
+pub async fn fetch_in_generation(
+    transport: &Transport,
+    publisher: EndpointAddr,
+    project: PublicKey,
+    replay: Arc<ReplayGuard>,
+    generation: Option<u64>,
+) -> Result<SignedProject> {
     let response = transport.call(publisher, &fetch_request(project)).await?;
-    let catalog = serde_json::from_slice(&response).context("decode signed project")?;
+    let catalog: SignedProject =
+        serde_json::from_slice(&response).context("decode signed project")?;
+    ensure!(
+        generation.is_none_or(|generation| catalog.project.generation == generation),
+        "authority generation differs from the catalog"
+    );
     tokio::task::spawn_blocking(move || {
         replay.verify_and_record(&catalog, project)?;
         Ok(catalog)

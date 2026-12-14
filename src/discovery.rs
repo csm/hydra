@@ -228,23 +228,27 @@ pub(crate) async fn serve_coordinator(
     .context("join active coordinator verification")??;
     let mut coordinator = coordinator.with_max_output_bytes(max_output_bytes);
     let loopback = network.loopback;
+    let standby = authority
+        .as_ref()
+        .and_then(|signed| signed.authority.standby);
     ensure!(
-        standby_loopback_peer.is_some() == (loopback && authority.is_some()),
+        standby_loopback_peer.is_some() == (loopback && standby.is_some()),
         "replicated loopback serving requires --standby-loopback-peer"
     );
-    let limits = if authority.is_some() {
+    let limits = if standby.is_some() {
         replication::limits()
     } else {
         Limits::default()
     };
     let transport = Arc::new(
         network
-            .bind(Some(key), true, authority.is_some(), limits)
+            .bind(Some(key), true, standby.is_some(), limits)
             .await?,
     );
-    if let Some(authority) = authority {
-        let authority = authority.authority;
-        let standby = authority.standby.context("authority has no standby")?;
+    if let Some(authority) = &authority
+        && let Some(standby) = standby
+    {
+        let authority = &authority.authority;
         let mut peer = EndpointAddr::new(EndpointId::from_bytes(&standby.0)?);
         if let Some(addr) = standby_loopback_peer {
             ensure!(
@@ -260,6 +264,11 @@ pub(crate) async fn serve_coordinator(
             authority.generation,
             authority.epoch,
         ));
+    } else if let Some(authority) = authority {
+        eprintln!(
+            "coordinator durability=single-copy epoch={}",
+            authority.authority.epoch
+        );
     }
     serve(
         &transport,
@@ -342,7 +351,16 @@ async fn serve(
         let catalog = catalog.clone();
         let coordinator = coordinator.clone();
         async move {
-            if request.first() == Some(&remote::WORK_OPERATION) {
+            if request.first() == Some(&remote::AUTHORITY_OPERATION) {
+                ensure!(request[1..] == project_key.0, "unknown authority project");
+                let coordinator =
+                    coordinator.context("authority is unavailable on this publisher")?;
+                tokio::task::spawn_blocking(move || {
+                    Ok(serde_json::to_vec(&coordinator.current_authority()?)?)
+                })
+                .await
+                .context("join authority request")?
+            } else if request.first() == Some(&remote::WORK_OPERATION) {
                 let coordinator =
                     coordinator.context("work RPC is unavailable on this publisher")?;
                 tokio::task::spawn_blocking(move || {
@@ -353,7 +371,7 @@ async fn serve(
             } else {
                 let response = catalog.respond(&request)?;
                 if let Some(coordinator) = coordinator {
-                    tokio::task::spawn_blocking(move || coordinator.confirm_authority())
+                    tokio::task::spawn_blocking(move || coordinator.current_authority())
                         .await
                         .context("join catalog authority check")??;
                 }
@@ -370,8 +388,8 @@ async fn serve(
                 let coordinator = download_coordinator.clone();
                 async move {
                     tokio::task::spawn_blocking(move || -> Result<Box<dyn Source>> {
-                        let request =
-                            serde_json::from_slice(&request).context("decode bulk request")?;
+                        let (epoch, request) =
+                            remote::decode_request(&request).context("decode bulk request")?;
                         let worker = PublicKey(*peer.as_bytes());
                         // Authorization happens once, when the stream opens. Artifacts
                         // are immutable and content-addressed, so it is fine for the
@@ -379,12 +397,12 @@ async fn serve(
                         // the receiver verifies the digest before it publishes.
                         let artifact = match request {
                             BulkRequest::Input { lease } => {
-                                coordinator.authorize_input(worker, lease)?
+                                coordinator.authorize_input(worker, lease, epoch)?
                             }
                             BulkRequest::Model {
                                 project,
                                 generation,
-                            } => coordinator.authorize_model(worker, project, generation)?,
+                            } => coordinator.authorize_model(worker, project, generation, epoch)?,
                         };
                         let file = coordinator.open_input(artifact)?;
                         Ok(Box::new(FileSource::new(file)?))
@@ -400,11 +418,11 @@ async fn serve(
                 let coordinator = coordinator.clone();
                 async move {
                     tokio::task::spawn_blocking(move || -> Result<Box<dyn UploadSink>> {
-                        let UploadRequest { result } = serde_json::from_slice(&request)
+                        let (epoch, UploadRequest { result }) = remote::decode_request(&request)
                             .context("decode result upload request")?;
                         let worker = PublicKey(*peer.as_bytes());
                         Ok(Box::new(
-                            coordinator.begin_output_upload(worker, result, size)?,
+                            coordinator.begin_output_upload(worker, result, size, epoch)?,
                         ))
                     })
                     .await
@@ -457,7 +475,7 @@ async fn advertise_and_wait(router: Router, loopback: bool, limits: Limits) -> R
 impl Fetch {
     pub(crate) async fn run(self) -> Result<()> {
         let reader = self.connect(None).await?;
-        let catalog = reader.fetch().await;
+        let catalog = reader.fetch(None).await;
         let shutdown = reader.transport.shutdown().await;
         let catalog = catalog?;
         shutdown?;
@@ -496,12 +514,21 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) async fn fetch(&self) -> Result<SignedProject> {
-        project::fetch(
+    pub(crate) fn project_key(&self) -> PublicKey {
+        self.project_key
+    }
+
+    pub(crate) fn recorded_generation(&self) -> Result<Option<u64>> {
+        self.replay.recorded_generation(self.project_key)
+    }
+
+    pub(crate) async fn fetch(&self, generation: Option<u64>) -> Result<SignedProject> {
+        project::fetch_in_generation(
             &self.transport,
             self.publisher.clone(),
             self.project_key,
             self.replay.clone(),
+            generation,
         )
         .await
     }

@@ -1,4 +1,8 @@
+mod routes;
+mod state;
+
 use std::{
+    fs::File,
     io,
     net::SocketAddr,
     path::PathBuf,
@@ -15,8 +19,10 @@ use hydra_network::{
 };
 use hydra_protocol::{
     ArtifactRef, PublicKey, Recipe, SignedProject, SignedResult,
-    work::{Assignment, BulkRequest, LeaseRef, Request, UploadRequest},
+    authority::SignedAuthority,
+    work::{Assignment, BulkRequest, EpochRequest, LeaseRef, Request, UploadRequest},
 };
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     coordinator::{Coordinator, DEFAULT_MAX_OUTPUT_BYTES},
@@ -25,9 +31,14 @@ use crate::{
     print_json, read_key,
     worker::Worker,
 };
+use routes::Routes;
+use state::WorkerState;
 
-// The byte after this marker is the start of a JSON protocol work request.
 pub(crate) const WORK_OPERATION: u8 = 2;
+pub(crate) const AUTHORITY_OPERATION: u8 = 4;
+// Standalone messages remain bare JSON. Replicated work and bulk messages
+// start with this version byte followed by the JSON epoch envelope.
+const EPOCH_VERSION: u8 = 1;
 const SYNC_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
 const FETCH_RETRIES: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(500);
@@ -69,6 +80,12 @@ pub(crate) struct Work {
     /// The enrolled signing key, also used to authenticate the worker endpoint.
     worker_key_file: PathBuf,
     cache: PathBuf,
+    /// Project-signed authority record supplying initial failover candidates.
+    #[arg(long)]
+    authority: Option<PathBuf>,
+    /// Socket of the alternate signed coordinator in loopback mode.
+    #[arg(long, requires = "loopback")]
+    standby_loopback_peer: Option<SocketAddr>,
     /// Process at most one task and exit.
     #[arg(long)]
     once: bool,
@@ -121,7 +138,7 @@ pub(crate) fn respond(
         request.len() <= MAX_WORK_REQUEST_BYTES,
         "work request exceeds size limit"
     );
-    let request: Request = serde_json::from_slice(request).context("decode work request")?;
+    let (epoch, request) = decode_request(request).context("decode work request")?;
     // Iroh authenticated this Ed25519 key during the handshake. The work
     // request has no caller-supplied worker ID.
     let worker = PublicKey(*peer.as_bytes());
@@ -130,28 +147,57 @@ pub(crate) fn respond(
             project,
             generation,
         } => Ok(serde_json::to_vec(
-            &coordinator.claim_remote(worker, project, generation)?,
+            &coordinator.claim_remote(worker, project, generation, epoch)?,
         )?),
         Request::Submit { result, output } => {
-            coordinator.submit_remote(worker, result, &output)?;
+            coordinator.submit_remote(worker, result, &output, epoch)?;
             Ok(Vec::new())
         }
+        Request::PendingResultObsolete { result } => Ok(serde_json::to_vec(
+            &coordinator.pending_result_obsolete(worker, &result, epoch)?,
+        )?),
     }
 }
 
 impl Work {
     pub(crate) async fn run(self) -> Result<()> {
         let key = read_key(&self.worker_key_file)?;
+        let seed: Option<SignedAuthority> = self
+            .authority
+            .map(|path| {
+                serde_json::from_reader(File::open(path).context("open worker authority")?)
+                    .context("read worker authority")
+            })
+            .transpose()?;
         let reader = self
             .reader
             .connect(Some(SecretKey::from_bytes(&key.to_bytes())))
             .await?;
+        let mut routes = Routes::new(reader, self.standby_loopback_peer)?;
         let outcome = async {
-            let catalog = reader.fetch().await?;
-            ensure!(
-                catalog.project.workers.contains(&PublicKey::from(&key)),
-                "worker is outside the project allowlist"
-            );
+            let worker_id = PublicKey::from(&key);
+            let (catalog, state) =
+                start_session(&mut routes, &self.cache, worker_id, seed, self.once).await?;
+            let mut session = Session {
+                routes: &mut routes,
+                state,
+            };
+            let cache = Cache::open(&self.cache)?;
+            if session.state.pending().is_some() {
+                loop {
+                    match session.retry_pending(&cache).await {
+                        Ok(Some(result)) => {
+                            print_json(&result)?;
+                            if self.once {
+                                return Ok(());
+                            }
+                            break;
+                        }
+                        Ok(None) => break,
+                        Err(error) => retry_worker_error(error, self.once).await?,
+                    }
+                }
+            }
             let model = catalog
                 .project
                 .tasks
@@ -172,14 +218,25 @@ impl Work {
                 match std::fs::symlink_metadata(path) {
                     Ok(_) => true,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        fetch_model(
-                            &reader,
-                            &prepared.cache,
-                            &catalog,
-                            recipe,
-                            self.interrupt_model_after,
-                        )
-                        .await?;
+                        loop {
+                            let attempt = async {
+                                let epoch = session.refresh(catalog.project.generation).await?;
+                                fetch_model(
+                                    &session.routes.reader,
+                                    &prepared.cache,
+                                    &catalog,
+                                    recipe,
+                                    self.interrupt_model_after,
+                                    epoch,
+                                )
+                                .await
+                            }
+                            .await;
+                            match attempt {
+                                Ok(()) => break,
+                                Err(error) => retry_worker_error(error, self.once).await?,
+                            }
+                        }
                         false
                     }
                     Err(error) => return Err(error).context("inspect cached inference model"),
@@ -197,7 +254,7 @@ impl Work {
                 ));
             }
             run_worker(
-                &reader,
+                &mut session,
                 &catalog,
                 &Arc::new(worker),
                 self.once,
@@ -207,9 +264,145 @@ impl Work {
             .await
         }
         .await;
-        let shutdown = reader.transport.shutdown().await;
+        let shutdown = routes.reader.transport.shutdown().await;
         outcome.and(shutdown)
     }
+}
+
+struct Session<'a> {
+    routes: &'a mut Routes,
+    state: WorkerState,
+}
+
+impl Session<'_> {
+    async fn refresh(&mut self, generation: u64) -> Result<Option<u64>> {
+        self.state.sync()?;
+        let authority = self
+            .routes
+            .refresh(self.state.authority(), Some(generation))
+            .await?;
+        if let Some(authority) = authority {
+            let epoch = authority.authority.epoch;
+            if self.state.authority() != Some(&authority) {
+                self.state.remember_authority(authority)?;
+            }
+            Ok(Some(epoch))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn retry_pending(&mut self, cache: &Cache) -> Result<Option<SignedResult>> {
+        self.state.sync()?;
+        let Some(result) = self.state.pending().cloned() else {
+            return Ok(None);
+        };
+        let epoch = self.refresh(result.result.generation).await?;
+        let reader = &self.routes.reader;
+        match upload_output(reader, cache, &result, epoch).await {
+            Ok(()) => {
+                self.state.clear_pending()?;
+                Ok(Some(result))
+            }
+            Err(error) if error.is::<Refused>() => {
+                let request = Request::PendingResultObsolete { result };
+                let reply = call(reader, &encode_work(&request, epoch)?)
+                    .await
+                    .context("check pending result after upload refusal")?;
+                if serde_json::from_slice::<bool>(&reply).context("decode pending result status")? {
+                    self.state.clear_pending()?;
+                    eprintln!("coordinator retired the pending result: {error:#}");
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+async fn start_session(
+    routes: &mut Routes,
+    cache_root: &std::path::Path,
+    worker: PublicKey,
+    seed: Option<SignedAuthority>,
+    once: bool,
+) -> Result<(SignedProject, WorkerState)> {
+    let project = routes.reader.project_key();
+    let recorded = routes.reader.recorded_generation()?;
+    if let Some(seed) = &seed {
+        routes.verify_seed(seed)?;
+    }
+    let generation = recorded
+        .into_iter()
+        .chain(seed.iter().map(|signed| signed.authority.generation))
+        .max();
+    let mut state = generation
+        .map(|generation| WorkerState::open(cache_root, project, generation, worker))
+        .transpose()?;
+    let saved = state.as_ref().and_then(WorkerState::authority);
+    let floor = match (
+        saved,
+        seed.as_ref()
+            .filter(|signed| Some(signed.authority.generation) == generation),
+    ) {
+        (Some(saved), Some(seed)) => {
+            ensure!(
+                saved.authority.epoch != seed.authority.epoch || saved == seed,
+                "supplied authority conflicts at recorded epoch"
+            );
+            Some(if saved.authority.epoch >= seed.authority.epoch {
+                saved
+            } else {
+                seed
+            })
+        }
+        (saved, seed) => saved.or(seed),
+    };
+    let (catalog, authority) = loop {
+        let attempt = async {
+            let authority = routes
+                .refresh(floor, floor.map(|signed| signed.authority.generation))
+                .await?;
+            let catalog = routes
+                .reader
+                .fetch(authority.as_ref().map(|signed| signed.authority.generation))
+                .await?;
+            Ok((catalog, authority))
+        }
+        .await;
+        match attempt {
+            Ok(started) => break started,
+            Err(error) => retry_worker_error(error, once).await?,
+        }
+    };
+    ensure!(
+        catalog.project.workers.contains(&worker),
+        "worker is outside the project allowlist"
+    );
+    if Some(catalog.project.generation) != generation {
+        state = Some(WorkerState::open(
+            cache_root,
+            project,
+            catalog.project.generation,
+            worker,
+        )?);
+    }
+    let mut state = state.context("worker state is missing for the verified catalog")?;
+    if let Some(authority) = authority {
+        state.remember_authority(authority)?;
+    }
+    Ok((catalog, state))
+}
+
+async fn retry_worker_error(error: anyhow::Error, once: bool) -> Result<()> {
+    if once || error.is::<InterruptedForTesting>() {
+        return Err(error);
+    }
+    eprintln!("remote worker: {error:#}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(())
 }
 
 async fn fetch_model(
@@ -218,6 +411,7 @@ async fn fetch_model(
     catalog: &SignedProject,
     recipe: &hydra_protocol::inference::InferenceRecipe,
     interrupt: Option<u64>,
+    epoch: Option<u64>,
 ) -> Result<()> {
     let mut partial = match cache.partial(recipe.model) {
         Ok(partial) => partial,
@@ -228,10 +422,13 @@ async fn fetch_model(
     };
     let starting_offset = partial.offset();
     let started = Instant::now();
-    let request = serde_json::to_vec(&BulkRequest::Model {
-        project: catalog.signer,
-        generation: catalog.project.generation,
-    })
+    let request = encode_request(
+        &BulkRequest::Model {
+            project: catalog.signer,
+            generation: catalog.project.generation,
+        },
+        epoch,
+    )
     .context("encode model request")?;
     let outcome = download(
         reader,
@@ -265,7 +462,7 @@ async fn fetch_model(
 }
 
 async fn run_worker(
-    reader: &Reader,
+    session: &mut Session<'_>,
     catalog: &SignedProject,
     worker: &Arc<Worker>,
     once: bool,
@@ -273,11 +470,13 @@ async fn run_worker(
     interrupt: Option<u64>,
 ) -> Result<()> {
     loop {
-        match run_once(reader, catalog, worker, max_input_bytes, interrupt).await {
+        match run_once(session, catalog, worker, max_input_bytes, interrupt).await {
             Ok(Some(result)) => print_json(&result)?,
             Ok(None) => {}
-            Err(error) if once => return Err(error),
-            Err(error) => eprintln!("remote worker: {error:#}"),
+            Err(error) => {
+                retry_worker_error(error, once).await?;
+                continue;
+            }
         }
         if once {
             return Ok(());
@@ -287,17 +486,25 @@ async fn run_worker(
 }
 
 async fn run_once(
-    reader: &Reader,
+    session: &mut Session<'_>,
     catalog: &SignedProject,
     worker: &Arc<Worker>,
     max_input_bytes: u64,
     interrupt: Option<u64>,
 ) -> Result<Option<SignedResult>> {
+    if let Some(result) = session.retry_pending(&worker.cache).await? {
+        return Ok(Some(result));
+    }
+    let epoch = session.refresh(catalog.project.generation).await?;
+    let reader = &session.routes.reader;
     worker.verify_before_claim()?;
-    let claim = encode(&Request::Claim {
-        project: catalog.signer,
-        generation: catalog.project.generation,
-    })?;
+    let claim = encode_work(
+        &Request::Claim {
+            project: catalog.signer,
+            generation: catalog.project.generation,
+        },
+        epoch,
+    )?;
     let response = call(reader, &claim).await.context("claim remote task")?;
     let Some(assignment): Option<Assignment> =
         serde_json::from_slice(&response).context("decode assignment")?
@@ -327,6 +534,7 @@ async fn run_once(
         LeaseRef::from(&assignment),
         input,
         interrupt,
+        epoch,
     )
     .await
     .with_context(|| format!("fetch input for task {}", assignment.task.id))?;
@@ -335,17 +543,30 @@ async fn run_once(
     let result = tokio::task::spawn_blocking(move || executor.execute(&assignment))
         .await
         .context("join worker execution")??;
-    upload_output(reader, &worker.cache, &result)
+    worker.cache.verify_durable(&result.result.output)?;
+    session.state.remember_pending(result)?;
+    session
+        .retry_pending(&worker.cache)
         .await
-        .with_context(|| format!("submit remote result for task {task}"))?;
-    Ok(Some(result))
+        .with_context(|| format!("submit remote result for task {task}"))
 }
 
-async fn upload_output(reader: &Reader, cache: &Cache, result: &SignedResult) -> Result<()> {
-    let request = serde_json::to_vec(&UploadRequest {
-        result: result.clone(),
-    })
+async fn upload_output(
+    reader: &Reader,
+    cache: &Cache,
+    result: &SignedResult,
+    epoch: Option<u64>,
+) -> Result<()> {
+    let request = encode_request(
+        &UploadRequest {
+            result: result.clone(),
+        },
+        epoch,
+    )
     .context("encode result upload request")?;
+    cache
+        .verify(result.result.output)
+        .context("verify pending output")?;
     let send = async || {
         let source = FileSource::new(cache.open_reader(result.result.output)?)?;
         reader
@@ -364,10 +585,30 @@ async fn upload_output(reader: &Reader, cache: &Cache, result: &SignedResult) ->
     }
 }
 
-fn encode(request: &Request) -> Result<Vec<u8>> {
+fn encode_work(request: &Request, epoch: Option<u64>) -> Result<Vec<u8>> {
     let mut bytes = vec![WORK_OPERATION];
-    serde_json::to_writer(&mut bytes, request).context("encode work request")?;
+    bytes.extend(encode_request(request, epoch).context("encode work request")?);
     Ok(bytes)
+}
+
+fn encode_request<T: Serialize>(request: &T, epoch: Option<u64>) -> Result<Vec<u8>> {
+    if let Some(epoch) = epoch {
+        let mut bytes = vec![EPOCH_VERSION];
+        serde_json::to_writer(&mut bytes, &EpochRequest { epoch, request })?;
+        Ok(bytes)
+    } else {
+        Ok(serde_json::to_vec(request)?)
+    }
+}
+
+pub(crate) fn decode_request<T: DeserializeOwned>(bytes: &[u8]) -> Result<(Option<u64>, T)> {
+    if let Some(body) = bytes.strip_prefix(&[EPOCH_VERSION]) {
+        let EpochRequest { epoch, request } = serde_json::from_slice(body)?;
+        ensure!(epoch > 0, "work authority epoch must be positive");
+        Ok((Some(epoch), request))
+    } else {
+        Ok((None, serde_json::from_slice(bytes)?))
+    }
 }
 
 async fn call(reader: &Reader, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -380,6 +621,7 @@ async fn fetch_input(
     lease: LeaseRef,
     input: ArtifactRef,
     interrupt: Option<u64>,
+    epoch: Option<u64>,
 ) -> Result<()> {
     let cached = cache.clone();
     match tokio::task::spawn_blocking(move || cached.verify(input)).await? {
@@ -403,7 +645,7 @@ async fn fetch_input(
         );
     }
     let request =
-        serde_json::to_vec(&BulkRequest::Input { lease }).context("encode bulk request")?;
+        encode_request(&BulkRequest::Input { lease }, epoch).context("encode bulk request")?;
     let outcome = download(reader, &mut partial, &request, input, interrupt, "input").await;
     // Retain every byte received so far, whether or not the transfer finished.
     let synced = partial.sync().context("sync partial input");

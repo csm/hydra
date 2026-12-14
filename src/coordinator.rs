@@ -65,6 +65,7 @@ pub(crate) struct OutputUpload {
     file: File,
     received: u64,
     inference: bool,
+    epoch: Option<u64>,
     _permit: UploadPermit,
 }
 
@@ -78,6 +79,8 @@ pub(crate) struct Coordinator {
     active_uploads: Arc<AtomicUsize>,
     #[cfg(feature = "network")]
     standby: Option<crate::replication::Link>,
+    #[cfg(feature = "network")]
+    serving_endpoint: Option<PublicKey>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -178,6 +181,8 @@ impl Coordinator {
             active_uploads: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "network")]
             standby: None,
+            #[cfg(feature = "network")]
+            serving_endpoint: None,
         })
     }
 
@@ -200,12 +205,48 @@ impl Coordinator {
     }
 
     #[cfg(feature = "network")]
-    pub fn confirm_authority(&self) -> Result<()> {
+    pub fn current_authority(&self) -> Result<Option<hydra_protocol::authority::SignedAuthority>> {
         let _lock = self.lock()?;
-        if self.standby.is_some() || revision::exists(&self.root)? {
-            self.load()?;
+        if !revision::exists(&self.root)? {
+            self.load_standalone()?;
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(self.serving_head()?.authority))
+    }
+
+    #[cfg(feature = "network")]
+    fn load_for_epoch(&self, epoch: Option<u64>) -> Result<State> {
+        if revision::exists(&self.root)? {
+            let head = self.serving_head()?;
+            ensure!(
+                epoch == Some(head.authority.authority.epoch),
+                "coordinator epoch mismatch"
+            );
+            Ok(head.state)
+        } else {
+            ensure!(epoch.is_none(), "standalone coordinator requires no epoch");
+            self.load_standalone()
+        }
+    }
+
+    #[cfg(feature = "network")]
+    pub fn pending_result_obsolete(
+        &self,
+        worker: PublicKey,
+        result: &SignedResult,
+        epoch: Option<u64>,
+    ) -> Result<bool> {
+        let _lock = self.lock()?;
+        let state = self.load_for_epoch(epoch)?;
+        ensure!(
+            worker == result.signer,
+            "connection identity does not match result signer"
+        );
+        result.verify()?;
+        state.authorize(worker)?;
+        state.lookup_task(result_ref(result))?;
+        let now = now_ms()?;
+        Ok(state.submission(result, now).is_err())
     }
 
     #[cfg(feature = "network")]
@@ -214,9 +255,10 @@ impl Coordinator {
         worker: PublicKey,
         project: PublicKey,
         generation: u64,
+        epoch: Option<u64>,
     ) -> Result<Option<hydra_protocol::work::Assignment>> {
         let _lock = self.lock()?;
-        let mut state = self.load()?;
+        let mut state = self.load_for_epoch(epoch)?;
         state.authorize(worker)?;
         ensure!(project == state.project.signer, "project key mismatch");
         ensure!(
@@ -250,9 +292,14 @@ impl Coordinator {
 
     #[cfg(feature = "network")]
     /// Check that `lease` is live for `worker` and return its task input.
-    pub fn authorize_input(&self, worker: PublicKey, lease: LeaseRef) -> Result<ArtifactRef> {
+    pub fn authorize_input(
+        &self,
+        worker: PublicKey,
+        lease: LeaseRef,
+        epoch: Option<u64>,
+    ) -> Result<ArtifactRef> {
         let _lock = self.lock()?;
-        let state = self.load()?;
+        let state = self.load_for_epoch(epoch)?;
         state.authorize(worker)?;
         let (index, task) = state.lookup_task(lease)?;
         state.check_lease(index, task.id, worker, lease.attempt, now_ms()?)?;
@@ -266,9 +313,10 @@ impl Coordinator {
         worker: PublicKey,
         project: PublicKey,
         generation: u64,
+        epoch: Option<u64>,
     ) -> Result<ArtifactRef> {
         let _lock = self.lock()?;
-        let state = self.load()?;
+        let state = self.load_for_epoch(epoch)?;
         state.authorize(worker)?;
         ensure!(project == state.project.signer, "project key mismatch");
         ensure!(
@@ -301,6 +349,7 @@ impl Coordinator {
         worker: PublicKey,
         result: SignedResult,
         size: u64,
+        epoch: Option<u64>,
     ) -> Result<OutputUpload> {
         ensure!(
             worker == result.signer,
@@ -318,7 +367,7 @@ impl Coordinator {
         let permit = UploadPermit::acquire(&self.active_uploads)?;
         let inference = {
             let _lock = self.lock()?;
-            let state = self.load()?;
+            let state = self.load_for_epoch(epoch)?;
             state.submission(&result, now_ms()?)?;
             state.replicas.contains_key(&result.result.task)
         };
@@ -328,6 +377,7 @@ impl Coordinator {
             file: tempfile::tempfile_in(self.root.join("artifacts"))?,
             received: 0,
             inference,
+            epoch,
             _permit: permit,
         })
     }
@@ -338,12 +388,13 @@ impl Coordinator {
         worker: PublicKey,
         result: SignedResult,
         output: &[u8],
+        epoch: Option<u64>,
     ) -> Result<()> {
         ensure!(
             worker == result.signer,
             "connection identity does not match result signer"
         );
-        self.submit_bytes(result, output)
+        self.submit_bytes(result, output, epoch)
     }
 
     pub fn authorize(&self, worker: PublicKey) -> Result<()> {
@@ -377,9 +428,9 @@ impl Coordinator {
     }
 
     #[cfg(feature = "network")]
-    fn submit_bytes(&self, result: SignedResult, bytes: &[u8]) -> Result<()> {
+    fn submit_bytes(&self, result: SignedResult, bytes: &[u8], epoch: Option<u64>) -> Result<()> {
         let _lock = self.lock()?;
-        let mut state = self.load()?;
+        let mut state = self.load_for_epoch(epoch)?;
         match state.submission(&result, now_ms()?)? {
             Submission::Replay => {
                 // Verify the supplied bytes on an idempotent replay, too.
@@ -445,10 +496,13 @@ impl Coordinator {
                         .copied()
                         .filter(|lease| now < lease.expires_at_ms),
                     accepted: state.accepted.get(&task.id).cloned(),
-                    inference: state
-                        .replicas
-                        .get(&task.id)
-                        .map(|replicas| replicas.status(state.workers(index), now)),
+                    inference: state.replicas.get(&task.id).map(|replicas| {
+                        replicas.status(
+                            state.workers(index),
+                            now,
+                            state.project.uses_elastic_replicas(),
+                        )
+                    }),
                 })
                 .collect(),
         })
@@ -485,7 +539,9 @@ impl Coordinator {
                 );
                 let (stored_index, _) = state.lookup_task(result_ref(signed))?;
                 ensure!(
-                    stored_index == index && signed.signer == workers[slot],
+                    stored_index == index
+                        && (state.project.uses_elastic_replicas()
+                            || signed.signer == workers[slot]),
                     "replica evidence does not match signed work"
                 );
                 let output = signed.result.output;
@@ -552,25 +608,8 @@ impl Coordinator {
                         models.push(model);
                     }
                 }
-                let replicas = &state.replicas[&task.id];
-                let workers = state.workers(index);
-                for (slot, worker) in workers.iter().enumerate() {
-                    let replica = replicas.slot(slot);
-                    if let Some(lease) = replica.lease {
-                        ensure!(
-                            replica.accepted.is_none(),
-                            "task {} replica {slot} has both lease and result",
-                            task.id
-                        );
-                        ensure!(
-                            replicas.eligible(slot)
-                                && lease.worker == *worker
-                                && lease.attempt > 0
-                                && lease.attempt <= state.last_attempt,
-                            "invalid lease for task {} replica {slot}",
-                            task.id
-                        );
-                    }
+                if !state.project.uses_elastic_replicas() {
+                    state.verify_replica_leases(index, task, false)?;
                 }
             } else if verify_inputs {
                 self.cache
@@ -644,11 +683,26 @@ impl Coordinator {
 
     fn load(&self) -> Result<State> {
         #[cfg(feature = "network")]
-        if let Some(standby) = &self.standby {
-            return Ok(self.reconcile(standby)?.state);
+        if revision::exists(&self.root)? && self.serving_endpoint.is_some() {
+            return Ok(self.serving_head()?.state);
         }
         self.require_standalone()?;
         self.load_standalone()
+    }
+
+    #[cfg(feature = "network")]
+    fn serving_head(&self) -> Result<Head> {
+        if let Some(standby) = &self.standby {
+            return self.reconcile(standby);
+        }
+        let head = Head::load(&self.root, self.trusted_project)?;
+        ensure!(
+            self.serving_endpoint == Some(head.authority.authority.active)
+                && head.authority.authority.standby.is_none(),
+            "coordinator is not the promoted active"
+        );
+        Head::sync(&self.root)?;
+        Ok(head)
     }
 
     fn require_standalone(&self) -> Result<()> {
@@ -669,7 +723,7 @@ impl Coordinator {
 
     fn sync_state(&self) -> Result<()> {
         #[cfg(feature = "network")]
-        if self.standby.is_some() {
+        if self.serving_endpoint.is_some() && revision::exists(&self.root)? {
             return Head::sync(&self.root);
         }
         File::open(self.state_path())?.sync_all()?;
@@ -681,6 +735,17 @@ impl Coordinator {
         #[cfg(feature = "network")]
         if let Some(standby) = &self.standby {
             return self.replicate(standby, state);
+        }
+        #[cfg(feature = "network")]
+        if revision::exists(&self.root)? {
+            let head = self.serving_head()?;
+            let now = now_ms()?;
+            for result in state.new_evidence(&head.state) {
+                head.state.submission(result, now)?;
+            }
+            let revision = head.revision.checked_add(1).context("revision overflow")?;
+            let candidate = Head::new(head.authority, revision, state.clone())?;
+            return candidate.publish(&self.root, false);
         }
         let mut temp = NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(temp.as_file_mut(), state)?;
@@ -718,12 +783,14 @@ impl hydra_network::bulk::UploadSink for OutputUpload {
         if self.inference {
             let mut bytes = Vec::new();
             self.file.take(output.size + 1).read_to_end(&mut bytes)?;
-            return self.coordinator.submit_bytes(self.result, &bytes);
+            return self
+                .coordinator
+                .submit_bytes(self.result, &bytes, self.epoch);
         }
         // Import and its durability checks can hash large files; do so without the state lock.
         self.coordinator.cache.import(output, &mut self.file)?;
         let _lock = self.coordinator.lock()?;
-        let mut state = self.coordinator.load()?;
+        let mut state = self.coordinator.load_for_epoch(self.epoch)?;
         match state.submission(&self.result, now_ms()?)? {
             Submission::Replay => self.coordinator.sync_state(),
             Submission::Legacy => self.coordinator.commit_legacy(&mut state, self.result),
@@ -749,6 +816,54 @@ impl State {
                 }),
             "coordinator replica state does not match the catalog"
         );
+        if self.project.uses_elastic_replicas() {
+            ensure!(
+                self.leases.is_empty() && self.accepted.is_empty(),
+                "elastic catalog has standalone task state"
+            );
+            let mut lease_workers = std::collections::BTreeSet::new();
+            for (task_index, task) in self.project.project.tasks.iter().enumerate() {
+                let Some(replicas) = self.replicas.get(&task.id) else {
+                    continue;
+                };
+                let mut voters = std::collections::BTreeSet::new();
+                for (_, result) in replicas.finalized() {
+                    self.authorize(result.evidence.signer)?;
+                    ensure!(
+                        voters.insert(result.evidence.signer),
+                        "duplicate worker vote"
+                    );
+                }
+                replicas.verify_decision()?;
+                self.verify_replica_leases(task_index, task, true)?;
+                for index in 0..3 {
+                    if let Some(lease) = replicas.slot(index).lease {
+                        ensure!(
+                            !voters.contains(&lease.worker) && lease_workers.insert(lease.worker),
+                            "duplicate lease assignment or worker vote"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_replica_leases(&self, task_index: usize, task: &Task, elastic: bool) -> Result<()> {
+        let replicas = &self.replicas[&task.id];
+        for (index, worker) in self.workers(task_index).iter().enumerate() {
+            if let Some(lease) = replicas.slot(index).lease {
+                self.authorize(lease.worker)?;
+                ensure!(
+                    replicas.slot(index).accepted.is_none()
+                        && replicas.eligible(index)
+                        && (elastic || lease.worker == *worker)
+                        && lease.attempt > 0
+                        && lease.attempt <= self.last_attempt,
+                    "invalid replica lease"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -785,11 +900,15 @@ impl State {
 
     fn lease_for(&self, index: usize, task: u64, worker: PublicKey) -> Option<Lease> {
         if let Some(replicas) = self.replicas.get(&task) {
-            let slot = ReplicaSet::worker_slot(self.workers(index), worker).ok()?;
-            if !replicas.eligible(slot) {
-                return None;
+            if self.project.uses_elastic_replicas() {
+                replicas.lease_for_worker(worker).map(|(_, lease)| lease)
+            } else {
+                let slot = ReplicaSet::worker_slot(self.workers(index), worker).ok()?;
+                if !replicas.eligible(slot) {
+                    return None;
+                }
+                replicas.slot(slot).lease
             }
-            replicas.slot(slot).lease
         } else {
             self.leases.get(&task).copied()
         }
@@ -823,6 +942,10 @@ impl State {
         expires_at_ms: u64,
     ) -> Result<Option<Assignment>> {
         self.authorize(worker)?;
+        let elastic = self.project.uses_elastic_replicas();
+        if elastic && self.live_assignment(worker, now).is_some() {
+            return Ok(None);
+        }
         let available = self
             .project
             .project
@@ -831,8 +954,16 @@ impl State {
             .enumerate()
             .find_map(|(index, task)| {
                 if let Some(replicas) = self.replicas.get(&task.id) {
-                    let slot = ReplicaSet::worker_slot(self.workers(index), worker).ok()?;
-                    replicas.available(slot, now).then_some((task, Some(slot)))
+                    let slot = if elastic {
+                        replicas.available_for(worker, self.workers(index), now)?
+                    } else {
+                        let slot = ReplicaSet::worker_slot(self.workers(index), worker).ok()?;
+                        if !replicas.available(slot, now) {
+                            return None;
+                        }
+                        slot
+                    };
+                    Some((task, Some(slot)))
                 } else {
                     let available = !self.accepted.contains_key(&task.id)
                         && self
@@ -845,6 +976,11 @@ impl State {
         let Some((task, slot)) = available else {
             return Ok(None);
         };
+        if elastic {
+            for replicas in self.replicas.values_mut() {
+                replicas.clear_expired_for_worker(worker, now);
+            }
+        }
         self.last_attempt = self
             .last_attempt
             .checked_add(1)
@@ -905,7 +1041,21 @@ impl State {
                 result.output.size <= MAX_OUTCOME_BYTES,
                 "outcome exceeds size limit"
             );
-            let slot = ReplicaSet::worker_slot(self.workers(index), signed.signer)?;
+            let slot = if self.project.uses_elastic_replicas() {
+                if let Some(slot) = replicas.finalized_slot(signed.signer) {
+                    ensure!(
+                        replicas.slot(slot).accepted.as_ref().unwrap().evidence == *signed,
+                        "replica already has a finalized result"
+                    );
+                    return Ok(Submission::Replay);
+                }
+                replicas
+                    .lease_for_worker(signed.signer)
+                    .map(|(slot, _)| slot)
+                    .context("task has no lease")?
+            } else {
+                ReplicaSet::worker_slot(self.workers(index), signed.signer)?
+            };
             if let Some(accepted) = &replicas.slot(slot).accepted {
                 ensure!(
                     accepted.evidence == *signed,
@@ -993,6 +1143,127 @@ mod tests {
         inference::{BackendProfile, InferenceRecipe, ShardInput, ShardOutput, StopReason},
     };
 
+    #[cfg(feature = "network")]
+    #[test]
+    fn promotion_fences_old_leases_and_persists_single_copy_work() -> Result<()> {
+        use hydra_protocol::authority::{Authority, SignedAuthority};
+        let root = tempfile::tempdir()?;
+        let active_path = root.path().join("active");
+        let standby_path = root.path().join("standby");
+        let cache = Cache::open(active_path.join("artifacts"))?;
+        let input = cache.insert(&b"input"[..])?;
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let worker = SigningKey::from_bytes(&[12; 32]);
+        let project = PublicKey::from(&key);
+        let active = PublicKey::from(&SigningKey::from_bytes(&[13; 32]));
+        let standby = PublicKey::from(&SigningKey::from_bytes(&[14; 32]));
+        let catalog = SignedProject::sign(
+            Project {
+                generation: 1,
+                workers: vec![(&worker).into()],
+                tasks: vec![Task {
+                    id: 1,
+                    input,
+                    recipe: Recipe::Copy,
+                }],
+            },
+            &key,
+        )?;
+        Coordinator::initialize(&active_path, project, catalog, NonZeroU32::new(60).unwrap())?;
+        let original = Coordinator::open(&active_path, project)?;
+        let old = original.claim((&worker).into())?.unwrap();
+        let pair = Authority {
+            project,
+            generation: 1,
+            epoch: 1,
+            active,
+            standby: Some(standby),
+        };
+        Coordinator::bootstrap_standby(
+            &active_path,
+            &standby_path,
+            project,
+            SignedAuthority::sign(pair.clone(), &key)?,
+        )?;
+        let old_head = Head::load(&standby_path, project)?;
+        let late_candidate = Head::new(
+            old_head.authority.clone(),
+            old_head.revision + 1,
+            old_head.state.clone(),
+        )?;
+        let promotion = SignedAuthority::sign(
+            Authority {
+                epoch: 2,
+                active: standby,
+                standby: None,
+                ..pair
+            },
+            &key,
+        )?;
+        Coordinator::promote_standby(&standby_path, project, promotion.clone())?;
+        let former_standby = Coordinator::at(&standby_path, project)?;
+        assert!(
+            former_standby
+                .standby_commit(
+                    standby,
+                    active,
+                    crate::replication::Scope {
+                        project,
+                        generation: 1,
+                        epoch: 1,
+                    },
+                    old_head.revision,
+                    old_head.digest,
+                    late_candidate,
+                )
+                .is_err()
+        );
+        Coordinator::promote_standby(&standby_path, project, promotion.clone())?;
+        let (survivor, _, _) =
+            Coordinator::open_for_serving(&standby_path, project, standby, false)?;
+        assert_eq!(survivor.current_authority()?, Some(promotion));
+        assert!(
+            survivor
+                .claim_remote((&worker).into(), project, 1, None)
+                .is_err()
+        );
+        assert!(
+            survivor
+                .claim_remote((&worker).into(), project, 1, Some(1))
+                .is_err()
+        );
+        let next = survivor
+            .claim_remote((&worker).into(), project, 1, Some(2))?
+            .unwrap();
+        assert!(next.attempt > old.attempt);
+        let result = SignedResult::sign(
+            TaskResult {
+                project,
+                generation: 1,
+                task: 1,
+                attempt: next.attempt,
+                output: input,
+            },
+            &worker,
+        );
+        survivor.submit_remote((&worker).into(), result.clone(), b"input", Some(2))?;
+        drop(survivor);
+        let (reopened, _, _) =
+            Coordinator::open_for_serving(&standby_path, project, standby, false)?;
+        reopened.submit_remote((&worker).into(), result, b"input", Some(2))?;
+        assert!(
+            reopened
+                .claim_remote((&worker).into(), project, 1, Some(2))?
+                .is_none()
+        );
+        assert!(
+            original
+                .claim_remote((&worker).into(), project, 1, None)
+                .is_err()
+        );
+        Ok(())
+    }
+
     fn inference_coordinator(
         path: &Path,
         rows: u32,
@@ -1062,6 +1333,161 @@ mod tests {
             },
             worker,
         ))
+    }
+
+    #[test]
+    fn elastic_replaces_expired_initial_and_tiebreak_and_replays() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let project_key = SigningKey::from_bytes(&[1; 32]);
+        let workers = [2, 3, 4, 5].map(|id| SigningKey::from_bytes(&[id; 32]));
+        let input_cache = Cache::open(path.join("artifacts"))?;
+        let input = serde_json::to_vec(&ShardInput {
+            row: 0,
+            question: "1 + 1?".into(),
+        })?;
+        let task = Task {
+            id: 0,
+            input: input_cache.insert(input.as_slice())?,
+            recipe: Recipe::Gsm8k(Box::new(InferenceRecipe::v1())),
+        };
+        let project = SignedProject::sign_elastic(
+            Project {
+                generation: 1,
+                workers: workers.iter().map(PublicKey::from).collect(),
+                tasks: vec![task],
+            },
+            &project_key,
+        )?;
+        let pin = PublicKey::from(&project_key);
+        Coordinator::initialize(path, pin, project, LEASE_SECONDS)?;
+        let coordinator = Coordinator::open(path, pin)?;
+        let cache = Cache::open(path.join("worker-cache"))?;
+        let expired = {
+            let _lock = coordinator.lock()?;
+            let mut state = coordinator.load()?;
+            let assignment = state.claim((&workers[0]).into(), 0, 1)?.unwrap();
+            coordinator.save(&state, false)?;
+            assignment
+        };
+        let second = coordinator.claim((&workers[1]).into())?.unwrap();
+        let replacement = coordinator.claim((&workers[3]).into())?.unwrap();
+        {
+            let mut invalid = coordinator.load()?;
+            let replicas = invalid.replicas.get_mut(&0).unwrap();
+            let lease = replicas.slot(0).lease.unwrap();
+            replicas.lease(1, lease);
+            assert!(invalid.verify_shape().is_err());
+        }
+        let stale = signed_outcome(&expired, &workers[0], &cache, Outcome::ExecutionFailed)?;
+        assert!(coordinator.submit(stale, &cache).is_err());
+        let vote0 = signed_outcome(
+            &replacement,
+            &workers[3],
+            &cache,
+            completion(&replacement.task, "FINAL: 2"),
+        )?;
+        let vote1 = signed_outcome(
+            &second,
+            &workers[1],
+            &cache,
+            completion(&second.task, "FINAL: 3"),
+        )?;
+        coordinator.submit(vote0.clone(), &cache)?;
+        assert!(coordinator.claim((&workers[3]).into())?.is_none());
+        coordinator.submit(vote1.clone(), &cache)?;
+        {
+            let state = coordinator.load()?;
+            let mut duplicate_vote = state.clone();
+            let replicas = duplicate_vote.replicas.get_mut(&0).unwrap();
+            let accepted = replicas.slot(0).accepted.clone();
+            replicas.slot_mut_for_test(1).accepted = accepted;
+            assert!(duplicate_vote.verify_shape().is_err());
+            let mut duplicate_live = state.clone();
+            duplicate_live.replicas.get_mut(&0).unwrap().lease(
+                2,
+                Lease {
+                    worker: (&workers[3]).into(),
+                    attempt: duplicate_live.last_attempt,
+                    expires_at_ms: now_ms()? + 60_000,
+                },
+            );
+            assert!(duplicate_live.verify_shape().is_err());
+            let mut expired_history = state;
+            expired_history.replicas.get_mut(&0).unwrap().lease(
+                2,
+                Lease {
+                    worker: (&workers[3]).into(),
+                    attempt: expired_history.last_attempt,
+                    expires_at_ms: 0,
+                },
+            );
+            assert!(expired_history.verify_shape().is_err());
+        }
+        let old_tie = {
+            let _lock = coordinator.lock()?;
+            let mut state = coordinator.load()?;
+            let assignment = state.claim((&workers[2]).into(), 0, 1)?.unwrap();
+            coordinator.save(&state, false)?;
+            assignment
+        };
+        let tie = coordinator.claim((&workers[0]).into())?.unwrap();
+        let stale_tie = signed_outcome(&old_tie, &workers[2], &cache, Outcome::ExecutionFailed)?;
+        assert!(coordinator.submit(stale_tie, &cache).is_err());
+        let vote2 = signed_outcome(&tie, &workers[0], &cache, completion(&tie.task, "FINAL: 2"))?;
+        coordinator.submit(vote2.clone(), &cache)?;
+        let reopened = Coordinator::open(path, pin)?;
+        for vote in [vote2, vote0, vote1] {
+            reopened.submit(vote, &cache)?;
+        }
+        assert_eq!(
+            reopened
+                .observations()?
+                .iter()
+                .map(Observation::value)
+                .collect::<Vec<_>>(),
+            vec![Some("2".into()), Some("3".into()), Some("2".into())]
+        );
+        assert_eq!(
+            reopened.load()?.replicas[&0].decision(),
+            Some(&Decision::Consensus("2".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn elastic_reassignment_clears_expired_lease_across_rows() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (coordinator, workers, _) = inference_coordinator(root.path(), 2)?;
+        let mut state = coordinator.load()?;
+        state.project = SignedProject::sign_elastic(
+            state.project.project.clone(),
+            &SigningKey::from_bytes(&[1; 32]),
+        )?;
+        let first = PublicKey::from(&workers[0]);
+        let second = PublicKey::from(&workers[1]);
+        let third = PublicKey::from(&workers[2]);
+        state.claim(second, 0, 1)?.unwrap();
+        let live = state.claim(third, 0, 100)?.unwrap();
+        let old = state.claim(first, 0, 1)?.unwrap();
+        assert_eq!(old.task.id, 1);
+        let retry = state.claim(first, 2, 100)?.unwrap();
+        assert_eq!(retry.task.id, 0);
+        assert!(state.replicas[&1].lease_for_worker(first).is_none());
+        assert!(state.check_lease(1, 1, first, old.attempt, 2).is_err());
+        assert!(state.check_lease(0, 0, third, live.attempt, 2).is_ok());
+        state.verify_shape()?;
+        let mut duplicate = state.clone();
+        duplicate.replicas.get_mut(&1).unwrap().lease(
+            0,
+            Lease {
+                worker: first,
+                attempt: old.attempt,
+                expires_at_ms: 0,
+            },
+        );
+        assert!(duplicate.verify_shape().is_err());
+        Ok(())
     }
 
     #[test]
@@ -1253,17 +1679,17 @@ mod tests {
         assert!(coordinator.claim(worker)?.is_none());
         assert!(
             coordinator
-                .authorize_input(worker, LeaseRef::from(&second_attempt))
+                .authorize_input(worker, LeaseRef::from(&second_attempt), None)
                 .is_err()
         );
         assert!(
             coordinator
-                .submit_remote(worker, signed.clone(), &bytes)
+                .submit_remote(worker, signed.clone(), &bytes, None)
                 .is_err()
         );
         assert!(
             coordinator
-                .begin_output_upload(worker, signed.clone(), signed.result.output.size)
+                .begin_output_upload(worker, signed.clone(), signed.result.output.size, None)
                 .is_err()
         );
         assert_eq!(coordinator.observations()?.len(), 1);
@@ -1357,7 +1783,7 @@ mod tests {
         let worker = PublicKey::from(&workers[0]);
         let project = coordinator.project()?.signer;
         assert_eq!(
-            coordinator.authorize_model(worker, project, 1)?,
+            coordinator.authorize_model(worker, project, 1, None)?,
             InferenceRecipe::v1().model
         );
         assert!(
@@ -1365,14 +1791,19 @@ mod tests {
                 .authorize_model(
                     PublicKey::from(&SigningKey::from_bytes(&[42; 32])),
                     project,
-                    1
+                    1,
+                    None
                 )
                 .is_err()
         );
-        assert!(coordinator.authorize_model(worker, project, 2).is_err());
         assert!(
             coordinator
-                .authorize_model(worker, PublicKey::from(&workers[1]), 1)
+                .authorize_model(worker, project, 2, None)
+                .is_err()
+        );
+        assert!(
+            coordinator
+                .authorize_model(worker, PublicKey::from(&workers[1]), 1, None)
                 .is_err()
         );
 
@@ -1401,7 +1832,7 @@ mod tests {
         )?;
         assert!(
             Coordinator::open(legacy_root.path(), project)?
-                .authorize_model(worker, project, 1)
+                .authorize_model(worker, project, 1, None)
                 .is_err()
         );
         Ok(())
@@ -1439,30 +1870,37 @@ mod tests {
         )?;
         let coordinator = Coordinator::open(root.path(), project)?;
         assert_eq!(coordinator.project()?, signed_project);
-        assert!(coordinator.claim_remote(worker_id, project, 8).is_err());
+        assert!(
+            coordinator
+                .claim_remote(worker_id, project, 8, None)
+                .is_err()
+        );
         assert!(
             coordinator
                 .claim_remote(
                     PublicKey::from(&SigningKey::from_bytes(&[14; 32])),
                     project,
-                    7
+                    7,
+                    None
                 )
                 .is_err()
         );
-        let assignment = coordinator.claim_remote(worker_id, project, 7)?.unwrap();
+        let assignment = coordinator
+            .claim_remote(worker_id, project, 7, None)?
+            .unwrap();
         assert_eq!(
-            coordinator.claim_remote(worker_id, project, 7)?,
+            coordinator.claim_remote(worker_id, project, 7, None)?,
             Some(assignment.clone())
         );
         let lease = hydra_protocol::work::LeaseRef::from(&assignment);
-        assert_eq!(coordinator.authorize_input(worker_id, lease)?, input);
+        assert_eq!(coordinator.authorize_input(worker_id, lease, None)?, input);
         let mut opened = Vec::new();
         std::io::Read::read_to_end(&mut coordinator.open_input(input)?, &mut opened)?;
         assert_eq!(&opened[2..6], b"nthe");
-        assert!(coordinator.authorize_input(other_id, lease).is_err());
+        assert!(coordinator.authorize_input(other_id, lease, None).is_err());
         let mut stale = lease;
         stale.attempt += 1;
-        assert!(coordinator.authorize_input(worker_id, stale).is_err());
+        assert!(coordinator.authorize_input(worker_id, stale, None).is_err());
         {
             let _lock = coordinator.lock()?;
             let mut state = coordinator.load()?;
@@ -1470,11 +1908,16 @@ mod tests {
             coordinator.save(&state, false)?;
         }
         let coordinator = Coordinator::open(root.path(), project)?;
-        let retry = coordinator.claim_remote(other_id, project, 7)?.unwrap();
+        let retry = coordinator
+            .claim_remote(other_id, project, 7, None)?
+            .unwrap();
         assert!(retry.attempt > assignment.attempt);
-        assert!(coordinator.authorize_input(worker_id, lease).is_err());
+        assert!(coordinator.authorize_input(worker_id, lease, None).is_err());
         let retry_lease = hydra_protocol::work::LeaseRef::from(&retry);
-        assert_eq!(coordinator.authorize_input(other_id, retry_lease)?, input);
+        assert_eq!(
+            coordinator.authorize_input(other_id, retry_lease, None)?,
+            input
+        );
         let stale_bytes = blake3_recipe_output(&assignment.task).into_bytes();
         let stale_output = ArtifactRef {
             digest: Digest(*blake3::hash(&stale_bytes).as_bytes()),
@@ -1492,7 +1935,7 @@ mod tests {
         );
         assert!(
             coordinator
-                .submit_remote(worker_id, stale_result, &stale_bytes)
+                .submit_remote(worker_id, stale_result, &stale_bytes, None)
                 .is_err()
         );
         let assignment = retry;
@@ -1519,23 +1962,24 @@ mod tests {
                 .submit_remote(
                     PublicKey::from(&SigningKey::from_bytes(&[12; 32])),
                     result.clone(),
-                    &bytes
+                    &bytes,
+                    None
                 )
                 .is_err()
         );
         assert!(
             coordinator
-                .submit_remote(worker_id, result.clone(), b"wrong")
+                .submit_remote(worker_id, result.clone(), b"wrong", None)
                 .is_err()
         );
-        coordinator.submit_remote(worker_id, result.clone(), &bytes)?;
-        assert!(coordinator.authorize_input(worker_id, lease).is_err());
+        coordinator.submit_remote(worker_id, result.clone(), &bytes, None)?;
+        assert!(coordinator.authorize_input(worker_id, lease, None).is_err());
         assert!(
             coordinator
-                .submit_remote(worker_id, result.clone(), b"wrong")
+                .submit_remote(worker_id, result.clone(), b"wrong", None)
                 .is_err()
         );
-        Coordinator::open(root.path(), project)?.submit_remote(worker_id, result, &bytes)?;
+        Coordinator::open(root.path(), project)?.submit_remote(worker_id, result, &bytes, None)?;
         Ok(())
     }
     #[cfg(feature = "network")]
@@ -1568,7 +2012,9 @@ mod tests {
         )?;
         let coordinator =
             Arc::new(Coordinator::open(root.path(), project)?.with_max_output_bytes(input.size));
-        let assignment = coordinator.claim_remote(worker_id, project, 1)?.unwrap();
+        let assignment = coordinator
+            .claim_remote(worker_id, project, 1, None)?
+            .unwrap();
         let result = SignedResult::sign(
             TaskResult {
                 project,
@@ -1582,38 +2028,42 @@ mod tests {
         let mut too_large = result.result.clone();
         too_large.output.size += 1;
         let too_large = SignedResult::sign(too_large, &worker);
-        let error = match coordinator.begin_output_upload(worker_id, too_large, input.size + 1) {
-            Ok(_) => panic!("over-limit upload was accepted"),
-            Err(error) => error,
-        };
+        let error =
+            match coordinator.begin_output_upload(worker_id, too_large, input.size + 1, None) {
+                Ok(_) => panic!("over-limit upload was accepted"),
+                Err(error) => error,
+            };
         assert!(error.to_string().contains("exceeds coordinator limit"));
         let uploads = (0..4)
-            .map(|_| coordinator.begin_output_upload(worker_id, result.clone(), input.size))
+            .map(|_| coordinator.begin_output_upload(worker_id, result.clone(), input.size, None))
             .collect::<Result<Vec<_>>>()?;
         assert!(
             coordinator
-                .begin_output_upload(worker_id, result.clone(), input.size)
+                .begin_output_upload(worker_id, result.clone(), input.size, None)
                 .is_err()
         );
         drop(uploads);
-        drop(coordinator.begin_output_upload(worker_id, result.clone(), input.size)?);
-        let mut short = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        drop(coordinator.begin_output_upload(worker_id, result.clone(), input.size, None)?);
+        let mut short =
+            coordinator.begin_output_upload(worker_id, result.clone(), input.size, None)?;
         short.write_chunk(b"short")?;
         assert!(Box::new(short).finish().is_err());
         assert!(
             coordinator
-                .begin_output_upload(project, result.clone(), input.size)
+                .begin_output_upload(project, result.clone(), input.size, None)
                 .is_err()
         );
         assert!(
             coordinator
-                .begin_output_upload(worker_id, result.clone(), input.size + 1)
+                .begin_output_upload(worker_id, result.clone(), input.size + 1, None)
                 .is_err()
         );
-        let mut corrupt = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        let mut corrupt =
+            coordinator.begin_output_upload(worker_id, result.clone(), input.size, None)?;
         corrupt.write_chunk(&vec![0; input.size as usize])?;
         assert!(Box::new(corrupt).finish().is_err());
-        let mut stale = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        let mut stale =
+            coordinator.begin_output_upload(worker_id, result.clone(), input.size, None)?;
         stale.write_chunk(b"bulk synthetic input")?;
         {
             let _lock = coordinator.lock()?;
@@ -1622,7 +2072,9 @@ mod tests {
             coordinator.save(&state, false)?;
         }
         assert!(Box::new(stale).finish().is_err());
-        let assignment = coordinator.claim_remote(worker_id, project, 1)?.unwrap();
+        let assignment = coordinator
+            .claim_remote(worker_id, project, 1, None)?
+            .unwrap();
         let result = SignedResult::sign(
             TaskResult {
                 project,
@@ -1633,13 +2085,15 @@ mod tests {
             },
             &worker,
         );
-        let mut upload = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        let mut upload =
+            coordinator.begin_output_upload(worker_id, result.clone(), input.size, None)?;
         upload.write_chunk(b"bulk synthetic input")?;
         Box::new(upload).finish()?;
-        let mut replay = coordinator.begin_output_upload(worker_id, result.clone(), input.size)?;
+        let mut replay =
+            coordinator.begin_output_upload(worker_id, result.clone(), input.size, None)?;
         replay.write_chunk(&vec![0; input.size as usize])?;
         assert!(Box::new(replay).finish().is_err());
-        let mut replay = coordinator.begin_output_upload(worker_id, result, input.size)?;
+        let mut replay = coordinator.begin_output_upload(worker_id, result, input.size, None)?;
         replay.write_chunk(b"bulk synthetic input")?;
         Box::new(replay).finish()?;
         Ok(())

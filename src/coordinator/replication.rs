@@ -9,6 +9,47 @@ use super::*;
 const ARTIFACT_SYNC_INTERVAL: u64 = 8 * 1024 * 1024;
 
 impl Coordinator {
+    pub fn promote_standby(
+        root: &Path,
+        project: PublicKey,
+        authority: SignedAuthority,
+    ) -> Result<()> {
+        authority.verify(project)?;
+        let coordinator = Self::at(root, project)?;
+        let _lock = coordinator.lock()?;
+        let head = Head::load(root, project)?;
+        if head.authority == authority {
+            ensure!(
+                authority.authority.standby.is_none(),
+                "authority is not a promotion"
+            );
+            coordinator.verify_snapshot(&head.state)?;
+            return Head::sync(root);
+        }
+        let old = &head.authority.authority;
+        let new = &authority.authority;
+        ensure!(
+            old.standby == Some(new.active)
+                && new.standby.is_none()
+                && old.project == new.project
+                && old.generation == new.generation
+                && old.epoch.checked_add(1) == Some(new.epoch),
+            "invalid promotion authority"
+        );
+        coordinator.verify_snapshot(&head.state)?;
+        let mut state = head.state;
+        state.leases.clear();
+        for replicas in state.replicas.values_mut() {
+            replicas.clear_leases();
+        }
+        let candidate = Head::new(
+            authority,
+            head.revision.checked_add(1).context("revision overflow")?,
+            state,
+        )?;
+        candidate.publish(root, false)
+    }
+
     /// Freeze the standalone directory and seed a second, independently stored copy.
     pub fn bootstrap_standby(
         active: &Path,
@@ -194,7 +235,8 @@ mod network {
                 root.join("artifacts").is_dir(),
                 "coordinator cache is missing"
             );
-            let coordinator = Self::at(root, project)?;
+            let mut coordinator = Self::at(root, project)?;
+            coordinator.serving_endpoint = Some(endpoint);
             let _lock = coordinator.lock()?;
             if !revision::exists(root)? {
                 ensure!(!as_standby, "standby has not been bootstrapped");
@@ -207,7 +249,7 @@ mod network {
                 if as_standby {
                     authority.standby == Some(endpoint)
                 } else {
-                    authority.active == endpoint && authority.standby.is_some()
+                    authority.active == endpoint
                 },
                 "endpoint is not authorized for this coordinator role"
             );
@@ -222,6 +264,12 @@ mod network {
 
         pub(in crate::coordinator) fn reconcile(&self, standby: &Link) -> Result<Head> {
             let local = Head::load(&self.root, self.trusted_project)?;
+            ensure!(
+                self.serving_endpoint == Some(local.authority.authority.active)
+                    && local.authority.authority.standby.is_some()
+                    && standby.matches(&local.authority.authority),
+                "local endpoint is not the paired active"
+            );
             let remote = standby.head().context("confirm current standby head")?;
             remote.verify(self.trusted_project)?;
             ensure!(
@@ -237,6 +285,7 @@ mod network {
                     remote.digest == local.digest,
                     "standby head digest disagrees"
                 );
+                Head::sync(&self.root)?;
                 return Ok(local);
             }
             remote.state.verify_successor(&local.state)?;
@@ -413,7 +462,7 @@ mod network {
     }
 
     impl State {
-        fn new_evidence<'a>(
+        pub(in crate::coordinator) fn new_evidence<'a>(
             &'a self,
             predecessor: &'a Self,
         ) -> impl Iterator<Item = &'a SignedResult> {

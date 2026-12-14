@@ -91,6 +91,15 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    pub(crate) fn matches(&self, authority: &hydra_protocol::authority::Authority) -> bool {
+        authority
+            .standby
+            .is_some_and(|key| key.0 == *self.standby.id.as_bytes())
+            && self.scope.project == authority.project
+            && self.scope.generation == authority.generation
+            && self.scope.epoch == authority.epoch
+    }
+
     pub(crate) fn new(
         transport: Arc<Transport>,
         standby: EndpointAddr,

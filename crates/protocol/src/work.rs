@@ -3,7 +3,8 @@
 //! Claim replies are JSON `Option<Assignment>` and inline submission replies are
 //! empty acknowledgements. Bulk transfers carry `BulkRequest` for downloads or
 //! `UploadRequest` for uploads, along with raw artifact bytes. Framing is
-//! transport-specific.
+//! transport-specific. A replicated coordinator uses an epoch envelope for
+//! each work request, bulk download authorization, and bulk upload header.
 
 use crate::{PublicKey, SignedResult, Task};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,19 @@ pub enum Request {
         result: SignedResult,
         output: Vec<u8>,
     },
+    /// Check whether a refused upload can no longer be committed or replayed.
+    /// The reply is a JSON boolean from the current coordinator.
+    PendingResultObsolete {
+        result: SignedResult,
+    },
+}
+
+/// Envelope following the version-1 work framing byte.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpochRequest<T> {
+    pub epoch: u64,
+    pub request: T,
 }
 
 /// Authorizes a bulk download. The transport carries the byte offset and the

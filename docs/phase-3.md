@@ -52,12 +52,43 @@ For a single-host test, use `--loopback` on both services and pass the standby's
 
 Both directories hold an atomic head at `replicated-v1/head.json`. Revision 1 is the bootstrap snapshot. Each new lease or accepted result advances it. A worker receives a successful mutation reply after the standby confirms the revision and the active publishes its local head. Worker requests pause if the standby becomes unavailable. When it returns, the active reconciles its local head with the standby before serving work. Offline `verify-recovery` checks each directory's authority signature, revision digest, and stored contents. Live peer confirmation establishes freshness.
 
+### Promote and reconnect
+
+On the project owner's machine, create a promotion authority JSON using the same project and generation. Set `epoch` to the previous epoch plus one, `active` to the standby's endpoint key, and `standby` to `null`. Sign it with the project key and give the signed record to the standby operator.
+
+```sh
+hydra sign-authority project.key promotion.json > signed-promotion.json
+hydra promote-standby standby-dir "$project_key" signed-promotion.json
+hydra verify-recovery standby-dir "$project_key"
+```
+
+Promotion advances the durable head by one revision and retires all outstanding leases. Applying the same signed promotion again verifies and syncs the current head. Stop `serve-standby` and start the worker service using the standby's own endpoint key.
+
+```sh
+hydra serve-coordinator standby-dir "$project_key" standby.key \
+  --relay-url "$relay_url" --lookup-url "$lookup_url" --path-policy relay-only
+```
+
+The service reports single-copy durability. The original active needs confirmation from the standby for work and cannot commit after the fence. Replacement standby bootstrap is still pending.
+
+Existing workers learn both identities from the active and store the current authority alongside their pending result in the worker cache. Keep the cache directory and catalog replay file across restarts. For a worker starting while the original active is already unavailable, pass the signed initial record with `--authority signed-authority.json` and use its original active endpoint ID as the publisher argument. The same relay URL, lookup URL, CA, and path policy govern both candidates and all bulk transfers.
+
+```sh
+hydra work-remote "$project_key" "$active_endpoint" replay.json worker.key worker-cache \
+  --authority signed-authority.json \
+  --relay-url "$relay_url" --lookup-url "$lookup_url" --path-policy relay-only
+```
+
+In loopback mode, pass the original active's socket via `--loopback-peer` and the promoted endpoint's socket via `--standby-loopback-peer`. The worker resubmits the same signed result and verified output before claiming again. An exact replay preserves the accepted revision. When the current coordinator confirms an uncommitted result is obsolete, the worker clears it and can claim a new attempt.
+
 ## Worker retries and scheduling
 
 - Use versioned work and bulk envelopes for the authority epoch. Preserve existing catalog generation and signed result fields. A live assignment still binds project, generation, task, attempt, and worker. Promotion preserves the globally increasing attempt counter, so an old uncommitted result cannot match a newly issued lease.
 - Preserve exact signed evidence and its verified output bytes in the worker cache until the submission's outcome is known. After reconnect, send the same evidence to the verified active endpoint before claiming again. Check for an exact committed replay before checking the old lease. Reject an uncommitted old result after promotion, then let the worker claim a fresh attempt. A different result for an already accepted slot remains a conflict.
 - Keep two initial inference slots and a conditional tiebreak slot. Record the worker-to-slot assignment in the durable lease. Any eligible worker can claim an open slot or replace an expired attempt. Exclude workers that already have a live lease or finalized vote for that row. Use catalog order and row rotation to prefer placements without reserving slots for absent workers. Preserve accepted votes and their slot indices in the snapshot.
 - Keep the terminal rule of two matching valid votes or three finalized outcomes. A tiebreak needs a third distinct worker. Enroll at least four worker keys for the pilot that loses one worker and still needs a tiebreak. With fewer than three eligible identities available for a row, leave its tiebreak pending until another worker returns. Version the inference catalog admission rule for larger worker pools and preserve v1 verification rules and signing bytes for existing batches.
+
+Publish an elastic batch with `hydra inference publish --elastic`, or sign a prepared inference catalog with `hydra sign-project --elastic`. Catalog v2 binds the same fields in the same order as v1, with version 2 in the signing prefix. It admits at least three distinct enrolled workers. Use four or more for the one-worker-loss pilot. Catalog v1 retains its fixed rotation across three enrolled keys. Both versions retain the same signed result format.
 
 ## Implementation and fault gates
 

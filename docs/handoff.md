@@ -4,6 +4,29 @@ Updated December 13, 2026.
 
 **Phase 3 has started.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Phase 3 design](phase-3.md) · [Experiment history](handoff-history.md)
 
+## Phase 3 promotion, worker recovery, and elastic replicas · December 13, 2026
+
+`promote-standby` applies an owner-signed epoch change under the replication lock. It verifies the recovery set, preserves committed evidence and the attempt counter, and retires outstanding leases. The promoted host serves from the persisted head with single-copy durability. The worker discovers the active through the signed candidate identities, persists its highest epoch and exact pending result, and replays pending evidence before claiming. The worker discards an obsolete result only after the current coordinator confirms that it cannot be committed or replayed. [Promotion and worker commands](phase-3.md#promote-and-reconnect)
+
+Catalog v2 supports elastic GSM8K replicas with three or more enrolled keys. A worker can take an open slot or replace an expired attempt. The initial and tiebreak replacements passed the synthetic four-worker test, including stale attempts, distinct votes, and exact replay after restart. Catalog v1 keeps its signed bytes and fixed rotation.
+
+The Mac loopback CLI tests exercised standby artifact write failure, retained transfer bytes, reconciliation of a stale active head, rejection of wrong or corrupted promotions, fencing of a live former active, and a restart of the promoted coordinator. The replay test restored the actual durable worker outbox from before the acknowledged commit to simulate a lost reply. The identical result cleared the outbox after promotion, persisted epoch 2, and left the promoted head byte-for-byte unchanged.
+
+On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1, Hydra 0.1.0 debug with Iroh 1.5.0), a second loopback run used relay-only transport through local iroh-relay 1.7.0 and iroh-dns-server 1.5.0 with a private CA, disabled Mainline, and an endpoint allowlist. Killing the active left the last replicated head at revision 4. Promotion published revision 5 in 0.068 s. The replacement claim used attempt 3 instead of 2 after 0.979 s, reused 2,845 retained input bytes, and returned its signed result after 3.995 s from the fault. A cold worker used the original candidate list and completed a third task in 3.584 s. Recovery verification passed at revision 9. The initial replicated task completed in 0.441 s. This run used the Copy recipe, so the standby already held the result bytes as staged inputs.
+
+| Verified output | Bytes | BLAKE3 |
+| --- | ---: | --- |
+| Before the fault | 1,048,576 | `0935b6ecd9de294eb1861eac7864a63c782c73b7e20de62c88671af09bf472ff` |
+| Reissued after promotion | 1,048,577 | `fdbbe898ffd31392932bde71d1be1833faae587064b5d9b485fcb4ff609fe3d7` |
+| Cold worker | 1,048,578 | `faad7183d451a5d21b65fba9356ef9f7aa15c92b579ce1851939db8cc348e486` |
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (88 passed)
+- `cargo test -p hydra --no-default-features --locked --offline` (16 passed)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
+Replacement standby bootstrap, cold pinned-model failover, separate-host relay-only recovery, and end-to-end replication wire-byte and acknowledgment measurements remain open. The relay-only run above used separate directories on one host. A separate-host pilot requires access to independent participant hosts and their relay and lookup service.
+
 ## Phase 3 standby replication · December 13, 2026
 
 `sign-authority` binds the project, generation, epoch, and coordinator endpoint keys. `bootstrap-standby` freezes the standalone coordinator at revision 1 and verifies the recovery set on both copies. `serve-standby` accepts replication only from the authorized active. The normal `serve-coordinator` and `work-remote` path synchronously replicates lease claims and accepted results. It publishes the active's next revision after the standby confirms the exact durable revision and digest. The active checks the standby before serving work and reconciles when its local head is behind. [Run guide](phase-3.md#run-with-a-standby)
@@ -15,7 +38,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), Hydra 0.1.0 with Iroh 1.5.
 - `cargo test -p hydra --no-default-features --locked --offline` (14 passed)
 - `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
 
-Promotion, worker authority discovery and durable pending submissions, and elastic replica assignment remain open. Coordinator loss and relay-only reconnect across separate hosts, cold pinned-model transfer, and failover timing remain untested. Bootstrap currently seeds the standby on disk before deployment.
+Bootstrap seeds the standby on disk before deployment.
 
 ## Phase 3 kickoff · December 13, 2026
 
@@ -32,7 +55,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Phase 3 (Resilience).** Implement operator-signed standby promotion and epoch fencing on the replication lock. Then add worker reconnect and durable pending-result replay, followed by elastic replica assignment and the fault matrix. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
+1. **Phase 3 (Resilience).** Restore two-copy durability by adding a verified replacement standby under a new signed epoch. Run the remaining fault cases on separate hosts, including relay-only recovery and the pinned GSM8K model with a cold worker cache. Record replication wire bytes and acknowledgment latency before sign-off. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026

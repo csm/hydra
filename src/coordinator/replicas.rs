@@ -31,17 +31,23 @@ pub(super) struct ShardStatus {
 
 #[derive(Serialize)]
 struct ReplicaStatus {
-    worker: PublicKey,
+    worker: Option<PublicKey>,
     lease: Option<Lease>,
     accepted: Option<SignedResult>,
 }
 
 /// Both the worker order and the task order appear in the signed catalog.
 pub(super) fn rotating_workers(workers: &[PublicKey], task_index: usize) -> [PublicKey; 3] {
-    std::array::from_fn(|slot| workers[(task_index + slot) % 3])
+    std::array::from_fn(|slot| workers[(task_index + slot) % workers.len()])
 }
 
 impl ReplicaSet {
+    pub fn clear_leases(&mut self) {
+        for slot in &mut self.slots {
+            slot.lease = None;
+        }
+    }
+
     #[cfg(test)]
     pub fn decision(&self) -> Option<&Decision> {
         self.decision.as_ref()
@@ -49,6 +55,11 @@ impl ReplicaSet {
 
     pub fn slot(&self, index: usize) -> &Replica {
         &self.slots[index]
+    }
+
+    #[cfg(test)]
+    pub fn slot_mut_for_test(&mut self, index: usize) -> &mut Replica {
+        &mut self.slots[index]
     }
 
     pub fn available(&self, index: usize, now: u64) -> bool {
@@ -61,6 +72,51 @@ impl ReplicaSet {
     pub fn eligible(&self, index: usize) -> bool {
         self.decision.is_none()
             && (index < 2 || self.slots[..2].iter().all(|slot| slot.accepted.is_some()))
+    }
+
+    pub fn clear_expired_for_worker(&mut self, worker: PublicKey, now: u64) {
+        for slot in &mut self.slots {
+            if slot
+                .lease
+                .is_some_and(|lease| lease.worker == worker && lease.expires_at_ms <= now)
+            {
+                slot.lease = None;
+            }
+        }
+    }
+
+    pub fn lease_for_worker(&self, worker: PublicKey) -> Option<(usize, Lease)> {
+        self.slots.iter().enumerate().find_map(|(index, slot)| {
+            slot.lease
+                .filter(|lease| lease.worker == worker && self.eligible(index))
+                .map(|lease| (index, lease))
+        })
+    }
+
+    pub fn finalized_slot(&self, worker: PublicKey) -> Option<usize> {
+        self.finalized()
+            .find_map(|(index, result)| (result.evidence.signer == worker).then_some(index))
+    }
+
+    pub fn available_for(
+        &self,
+        worker: PublicKey,
+        preferred: [PublicKey; 3],
+        now: u64,
+    ) -> Option<usize> {
+        if self.finalized_slot(worker).is_some()
+            || self.slots.iter().any(|slot| {
+                slot.lease
+                    .is_some_and(|lease| lease.worker == worker && now < lease.expires_at_ms)
+            })
+        {
+            return None;
+        }
+        let preferred_slot = preferred.iter().position(|candidate| *candidate == worker);
+        preferred_slot
+            .into_iter()
+            .chain(0..3)
+            .find(|&slot| self.available(slot, now))
     }
 
     pub fn lease(&mut self, index: usize, lease: Lease) {
@@ -126,13 +182,21 @@ impl ReplicaSet {
             .context("worker has no replica slot")
     }
 
-    pub fn status(&self, workers: [PublicKey; 3], now: u64) -> ShardStatus {
+    pub fn status(&self, workers: [PublicKey; 3], now: u64, elastic: bool) -> ShardStatus {
         ShardStatus {
             replicas: std::array::from_fn(|index| {
                 let slot = self.slot(index);
+                let lease = slot.lease.filter(|lease| now < lease.expires_at_ms);
                 ReplicaStatus {
-                    worker: workers[index],
-                    lease: slot.lease.filter(|lease| now < lease.expires_at_ms),
+                    worker: if elastic {
+                        slot.accepted
+                            .as_ref()
+                            .map(|result| result.evidence.signer)
+                            .or_else(|| lease.map(|lease| lease.worker))
+                    } else {
+                        Some(workers[index])
+                    },
+                    lease,
                     accepted: slot
                         .accepted
                         .as_ref()

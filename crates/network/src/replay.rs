@@ -39,6 +39,15 @@ impl ReplayGuard {
         Self { path: path.into() }
     }
 
+    /// Find the generation whose worker recovery state should be loaded.
+    /// Writers atomically replace the entire file. Verify the fetched catalog
+    /// through `verify_and_record` before using it.
+    pub fn recorded_generation(&self, project: PublicKey) -> Result<Option<u64>> {
+        Ok(read_state(&self.path)?
+            .get(&project)
+            .map(|entry| entry.generation))
+    }
+
     /// Verify before reading or modifying the high-water mark.
     pub fn verify_and_record(&self, project: &SignedProject, expected: PublicKey) -> Result<()> {
         project.verify(expected).context("verify project record")?;
@@ -46,9 +55,7 @@ impl ReplayGuard {
             project.project.generation > 0,
             "project generation must be positive"
         );
-        let fingerprint = blake3::hash(&project.project.signing_bytes())
-            .to_hex()
-            .to_string();
+        let fingerprint = blake3::hash(&project.signing_bytes()).to_hex().to_string();
         let parent = self
             .path
             .parent()
