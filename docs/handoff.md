@@ -2,7 +2,22 @@
 
 Updated December 14, 2026.
 
-**Phase 3 sign-off is pending.** The project owner signed off Phase 2 on December 13, 2026 (Phase 1 signed off December 12, 2026). [Phase 3 design](phase-3.md) · [Experiment history](handoff-history.md)
+**The owner signed off Phase 3 on December 14, 2026.** The approval covers coordinator process recovery with relay and lookup available, reviewed at `759e8e4`. [Review and verification](#phase-3-owner-review--december-14-2026) · [Experiment history](handoff-history.md)
+
+## Phase 3 owner review · December 14, 2026
+
+The two Mac–NUC pilots meet the Phase 3 exit criterion for coordinator process loss. Both batches finished from the recovered catalog and scheduler state, preserved acknowledged signed results, and ended with verified, byte-identical heads on independent storage. The synthetic batch recorded its first new result acknowledgment 4.046 s after the fault. The GSM8K batch reached consensus on both rows after a cold worker resumed retrieval of the pinned model and verified BLAKE3 and SHA-256. [Roadmap](../DESIGN.md#development-roadmap) · [Measured process recovery](#phase-3-measured-process-recovery--december-14-2026) · [Pinned-model pilot](#phase-3-replacement-standby-and-replication-measurements--december-13-2026)
+
+The six loopback gates have test coverage. The push workflow passed at `759e8e4` on Ubuntu 24.04 x86-64 with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0. The standby write gate uses artifact write rejection and recovery from a simulated stale active head. The separate-host pilots kept the Mac relay and lookup services available over a shared LAN and left host power loss and WAN partition recovery untested. Cold pinned-model retrieval ran on the worker. Standby promotion separately rejected corrupt model bytes. [Fault gates](phase-3.md#implementation-and-fault-gates) · [Loopback evidence](#phase-3-loopback-fault-gates--december-14-2026) · [GitHub Actions run](https://github.com/csm/hydra/actions/runs/49315850645)
+
+The M3 Max Mac ran the following checks at `759e8e4` with macOS 26.5.2 arm64, Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0.
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (91 passed)
+- `cargo test -p hydra --no-default-features --locked --offline` (17 passed)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
+The first all-feature run overlapped with the no-default-feature build, which replaced the shared CLI binary during two replication tests. The all-feature rerun passed after the no-default-feature run completed.
 
 ## Phase 3 measured process recovery · December 14, 2026
 
@@ -141,7 +156,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Phase 3 (Resilience).** Owner review and sign-off are pending. The evidence includes the passing `main` fault matrix, the measured process-recovery pilot, and the earlier pinned-model pilot. [Fault gates](phase-3.md#implementation-and-fault-gates)
+1. **Phase 4 (Model development).** Plan the distributed evaluation, dataset operations, and independent fine-tuning needed to produce a reproducible, versioned candidate model and its evaluation report. [Roadmap](../DESIGN.md#development-roadmap)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026
