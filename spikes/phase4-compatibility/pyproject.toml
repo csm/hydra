@@ -1,0 +1,44 @@
+[project]
+name = "hydra-phase4-compatibility"
+version = "0.1.0"
+requires-python = "==3.12.16"
+
+[project.optional-dependencies]
+training = [
+    "accelerate==1.8.1",
+    "peft==0.16.0",
+    "safetensors==0.5.3",
+    "torch==2.7.1",
+    "transformers==4.53.3",
+]
+conversion = [
+    "numpy==2.2.6",
+    "protobuf==4.25.9",
+    "sentencepiece==0.2.1",
+    "torch==2.11.0",
+    "transformers==4.57.6",
+]
+
+[tool.uv]
+package = false
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+conflicts = [[{ extra = "training" }, { extra = "conversion" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "torch-cu128", extra = "training", marker = "sys_platform == 'linux'" },
+    { index = "torch-cpu", extra = "conversion", marker = "sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "torch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[[tool.uv.index]]
+name = "torch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

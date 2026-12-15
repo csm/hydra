@@ -1,14 +1,34 @@
 # Hydra handoff
 
-Updated December 14, 2026.
+Updated December 15, 2026.
 
 **The owner signed off Phase 3 on December 14, 2026.** The approval covers coordinator process recovery with relay and lookup available, reviewed at `759e8e4`. [Review and verification](#phase-3-owner-review--december-14-2026) · [Experiment history](handoff-history.md)
+
+## Phase 4 compatibility spike · December 14, 2026
+
+The parent manifest pins nine files at `31b70e2e869a7173562077fd711b654946d38674`, including the tokenizer and the 3,422,777,952-byte Safetensors parent. The M3 Max Mac (macOS 26.5.2 arm64) fetched the public Hugging Face files using curl 8.7.1 and verified every length and SHA-256. The lock pins separate training and conversion environments. Linux x86-64 dependency resolution selects PyTorch `2.7.1+cu128` for training and `2.11.0+cpu` for conversion. [Run guide](../spikes/phase4-compatibility/README.md) · [Parent manifest](../spikes/phase4-compatibility/parent.json)
+
+On the same Mac, CPython 3.12.16, PyTorch 2.7.1, Transformers 4.53.3, and PEFT 0.16.0 ran two synthetic CPU LoRA steps over 104 tokens. Load, training, adapter save, validation, reload, and merge took 7.21–7.32 s across the successful runs, excluding staging and final evidence hashing. Observed peak RSS reached 12.48 GiB. Validation checked 96 tensors and the merge checked all 48 target weights. The reloaded adapter and merged model chose the same top token. Their maximum logit difference was 0.000328 and RMSE was 0.000032. The initial elementwise tolerance blocked a valid merge on the Mac. The rerun enforced explicit absolute and RMS limits and final-token agreement.
+
+On the Mac, the llama.cpp `b13171` source (`88405c1`) converted both models to F16 in 10.1–10.8 s per model with PyTorch 2.11.0 and Transformers 4.57.6, then quantized them to Q4_K_M in 28.7–29.4 s per model with two threads. Exactly the 48 LoRA target tensors differed in the quantized files. Each GGUF rendered the same chat template and produced the same 41 prompt token IDs as Transformers. Both models completed the chat on Metal with 25 of 25 layers offloaded and on arm64 CPU with zero layers offloaded, using llama.cpp `b13171` (AppleClang 17.0.0).
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| LoRA adapter Safetensors | 3,158,328 | `cd40a28a257694e18720fba608d97ecd3489f77aafb0e61d7bbbac4eea0c58e0` |
+| Untouched parent Q4_K_M | 1,055,609,856 | `62d605844436b53eb7df228050a809bf7cb776de30e3bc4b70fa0fa8d69bdae0` |
+| Merged model Q4_K_M | 1,055,609,376 | `4e625e2dcb0ffca22e6ff71a36fdb9643efe6976819ac3a1f6010723d70b3efc` |
+
+The Python harness passed compilation, lint, and negative input checks for corrupt bytes, symlinks, unexpected files, invalid adapter options, and missing tensors. The Mac passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (91 tests), `cargo test -p hydra --no-default-features --locked --offline` (17 tests), and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0.
+
+Local verification closed on December 15. With the same host and pinned versions, the documented offline training and conversion commands reproduced byte-identical adapter, F16, and Q4_K_M files. Both regenerated models completed the chat on Metal and arm64 CPU with matching prompt token IDs. The 91 workspace tests, all-feature Clippy, Python compilation and lint, and the offline lock check passed again.
+
+The owner deferred Linux/CUDA qualification on December 15. The local Mac has no CUDA device and the AWS CLI session in `us-west-2` had expired. The pilot remains gated on a CUDA smoke with GPU resource measurements and validation on the remaining evaluation profiles.
 
 ## Phase 4 plan · December 14, 2026
 
 The proposed pilot uses two independent SmolLM2-1.7B-Instruct LoRA runs, deterministic GSM8K preparation, and a paired 96-row evaluation. The candidate and untouched parent use the same conversion and inference settings. The signed candidate manifest binds the inputs, attempt evidence, selected adapter, and reproducible report. [Phase 4 plan](phase-4.md)
 
-On the M3 Max Mac (macOS 26.5.2 arm64), Python 3.14.3 fetched the two public GSM8K source files from GitHub at revision `b0bb162abedc65e1fdd8e93ed090fd7598ee68bc`. Both matched the documented lengths, row counts, and SHA-256 pins. `cargo test --workspace --all-features --locked --offline` passed all 91 tests, including loopback networking, on the same host with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0. Formatting and local Markdown link checks passed. The training and conversion smoke tests and the distributed pilot remain pending. The smoke tests require the verified trainable parent, tokenizer, and a compatible Linux/CUDA runner.
+On the M3 Max Mac (macOS 26.5.2 arm64), Python 3.14.3 fetched the two public GSM8K source files from GitHub at revision `b0bb162abedc65e1fdd8e93ed090fd7598ee68bc`. Both matched the documented lengths, row counts, and SHA-256 pins. `cargo test --workspace --all-features --locked --offline` passed all 91 tests, including loopback networking, on the same host with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0. Formatting and local Markdown link checks passed.
 
 ## Phase 3 owner review · December 14, 2026
 
@@ -162,7 +182,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Phase 4 compatibility spike.** Pin the trainable parent, tokenizer, and Linux/CUDA runner. Prove bounded LoRA training, adapter validation, merge, and matched GGUF conversion and inference before scheduling the pilot. [Implementation order](phase-4.md#implementation-order-and-exit-checks)
+1. **Qualify the Phase 4 Linux/CUDA runner.** Run the locked smoke on a CUDA host and record driver, GPU, elapsed time, and peak memory. Run matched GGUF inference on the remaining evaluation profiles. Once the compatibility checks pass, implement deterministic dataset preparation. [Run guide](../spikes/phase4-compatibility/README.md) · [Implementation order](phase-4.md#implementation-order-and-exit-checks)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026
