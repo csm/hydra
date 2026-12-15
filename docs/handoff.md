@@ -4,6 +4,12 @@ Updated December 14, 2026.
 
 **The owner signed off Phase 3 on December 14, 2026.** The approval covers coordinator process recovery with relay and lookup available, reviewed at `759e8e4`. [Review and verification](#phase-3-owner-review--december-14-2026) · [Experiment history](handoff-history.md)
 
+## Phase 4 plan · December 14, 2026
+
+The proposed pilot uses two independent SmolLM2-1.7B-Instruct LoRA runs, deterministic GSM8K preparation, and a paired 96-row evaluation. The candidate and untouched parent use the same conversion and inference settings. The signed candidate manifest binds the inputs, attempt evidence, selected adapter, and reproducible report. [Phase 4 plan](phase-4.md)
+
+On the M3 Max Mac (macOS 26.5.2 arm64), Python 3.14.3 fetched the two public GSM8K source files from GitHub at revision `b0bb162abedc65e1fdd8e93ed090fd7598ee68bc`. Both matched the documented lengths, row counts, and SHA-256 pins. `cargo test --workspace --all-features --locked --offline` passed all 91 tests, including loopback networking, on the same host with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0. Formatting and local Markdown link checks passed. The training and conversion smoke tests and the distributed pilot remain pending. The smoke tests require the verified trainable parent, tokenizer, and a compatible Linux/CUDA runner.
+
 ## Phase 3 owner review · December 14, 2026
 
 The two Mac–NUC pilots meet the Phase 3 exit criterion for coordinator process loss. Both batches finished from the recovered catalog and scheduler state, preserved acknowledged signed results, and ended with verified, byte-identical heads on independent storage. The synthetic batch recorded its first new result acknowledgment 4.046 s after the fault. The GSM8K batch reached consensus on both rows after a cold worker resumed retrieval of the pinned model and verified BLAKE3 and SHA-256. [Roadmap](../DESIGN.md#development-roadmap) · [Measured process recovery](#phase-3-measured-process-recovery--december-14-2026) · [Pinned-model pilot](#phase-3-replacement-standby-and-replication-measurements--december-13-2026)
@@ -156,7 +162,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Phase 4 (Model development).** Plan the distributed evaluation, dataset operations, and independent fine-tuning needed to produce a reproducible, versioned candidate model and its evaluation report. [Roadmap](../DESIGN.md#development-roadmap)
+1. **Phase 4 compatibility spike.** Pin the trainable parent, tokenizer, and Linux/CUDA runner. Prove bounded LoRA training, adapter validation, merge, and matched GGUF conversion and inference before scheduling the pilot. [Implementation order](phase-4.md#implementation-order-and-exit-checks)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026
