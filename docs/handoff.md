@@ -22,6 +22,8 @@ The Python harness passed compilation, lint, and negative input checks for corru
 
 Local verification closed on December 15. With the same host and pinned versions, the documented offline training and conversion commands reproduced byte-identical adapter, F16, and Q4_K_M files. Both regenerated models completed the chat on Metal and arm64 CPU with matching prompt token IDs. The 91 workspace tests, all-feature Clippy, Python compilation and lint, and the offline lock check passed again.
 
+The December 16 evaluation rerun used the exact Q4_K_M pair in the table above. On the M3 Max Mac (macOS 26.5.2 arm64, CPython 3.12.16, llama.cpp `b13171` built with AppleClang 17.0.0), both models matched the Transformers chat render and all 41 prompt token IDs. With two threads, both stopped normally after two or three generated tokens. The server logs recorded 25 of 25 layers offloaded on Metal and zero on CPU. Local evidence is under `target/phase4-mac-match.OnSPb8`.
+
 With owner approval, AWS increased the Oregon On-Demand G/VT quota from zero to 8 vCPUs (`L-DB2E81BA`). Requests pinned to individual availability zones hit `InsufficientInstanceCapacity`. A regional `g6.2xlarge` request succeeded in `us-west-2d`.
 
 ### Linux/CUDA smoke · December 16, 2026
@@ -44,11 +46,42 @@ The documented `train.py --device cuda` and `convert.py --threads 2 --gpu-layers
 
 The instance stayed in `shutting-down` after the initial termination request. After the evidence was saved, a forced termination was requested and SSH ingress was revoked. AWS confirmed the instance terminated and the root volume and security group were deleted.
 
+### Independent CUDA runner qualification · December 16, 2026
+
+A separate EC2 `g6.2xlarge` in `us-west-2a` reproduced the locked `train.py --device cuda` smoke at `6d691b0`. The host ran Ubuntu 24.04.5 x86-64, kernel `7.0.0-1021-aws`, and NVIDIA L4 with driver `620.70.10`. The runner used CPython 3.12.16, PyTorch `2.7.1+cu128` with CUDA 12.8, Transformers 4.53.3, and PEFT 0.16.0. The verified inputs were read-only. Training ran as an unprivileged user in a network namespace with only loopback.
+
+Two steps over 104 tokens took 0.299 s. The command finished in 53.57 s, with 37.51 s measured inside the runner and peak RSS of 13.26 GiB. Peak GPU allocated and reserved memory were 6.62 GiB and 6.65 GiB. The runner validated 96 adapter tensors and checked 48 merge targets. The adapter and merged model agreed on final top token 504, with maximum logit difference `0.00021935` and RMSE `0.00001045`. The copied 3,158,328-byte adapter independently verified as `7f27b0a33b73e8c047913b05dc0191f193af9ef013fb931237711729b65a1eb0`, byte-identical to the earlier L4 run. The merged Safetensors inventory also recorded identical digests. Local evidence is under `target/phase4-cuda-verified.4J1GC6`.
+
+An earlier second-host run exited successfully. Its local collector lacked execute permission, and the training and conversion outputs were lost when that host shut down. The verified rerun exercised training, adapter validation, reload, and merge. The first CUDA trial above supplies the Linux conversion evidence. AWS confirmed both second-host trial instances terminated and their root volumes and SSH security groups were deleted.
+
+### Matched GGUF evaluation profiles · December 16, 2026
+
+The NUC and Graviton2 passed with the exact Mac-converted parent and merged GGUFs listed above. Both hosts verified each length and SHA-256, matched the Transformers-rendered chat and all 41 prompt token IDs, and generated `4.` with a normal stop. They used llama.cpp `b13171` (`88405c1`), two threads, a 512-token context, one loopback slot, zero GPU layers, temperature 0, seed 42, and a 32-token completion limit.
+
+- **NUC.** Celeron N4020 with SSE4.2 and no AVX, Ubuntu 22.04.5 x86-64, kernel `5.8.18-glk`, Python 3.10.12, and GNU 11.4.0. The parent and merged models started in 4.89 s and 4.95 s and completed their requests in 32.29 s and 32.35 s. The approved server SHA-256 was `f4c169e398d1f640438fbb388d922fe2b4110c2a54b1f0cc453f141ae95e1bfc`. The remote trial directory was removed. Local evidence is under `target/phase4-nuc-smoke`.
+- **Graviton2.** EC2 `t4g.small` in `us-west-2`, Ubuntu 24.04.5 arm64, kernel `7.0.0-1021-aws`, and GNU 12.2.0 with NEON and DOTPROD. Prompt and generation time reported by the server totaled about 1.82 s per model. The approved server SHA-256 was `6cd3f2c1bef7ff072dd56b9f7fc9059f109db5886ff6891ccce2fc8322bfb7d7`. `scripts/ec2-test down` removed the host, root volume, and security group. An independent status check confirmed the stack was absent. Local evidence is under `target/phase4-arm-1216-test`.
+
+The Mac Metal, Mac arm64 CPU, NUC SSE4.2 CPU, and Linux Graviton2 CPU now have matching-file smoke evidence. The experiment used one synthetic prompt per model and profile. The pilot's 96 held-out prompts still require model-bound preflight.
+
 ## Phase 4 plan · December 14, 2026
 
 The proposed pilot uses two independent SmolLM2-1.7B-Instruct LoRA runs, deterministic GSM8K preparation, and a paired 96-row evaluation. The candidate and untouched parent use the same conversion and inference settings. The signed candidate manifest binds the inputs, attempt evidence, selected adapter, and reproducible report. [Phase 4 plan](phase-4.md)
 
 On the M3 Max Mac (macOS 26.5.2 arm64), Python 3.14.3 fetched the two public GSM8K source files from GitHub at revision `b0bb162abedc65e1fdd8e93ed090fd7598ee68bc`. Both matched the documented lengths, row counts, and SHA-256 pins. `cargo test --workspace --all-features --locked --offline` passed all 91 tests, including loopback networking, on the same host with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0. Formatting and local Markdown link checks passed.
+
+### Held-out data decision · December 16, 2026
+
+Phase 2 screened all 1,319 GSM8K test prompts and generated completions for the 1,207 within the v1 limit of 160 prompt tokens. The exposure audit reproduced that count by tokenizing the pinned test file with the Phase 2 prompt, model, and Mac `llama-server` binary. The historical run records the aggregate count. The reconstruction identifies eligible rows, and all 54 separately documented completion rows fall within that set. The audit found no cross-split or within-test duplicate questions after NFC and whitespace folding with Unicode 16.0. [Phase 2 screening record](handoff-history.md#phase-2-sustained-throughput--december-13-2026) · [Dataset rules](phase-4.md#dataset-preparation)
+
+Excluding all screened prompts leaves zero rows. Excluding historical completions leaves 112 rows with 161–253 prompt tokens under the old recipe. Excluding the two individually documented prompt-only rejections as well would leave 110. The audit script and per-row token counts are under `target/phase4-exposure-audit.aFFGt7`.
+
+The owner chose a fresh held-out benchmark. Phase 4 now uses Scale AI's GSM1k for the 96-row comparison and GSM8K train for 512 training and 64 development rows. The M3 Max Mac verified the pinned 389,520-byte Arrow stream and parsed 1,205 non-null questions and positive integer answers using CPython 3.14.3 and PyArrow 23.0.1. The Arrow answer field is `int64`. The generated dataset card describes it as a string. The normalized audit found four GSM1k questions matching GSM8K train and zero matching GSM8K test. Exclude all eight matching records. Retain GSM8K test for the exposure and duplicate audit. The new intake evidence is under `target/phase4-gsm1k-intake.8Xhk5M`. [Updated pilot plan and source pins](phase-4.md#dataset-preparation)
+
+The selection check used Unicode 16.0.0 NFC and `White_Space`. After exclusions it found 7,469 eligible GSM8K train rows and 1,201 eligible GSM1k rows. The documented seed and BLAKE3 encoding produced 512 training rows, 64 development rows, and 96 test rows, with the first 12 test rows as the reference subset. The offline rerun reproduced the scratch selection file byte for byte. Its SHA-256 is `2f0ca25618937bc41afeba2c9648e34a164b51e921f551c351edfbf22b237345`.
+
+The dataset's paper names MIT for the full release. Confirm the applicable grant before redistributing its prompts in pilot catalogs. Dataset preparation and the distributed interruption/retry gate remain open.
+
+The M3 Max Mac passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline`, `cargo test -p hydra --no-default-features --locked --offline`, and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0. `git diff --check` and local documentation link checks passed.
 
 ## Phase 3 owner review · December 14, 2026
 
@@ -202,7 +235,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Complete the Phase 4 compatibility checks.** The Linux/CUDA smoke and x86-64 CPU inference passed on one host. Run matched GGUF inference on the remaining evaluation profiles, then implement deterministic dataset preparation. Qualify the same training runner on a second independent host for the pilot. [Run guide](../spikes/phase4-compatibility/README.md) · [Implementation order](phase-4.md#implementation-order-and-exit-checks)
+1. **Implement deterministic dataset preparation.** Build the bounded intake and versioned preprocessing recipe for GSM8K training and development and GSM1k evaluation. Reproduce the manifest and shards on an independent host, then run a distributed interruption and verified retry. Confirm the GSM1k grant before redistributing prompts in pilot catalogs. [Implementation order](phase-4.md#implementation-order-and-exit-checks)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026
