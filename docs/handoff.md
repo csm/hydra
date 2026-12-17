@@ -1,6 +1,6 @@
 # Hydra handoff
 
-Updated December 15, 2026.
+Updated December 16, 2026.
 
 **The owner signed off Phase 3 on December 14, 2026.** The approval covers coordinator process recovery with relay and lookup available, reviewed at `759e8e4`. [Review and verification](#phase-3-owner-review--december-14-2026) · [Experiment history](handoff-history.md)
 
@@ -22,7 +22,27 @@ The Python harness passed compilation, lint, and negative input checks for corru
 
 Local verification closed on December 15. With the same host and pinned versions, the documented offline training and conversion commands reproduced byte-identical adapter, F16, and Q4_K_M files. Both regenerated models completed the chat on Metal and arm64 CPU with matching prompt token IDs. The 91 workspace tests, all-feature Clippy, Python compilation and lint, and the offline lock check passed again.
 
-The owner deferred Linux/CUDA qualification on December 15. The local Mac has no CUDA device and the AWS CLI session in `us-west-2` had expired. The pilot remains gated on a CUDA smoke with GPU resource measurements and validation on the remaining evaluation profiles.
+With owner approval, AWS increased the Oregon On-Demand G/VT quota from zero to 8 vCPUs (`L-DB2E81BA`). Requests pinned to individual availability zones hit `InsufficientInstanceCapacity`. A regional `g6.2xlarge` request succeeded in `us-west-2d`.
+
+### Linux/CUDA smoke · December 16, 2026
+
+The locked smoke passed at `6d691b0` on an EC2 `g6.2xlarge` with an AMD EPYC 7R13 CPU and NVIDIA L4 (compute capability 8.9, 22,615 MiB free at preflight). The host ran Ubuntu 24.04.5 LTS x86-64, kernel `7.0.0-1021-aws`, and NVIDIA driver `620.70.10`. The AMI root disk had 22 GiB free, so staging used the instance's pre-mounted NVMe scratch with 391 GiB free. uv 0.13.10 installed both locked environments with CPython 3.12.16. `stage.py fetch` verified all nine pinned files before they were made read-only. Training, conversion, and inference ran as an unprivileged user in a network namespace with only loopback.
+
+PyTorch `2.7.1+cu128` with CUDA 12.8, Transformers 4.53.3, and PEFT 0.16.0 completed two CUDA LoRA steps over 104 synthetic tokens in 0.30 s. The training command took 41.74 s wall-clock, with 27.89 s measured inside the runner from load through merge and save. Peak PyTorch GPU memory was 6.62 GiB allocated and 6.65 GiB reserved. Peak process RSS was 13.42 GiB. The runner validated all 96 adapter tensors and checked the merge of all 48 target weights. Reloaded adapter and merged logits agreed on the final top token (504), with maximum absolute difference `0.00021935` and RMSE `0.00001045`.
+
+PyTorch `2.11.0+cpu` and Transformers 4.57.6 converted the untouched parent and merged model. llama.cpp `b13171` (`88405c1`, GNU 13.3.0) quantized each to Q4_K_M with two threads. Conversion took 12.72–14.19 s per model, quantization 54.84–54.85 s, and the full conversion command 175.91 s wall-clock. Both GGUFs completed the same chat on the Linux x86-64 CPU with zero GPU layers and matched the Transformers template and all 41 prompt token IDs. Exactly the 48 LoRA targets differed between the two quantized models. The Linux and Mac builds of the untouched parent Q4_K_M had the same length and different SHA-256 digests.
+
+| Linux artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| LoRA adapter Safetensors | 3,158,328 | `7f27b0a33b73e8c047913b05dc0191f193af9ef013fb931237711729b65a1eb0` |
+| Untouched parent F16 | 3,424,736,256 | `024993f4e682e40a739223083ddcbc19c2364932a4b390ebd1175e6a2d549592` |
+| Merged model F16 | 3,424,735,776 | `12114ffde949428ca7b9de275e13db86e62729f54a4d7d2ac2d6c465631e3147` |
+| Untouched parent Q4_K_M | 1,055,609,856 | `35da0d866e03ccdf6572f249c738f4a9e0bb537f1e00b5e910290a4591fac733` |
+| Merged model Q4_K_M | 1,055,609,376 | `d5edbfeccf896eed7258a96cf416584eaa4f7038e8e746aa53985ad3321207a2` |
+
+The documented `train.py --device cuda` and `convert.py --threads 2 --gpu-layers 0 --device none` commands both exited zero. The Mac copy of `training.json`, `evidence.json`, the adapter, run logs, `CMakeCache.txt`, and the source and lock pins is under `target/phase4-cuda-20261216.VGx4F0`. The transferred adapter hashes and the training digest embedded in conversion evidence were verified locally.
+
+The instance stayed in `shutting-down` after the initial termination request. After the evidence was saved, a forced termination was requested and SSH ingress was revoked. AWS confirmed the instance terminated and the root volume and security group were deleted.
 
 ## Phase 4 plan · December 14, 2026
 
@@ -182,7 +202,7 @@ On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passe
 
 ## Next work
 
-1. **Qualify the Phase 4 Linux/CUDA runner.** Run the locked smoke on a CUDA host and record driver, GPU, elapsed time, and peak memory. Run matched GGUF inference on the remaining evaluation profiles. Once the compatibility checks pass, implement deterministic dataset preparation. [Run guide](../spikes/phase4-compatibility/README.md) · [Implementation order](phase-4.md#implementation-order-and-exit-checks)
+1. **Complete the Phase 4 compatibility checks.** The Linux/CUDA smoke and x86-64 CPU inference passed on one host. Run matched GGUF inference on the remaining evaluation profiles, then implement deterministic dataset preparation. Qualify the same training runner on a second independent host for the pilot. [Run guide](../spikes/phase4-compatibility/README.md) · [Implementation order](phase-4.md#implementation-order-and-exit-checks)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 2 sign-off · December 13, 2026
