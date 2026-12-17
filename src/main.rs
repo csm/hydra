@@ -1,4 +1,5 @@
 mod coordinator;
+mod dataset;
 #[cfg(feature = "network")]
 mod discovery;
 mod inference;
@@ -61,6 +62,11 @@ enum Command {
     Inference {
         #[command(subcommand)]
         command: inference::Command,
+    },
+    /// Stage, seal, or reproduce the Phase 4 dataset.
+    Dataset {
+        #[command(subcommand)]
+        command: dataset::Command,
     },
     /// Initialize a coordinator using a pinned project key and signed catalog.
     Init {
@@ -167,6 +173,7 @@ fn main() -> Result<()> {
             write_new_file(&output, |file| Ok(cache.copy_verified(artifact, file)?))?;
         }
         Command::Inference { command } => command.run()?,
+        Command::Dataset { command } => command.run()?,
         Command::Init {
             coordinator,
             project_key,

@@ -4,13 +4,15 @@
 //! `hydra/result`, followed by a NUL byte, a big-endian u16 version, then
 //! fields in declaration order. Integers are big-endian u64, keys and digests
 //! are raw 32 bytes, and vectors begin with a big-endian u64 count. A task's
-//! recipe starts with a discriminator (1 = BLAKE3, 2 = Copy, 3 = GSM8K).
+//! recipe starts with a discriminator (1 = BLAKE3, 2 = Copy, 3 = GSM8K,
+//! 4 = dataset preprocessing v1).
 //! GSM8K adds a big-endian u16 identifying the exact fixed inference recipe
 //! validated for that version. An artifact is digest then size. The
 //! signer and signature are not part of the signed payload; the verification
 //! key itself binds the signer. Vector order is significant.
 
 pub mod authority;
+pub mod dataset;
 pub mod inference;
 pub mod work;
 
@@ -91,6 +93,9 @@ pub enum Recipe {
     Copy,
     /// Execute the exact fixed inference recipe on a single GSM8K row.
     Gsm8k(Box<inference::InferenceRecipe>),
+    /// Canonical Phase 4 dataset preprocessing, pinned to tokenizer.json SHA-256
+    /// 9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c.
+    DatasetPreprocessV1,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -193,6 +198,11 @@ impl Project {
             if !tasks.insert(task.id) {
                 return Err(ProtocolError::InvalidCatalog("duplicate task id"));
             }
+            if matches!(task.recipe, Recipe::DatasetPreprocessV1)
+                && !(1..=dataset::MAX_SHARD_BYTES).contains(&task.input.size)
+            {
+                return Err(ProtocolError::InvalidCatalog("invalid dataset shard size"));
+            }
             if let Recipe::Gsm8k(recipe) = &task.recipe {
                 if task.id >= u64::from(inference::GSM8K_ROWS) {
                     return Err(ProtocolError::InvalidCatalog("unknown GSM8K row"));
@@ -223,6 +233,7 @@ impl Project {
             match &task.recipe {
                 Recipe::Blake3 => out.push(1),
                 Recipe::Copy => out.push(2),
+                Recipe::DatasetPreprocessV1 => out.push(4),
                 Recipe::Gsm8k(recipe) => {
                     out.push(3);
                     out.extend_from_slice(&recipe.version.to_be_bytes());

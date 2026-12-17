@@ -23,6 +23,37 @@ Rank eligible rows independently for GSM8K train and GSM1k test by lexicographic
 
 Implement one built-in preprocessing recipe. It validates bounded UTF-8 JSONL records, preserves the source identity, and emits canonical shards in source-row order. Intake of the original GSM1k Arrow stream runs offline at the coordinator with a pinned parser and dependencies, no downloaded code, and explicit file, batch, row, string, memory and execution limits. Verify the source bytes and digest before parsing; require the pinned schema, 1,205 rows, non-null UTF-8 questions and non-null nonnegative int64 answers, and reject malformed or oversized input deterministically. Encode each integer label canonically as ASCII decimal (`0` or a nonzero digit followed by digits), with no sign, whitespace, or leading zeros. Record parser version, dependencies and binary or package hashes, limits, schema, and deterministic rejection rules in the signed manifest. The recipe fixes the tokenizer, prompt and target encoding, record and shard size limits, and stable rejection reasons. The coordinator computes the selection and checks that worker shards cover it exactly once. It independently rebuilds each shard from the verified source and compares its size and digest before admitting it into the signed dataset manifest. An independent host must reproduce the manifest and shard bytes. The manifest binds immutable source pins, parser pins, split and row lists, exclusions, recipe, and ordered artifact references. Keep held-out labels outside the training bundle.
 
+### Build and reproduce the dataset
+
+Fetch and retain the three pinned files above. Keep the original GSM8K license with distributed source records. Set up the hash-locked [offline intake environment](../scripts/phase4-dataset/README.md) and build Hydra with `--features network` for remote workers. Run the coordinator commands from the repository root with a private working directory and `umask 077`. Use the same source options for each dataset command. Generate a project key and collect the public keys of the enrolled workers using `hydra keygen` on their hosts.
+
+```sh
+hydra dataset stage "$coordinator" "$project_key_file" --worker "$worker_key" \
+  --python "$intake_python" --gsm8k-train "$train" --gsm8k-test "$test" \
+  --gsm1k-test "$arrow" > "$catalog"
+hydra init "$coordinator" "$project_key" "$catalog"
+```
+
+Run the workers with `hydra work` or [serve over Iroh and run `hydra work-remote`](phase-1.md#run-a-coordinator-and-worker-over-iroh). Repeat `--worker` at staging to enroll multiple workers. Run `hydra status` and finish all 18 tasks before sealing. The coordinator checks each output against a fresh run of the recipe on the verified task input. Then `seal` runs intake again and verifies all committed shard bytes against the original pinned files. Use a separate private cache for evaluation artifacts.
+
+```sh
+hydra dataset seal "$coordinator" "$project_key_file" "$manifest" \
+  --private-cache "$evaluation_cache" --python "$intake_python" \
+  --gsm8k-train "$train" --gsm8k-test "$test" --gsm1k-test "$arrow"
+hydra dataset reproduce "$project_key" "$manifest" "$reproduced_cache" \
+  --python "$intake_python" --gsm8k-train "$train" --gsm8k-test "$test" \
+  --gsm1k-test "$arrow" > reproduced.json
+cmp "$manifest" reproduced.json
+```
+
+Run `reproduce` on the independent host with a fresh private cache, its own verified copies of the sources, and the matching checkout. It verifies the signature against the supplied project key before rebuilding all artifacts. Compare SHA-256 for corresponding cache files across the two hosts. The training and development artifacts are in the coordinator cache. The private evaluation cache holds three question-only shards and one label file, plus the three raw question-only inputs. The stage catalog distributes GSM8K train and development work only while the GSM1k grant is pending.
+
+### Dataset recipe and manifest v1
+
+- **Shards.** The builder sorts selected rows by source row within each split and makes 32-row shards in training, development, and evaluation order. Training and development task IDs start at zero in that order. JSONL records end with LF and bind a lowercase source SHA-256, source split, and zero-based source row. The recipe rejects wrong field types or unexpected fields, out-of-order or duplicate identities, missing training answers, any evaluation answer, and tokenizer control tokens in source text. It limits a record to 64 KiB, a shard to 1 MiB in either direction, and a shard to 1,024 rows.
+- **Text encoding.** `DatasetPreprocessV1` renders the Phase 2 ChatML prompt and preserves GSM8K reasoning before the `####` delimiter. It removes digit grouping and leading zeros from the final integer and emits `FINAL: <integer>` followed by `<|im_end|>`. The tokenizer is the pinned parent `tokenizer.json`. A downstream runner tokenizes the rendered UTF-8 text with that tokenizer and adds no implicit BOS or EOS tokens.
+- **Signature.** The envelope carries the manifest and the signer's public key, version, body length and BLAKE3 digest, and Ed25519 signature. The body is compact UTF-8 JSON in manifest struct-field order with evidence object keys sorted recursively. Sign the ASCII domain `hydra/dataset`, a zero byte, the version as a big-endian u16, the 32 raw digest bytes, and the body length as a big-endian u64. The user-facing envelope is pretty-printed JSON ending with LF. Every shard input and output and the separate evaluation label file have size and BLAKE3 references in the body.
+
 ## Independent fine-tuning
 
 Start with one locally installed Linux/CUDA runner using pinned PyTorch, Transformers, and PEFT. Qualify the exact runner and a representative forward, backward, save, and load cycle on two independent hosts. Each operator approves the runner and sets local memory, disk, execution time, and process limits. Check those limits and device compatibility before claiming. Run offline with verified read-only inputs and a bounded output directory. Load approved formats only, with remote model code and project-supplied executables disabled. Record the package, binary and accelerator versions, exact parent weights and tokenizer files, and their hashes and licenses. [SmolLM2-Instruct upstream model](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct) · [PEFT LoRA documentation](https://huggingface.co/docs/peft/en/package_reference/lora)

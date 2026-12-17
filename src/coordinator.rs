@@ -397,6 +397,11 @@ impl Coordinator {
         self.submit_bytes(result, output, epoch)
     }
 
+    pub(crate) fn accepted_results(&self) -> Result<Vec<SignedResult>> {
+        let _lock = self.lock()?;
+        Ok(self.load()?.accepted.values().cloned().collect())
+    }
+
     pub fn authorize(&self, worker: PublicKey) -> Result<()> {
         let _lock = self.lock()?;
         self.load()?.authorize(worker)
@@ -448,6 +453,8 @@ impl Coordinator {
     }
 
     fn commit_legacy(&self, state: &mut State, result: SignedResult) -> Result<()> {
+        let (_, task) = state.lookup_task(result_ref(&result))?;
+        self.verify_recipe_output(task, result.result.output)?;
         state.leases.remove(&result.result.task);
         state.accepted.insert(result.result.task, result);
         self.save(state, false)
@@ -655,7 +662,7 @@ impl Coordinator {
                 signed.result.attempt > 0 && signed.result.attempt <= state.last_attempt,
                 "invalid accepted attempt for task {task_id}"
             );
-            verify_legacy_output(task, signed.result.output)
+            self.verify_recipe_output(task, signed.result.output)
                 .with_context(|| format!("verify recipe output for task {task_id}"))?;
             self.cache
                 .verify(signed.result.output)
@@ -664,6 +671,26 @@ impl Coordinator {
         self.observations_locked(state)
             .context("verify inference evidence")?;
         Ok(())
+    }
+
+    fn verify_recipe_output(&self, task: &Task, output: ArtifactRef) -> Result<()> {
+        if matches!(task.recipe, Recipe::DatasetPreprocessV1) {
+            ensure!(
+                task.input.size <= crate::dataset::recipe::MAX_SHARD_BYTES,
+                "dataset input exceeds size limit"
+            );
+            let mut input = Vec::new();
+            self.cache.copy_verified(task.input, &mut input)?;
+            let expected = crate::dataset::recipe::preprocess(&input)?;
+            ensure!(
+                output.size == expected.len() as u64
+                    && output.digest == Digest(*blake3::hash(&expected).as_bytes()),
+                "result does not match the recipe"
+            );
+            Ok(())
+        } else {
+            verify_legacy_output(task, output)
+        }
     }
 
     fn lock(&self) -> Result<File> {
@@ -1079,7 +1106,14 @@ impl State {
             return Ok(Submission::Replay);
         }
         self.check_lease(index, task.id, signed.signer, result.attempt, now)?;
-        verify_legacy_output(task, result.output)?;
+        if !matches!(task.recipe, Recipe::DatasetPreprocessV1) {
+            verify_legacy_output(task, result.output)?;
+        } else {
+            ensure!(
+                result.output.size <= crate::dataset::recipe::MAX_SHARD_BYTES,
+                "dataset output exceeds size limit"
+            );
+        }
         Ok(Submission::Legacy)
     }
 }
@@ -1095,6 +1129,7 @@ fn verify_legacy_output(task: &Task, output: ArtifactRef) -> Result<()> {
         }
         Recipe::Copy => task.input,
         Recipe::Gsm8k(_) => bail!("inference task has no replica state"),
+        Recipe::DatasetPreprocessV1 => bail!("dataset recipe requires verified input"),
     };
     ensure!(output == expected, "result does not match the recipe");
     Ok(())
@@ -1773,6 +1808,63 @@ mod tests {
         assert_eq!(reopened.status()?.tasks[0].accepted, Some(signed));
         assert!(reopened.status()?.tasks[0].lease.is_none());
         cache.verify(output)?;
+        Ok(())
+    }
+    #[test]
+    fn dataset_rejects_forgery_and_rechecks_on_recovery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = Cache::open(root.path().join("artifacts"))?;
+        let input_bytes = format!(
+            "{{\"source\":\"{}\",\"split\":\"gsm8k-train\",\"row\":0,\"question\":\"Q\",\"answer\":\"R\\n#### 4\"}}\n",
+            "a".repeat(64)
+        );
+        let input = cache.insert(input_bytes.as_bytes())?;
+        let project_key = SigningKey::from_bytes(&[1; 32]);
+        let worker = SigningKey::from_bytes(&[2; 32]);
+        let pin = (&project_key).into();
+        let catalog = SignedProject::sign(
+            Project {
+                generation: 1,
+                workers: vec![(&worker).into()],
+                tasks: vec![Task {
+                    id: 1,
+                    input,
+                    recipe: Recipe::DatasetPreprocessV1,
+                }],
+            },
+            &project_key,
+        )?;
+        Coordinator::initialize(root.path(), pin, catalog, NonZeroU32::new(60).unwrap())?;
+        let coordinator = Coordinator::open(root.path(), pin)?;
+        let assignment = coordinator.claim((&worker).into())?.unwrap();
+        let output_cache = Cache::open(root.path().join("worker-cache"))?;
+        let forged = output_cache.insert(&b"forged"[..])?;
+        let mut result = TaskResult {
+            project: pin,
+            generation: 1,
+            task: 1,
+            attempt: assignment.attempt,
+            output: forged,
+        };
+        assert!(
+            coordinator
+                .submit(SignedResult::sign(result.clone(), &worker), &output_cache)
+                .is_err()
+        );
+        let expected = crate::dataset::recipe::preprocess(input_bytes.as_bytes())?;
+        result.output = output_cache.insert(expected.as_slice())?;
+        let signed = SignedResult::sign(result, &worker);
+        coordinator.submit(signed.clone(), &output_cache)?;
+        drop(coordinator);
+        let reopened = Coordinator::open(root.path(), pin)?;
+        assert_eq!(reopened.accepted_results()?, vec![signed]);
+        let mut state = reopened.load()?;
+        state.accepted.get_mut(&1).unwrap().result.output = forged;
+        state.accepted.insert(
+            1,
+            SignedResult::sign(state.accepted[&1].result.clone(), &worker),
+        );
+        assert!(reopened.verify_snapshot(&state).is_err());
         Ok(())
     }
     #[cfg(feature = "network")]

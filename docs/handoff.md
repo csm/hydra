@@ -2,6 +2,16 @@
 
 Updated December 16, 2026.
 
+## Phase 4 dataset preparation · December 16, 2026
+
+`hydra dataset stage`, `seal`, and `reproduce` implement the bounded offline intake and signed dataset build. The selected rows match the frozen 512 training, 64 development, 96 evaluation, and 12 reference row lists. The v1 recipe binds the parent tokenizer and emits ordered ChatML shards. Evaluation artifacts and labels stay in a private cache. [Dataset runbook](phase-4.md#build-and-reproduce-the-dataset)
+
+- **Distributed retry.** The M3 Max Mac (macOS 26.5.2 arm64) and Celeron N4020 NUC (Ubuntu 22.04.5 x86-64, kernel `5.8.18-glk`) completed 18 GSM8K tasks with Hydra 0.1.0 built from `c49852b` plus the dataset changes, Rust 1.97.1, and Iroh 1.5.0. A private Mac-hosted Iroh relay 1.7.0 and lookup 1.5.0 served both hosts over relay-only transport, with TLS over SSH forwarding for the NUC. The transfer test hook interrupted task 0 at 2,341 of 20,489 input bytes. Attempt 1 expired without a committed result. Attempt 2 resumed at byte 2,341 and committed the verified shard. All 18 tasks ended with one accepted result each and no live leases. The relay recorded 2,041,840 payload bytes in each direction.
+- **Independent build.** Both hosts ran CPython 3.14.3, PyArrow 23.0.1, and BLAKE3 1.0.8 with hash-locked wheels. The NUC independently fetched the pinned sources and reproduced the intake plan, signed manifest, and all 43 artifact SHA-256 values covering 21 raw shards, 21 prepared shards, and one evaluation label file. The final manifest SHA-256 is `d8926bfc906b1de7b7f5c2f9b96b198b1d59dd8f168360f3ac336d533dc2f502`. The intake plan SHA-256 is `3237675faeb14565744dba4467a2af22ad682f004717fc72722cc6350e06eb65`. Linux enforced the 4 GiB hard address-space limit. macOS used a 1 GiB RSS threshold sampled every 50 ms because its `RLIMIT_AS` call returned `EINVAL`. The sample can miss short peaks.
+- **Verification.** The run passed `verify-recovery` and rejected an incomplete seal and a tampered manifest. Evaluation inputs and outputs contained no labels. Local evidence is in `target/phase4-dataset-final.5xvCSlRE`. The pinned GSM1k release still needs a directly applicable grant before catalog distribution. Its paper names MIT as the intended license for the full release, and Scale AI’s repository lists the complete dataset without license terms. [GSM1k paper](https://papers.nips.cc/paper_files/paper/2024/file/53384f2090c6a5cac952c598fd67992f-Paper-Datasets_and_Benchmarks_Track.pdf#page=4) · [Release contents](https://huggingface.co/datasets/ScaleAI/gsm1k/tree/bc09569d09a614b9b530edc7f076fb214ac10493)
+
+On the Mac, `cargo test --workspace --all-features --locked --offline` passed 94 tests and `cargo test -p hydra --no-default-features --locked --offline` passed 19. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, `git diff --check`, and local Markdown link checks passed. The Python intake suite passed nine tests on each host. The trial services stopped and the NUC scratch directory was removed after verification.
+
 ## Phase 4 compatibility spike · December 14, 2026
 
 The parent manifest pins nine files at `31b70e2e869a7173562077fd711b654946d38674`, including the tokenizer and the 3,422,777,952-byte Safetensors parent. The M3 Max Mac (macOS 26.5.2 arm64) fetched the public Hugging Face files using curl 8.7.1 and verified every length and SHA-256. The lock pins separate training and conversion environments. Linux x86-64 dependency resolution selects PyTorch `2.7.1+cu128` for training and `2.11.0+cpu` for conversion. [Run guide](../spikes/phase4-compatibility/README.md) · [Parent manifest](../spikes/phase4-compatibility/parent.json)
@@ -77,13 +87,13 @@ The owner chose a fresh held-out benchmark. Phase 4 now uses Scale AI's GSM1k fo
 
 The selection check used Unicode 16.0.0 NFC and `White_Space`. After exclusions it found 7,469 eligible GSM8K train rows and 1,201 eligible GSM1k rows. The documented seed and BLAKE3 encoding produced 512 training rows, 64 development rows, and 96 test rows, with the first 12 test rows as the reference subset. The offline rerun reproduced the scratch selection file byte for byte. Its SHA-256 is `2f0ca25618937bc41afeba2c9648e34a164b51e921f551c351edfbf22b237345`.
 
-The dataset's paper names MIT for the full release. Confirm the applicable grant before redistributing its prompts in pilot catalogs. Dataset preparation and the distributed interruption/retry gate remain open.
+The dataset's paper names MIT for the full release. Confirm the applicable grant before redistributing its prompts in pilot catalogs. The later [dataset preparation check](#phase-4-dataset-preparation--december-16-2026) reproduced the selection and verified the distributed retry.
 
 The M3 Max Mac passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline`, `cargo test -p hydra --no-default-features --locked --offline`, and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0. `git diff --check` and local documentation link checks passed.
 
 ## Next work
 
-1. **Implement deterministic dataset preparation.** Build the bounded intake and versioned preprocessing recipe for GSM8K training and development and GSM1k evaluation. Reproduce the manifest and shards on an independent host, then run a distributed interruption and verified retry. Confirm the GSM1k grant before redistributing prompts in pilot catalogs. [Implementation order](phase-4.md#implementation-order-and-exit-checks)
+1. **Add capability-aware training and model-bound evaluation.** Freeze the measured LoRA pilot recipe, bind task inputs and adapter outputs to signed evidence, qualify a second independent training host, and preflight the 96 frozen prompts on both evaluation models. Obtain the GSM1k grant for redistribution before publishing evaluation catalogs. [Implementation order](phase-4.md#implementation-order-and-exit-checks)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 3 sign-off · December 14, 2026

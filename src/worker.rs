@@ -71,6 +71,16 @@ impl Worker {
         let output = match &task.recipe {
             Recipe::Blake3 => self.cache.insert(blake3_recipe_output(task).as_bytes())?,
             Recipe::Copy => task.input,
+            Recipe::DatasetPreprocessV1 => {
+                ensure!(
+                    task.input.size <= crate::dataset::recipe::MAX_SHARD_BYTES,
+                    "dataset input exceeds size limit"
+                );
+                let mut bytes = Vec::new();
+                self.cache.copy_verified(task.input, &mut bytes)?;
+                let output = crate::dataset::recipe::preprocess(&bytes)?;
+                self.cache.insert(output.as_slice())?
+            }
             Recipe::Gsm8k(recipe) => {
                 ensure!(
                     task.input.size <= MAX_SHARD_INPUT_BYTES,
