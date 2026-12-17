@@ -2,6 +2,156 @@
 
 See the [current handoff](handoff.md) for project status and next steps. Entries here record the results and follow-up plans at the time of each run.
 
+## Phase 3 owner review · December 14, 2026
+
+The two Mac–NUC pilots meet the Phase 3 exit criterion for coordinator process loss. Both batches finished from the recovered catalog and scheduler state, preserved acknowledged signed results, and ended with verified, byte-identical heads on independent storage. The synthetic batch recorded its first new result acknowledgment 4.046 s after the fault. The GSM8K batch reached consensus on both rows after a cold worker resumed retrieval of the pinned model and verified BLAKE3 and SHA-256. [Roadmap](../DESIGN.md#development-roadmap) · [Measured process recovery](#phase-3-measured-process-recovery--december-14-2026) · [Pinned-model pilot](#phase-3-replacement-standby-and-replication-measurements--december-13-2026)
+
+The six loopback gates have test coverage. The push workflow passed at `759e8e4` on Ubuntu 24.04 x86-64 with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0. The standby write gate uses artifact write rejection and recovery from a simulated stale active head. The separate-host pilots kept the Mac relay and lookup services available over a shared LAN and left host power loss and WAN partition recovery untested. Cold pinned-model retrieval ran on the worker. Standby promotion separately rejected corrupt model bytes. [Fault gates](phase-3.md#implementation-and-fault-gates) · [Loopback evidence](#phase-3-loopback-fault-gates--december-14-2026) · [GitHub Actions run](https://github.com/csm/hydra/actions/runs/49315850645)
+
+The M3 Max Mac ran the following checks at `759e8e4` with macOS 26.5.2 arm64, Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0.
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (91 passed)
+- `cargo test -p hydra --no-default-features --locked --offline` (17 passed)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
+The first all-feature run overlapped with the no-default-feature build, which replaced the shared CLI binary during two replication tests. The all-feature rerun passed after the no-default-feature run completed.
+
+## Phase 3 measured process recovery · December 14, 2026
+
+The Mac and NUC completed a three-task synthetic BLAKE3 batch using independent coordinator storage and relay-only transport. The Mac hosted an allowlisted Iroh relay 1.7.0 and pkarr lookup 1.5.0 with a private CA and Mainline disabled. The NUC reached these pilot services through SSH reverse forwards. The fault killed the active coordinator process while the relay and lookup stayed up. The earlier GSM8K pilot below covers the cold pinned-model download.
+
+Both hosts ran Hydra 0.1.0 release builds from `8b47f6e` plus the `--observe-claims` change, with Rust 1.97.1 and Iroh 1.5.0. The active started on an M3 Max Mac (macOS 26.5.2 arm64). The standby ran on a Celeron N4020 NUC (Ubuntu 22.04.5 LTS x86-64, kernel `5.8.18-glk`). Binary SHA-256 was `752b3df9e1318820549944d32d343d2b8c47900d82d34f04f6bc0ae3326b2882` on the Mac and `b324b9e4a1d2ea77ffae7e6d4fb2afc8475b9530686961c812d1aedea7ff14ec` on the NUC.
+
+The Mac collector used one monotonic clock for the signal, the promotion command response, and the worker's claim and result reports. These are observation times. Promotion includes SSH response time, and worker reports include local output delivery and, for results, outbox clearing. The restarted worker resumed the task input at byte 1,423.
+
+| Milestone | Since fault | Revision | Attempt |
+| --- | ---: | ---: | ---: |
+| Collector sent `SIGKILL` after confirming matching heads | 0.000 s | 5 | 3 |
+| Signed promotion returned successfully | 0.413 s | 6 | |
+| First successful claim reply after promotion | 3.850 s | 7 | 4 |
+| First new result acknowledged | 4.046 s | 8 | 4 |
+| Both copies verified after replacement | 16.484 s | 11 | |
+
+The controlled run recorded one expiry, one live promotion retirement, and one exact duplicate submission. Task 41's 30 s lease expired before attempt 2 replaced attempt 1. Promotion cleared task 42's attempt 3 with at least 28.3 s left after allowing for clock offset. The collector restored the already acknowledged task 41 result to the stopped worker's outbox and restarted it once. The exact signed replay succeeded, cleared the outbox, and left revision 8 byte-identical. The worker reported zero upload retries.
+
+Six replicated lease and result commits sent 13,795 application bytes and received 698, with acknowledgment latency from 12.358 to 22.662 ms. Two result uploads each sent 313 application bytes and received 6, acknowledged in 35.881 and 48.881 ms. Across the run, relay counters increased by 665,539 sent and 670,339 received bytes. Both hosts passed `verify-recovery` against byte-identical revision 11 heads. Pilot services stopped and the NUC staging directory was removed.
+
+| Task | Accepted attempt | Result bytes | BLAKE3 |
+| --- | ---: | ---: | --- |
+| 41 | 2 | 65 | `9024d6f682ac7b2f079c7906b8d63fb5eef279b6cca0c89fb097ec9beef520cf` |
+| 42 | 4 | 65 | `ef173048739950638b718d4aa75a0b731212996e0fbaa467ed9178166baaad17` |
+| 43 | 5 | 65 | `f44ea99e7d997f8dd687dd4a91f2fbc05f3340e8df53dfea4569ef0b9e70bc22` |
+
+The observation change passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (91 tests), `cargo test -p hydra --no-default-features --locked --offline` (17 tests), and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` on the Mac. Both release builds passed, using `cargo build -p hydra --release --features network --locked --offline` for macOS and `cargo zigbuild -p hydra --release --features network --target x86_64-unknown-linux-musl --locked --offline` for Linux.
+
+## Phase 3 loopback fault gates · December 14, 2026
+
+Two loopback CLI tests kill the active process at controlled points in a result commit. Before standby publication, the worker receives no success reply and keeps its signed result in the outbox. Promotion retires the lease and the worker completes a higher attempt. After durable standby publication, the worker again receives no success reply. The promoted coordinator accepts the exact signed replay, clears the worker outbox, and preserves the promoted head byte for byte. The fault hook requires explicit opt-in in a debug loopback run. [Process-loss tests](../tests/replication_process_loss.rs)
+
+Both active heads were at revision 2 when the processes were killed. The standby held revision 2 in the first test and revision 3 in the second. Promotion advanced each standby by one revision. The exact replay preserved revision 4 and the 65-byte output with BLAKE3 `23425938e5e4d1339597174acac1e9f65e09c8f8e24209bdff84ba6164572611`.
+
+During signed promotion, standby recovery verification rejects same-sized corrupt bytes at the model address in a valid signed inference catalog. The rejection preserves the durable head and authority. The test uses a sparse file to exercise the fixed v1 model pin without a download. The separate-host pilot below covers recovery with the real model. [Pinned-model test](../src/coordinator/replication/tests.rs)
+
+On GitHub Actions, Ubuntu 24.04.5 x86-64 passed all 91 tests with Rust 1.97.1, Hydra 0.1.0, and Iroh 1.5.0 on `main` at `8b47f6e`. The review confirmed both process-loss windows, standby write rejection, former-active fencing, damaged pinned-model rejection, interrupted input recovery, and simulated expiry of initial and tiebreak leases. The workflow uses checkout v7.0.1 for SHA-256 repository support after the initial v4 checkout failed. [Main loopback fault matrix](https://github.com/csm/hydra/actions/runs/49275070349) · [First passing run](https://github.com/csm/hydra/actions/runs/49272220719)
+
+On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), the Hydra 0.1.0 workspace with Iroh 1.5.0 passed these checks:
+
+- `cargo test --workspace --all-features --locked --offline` (91 tests)
+- `cargo test -p hydra --no-default-features --locked --offline` (17 tests)
+- `cargo fmt --all --check`
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+- `cargo check -p hydra --release --features network --locked --offline`
+- `actionlint` 1.7.7 on the workflow
+
+## Phase 3 sign-off review · December 13, 2026
+
+The Mac–NUC GSM8K pilot met the separate-host recovery goal. Both rows reached consensus on the same catalog after the Mac coordinator process was killed. The saved heads showed that the signed row 55 result from revision 3 survived promotion at revision 5 and remained unchanged at revision 12. Both final heads were byte-identical after the replacement standby joined. A cold worker resumed the interrupted pinned-model transfer and verified both hashes before claiming work. The harness configured relay-only transport and recorded relay traffic. The relay stayed on the Mac during the coordinator process fault.
+
+Promotion retired one outstanding lease, attempt 2, and the promoted coordinator reissued the work as attempt 3. The final heads hold one accepted result per finalized slot, covering attempts 1, 3, 4, and 5. Duplicate submission and lease expiry counts remain unknown. The harness observed both the reissued claim and the new commit reply by about 849.6 s. It polled the coordinator head and reconstructed elapsed time across the harness restart, so the two observations bound recovery time without resolving the claim-to-commit interval. The working-tree base and component versions below are the available build identifiers.
+
+| Fault gate | Reviewed evidence |
+| --- | --- |
+| Active loss before standby commit | The December 13 loopback test blocked the standby artifact, observed no success reply, then promoted and reissued with a higher attempt. The separate-host pilot killed the active after interrupting the worker's input transfer and before a result submission began. [Promotion integration test](../tests/replication.rs#L386) |
+| Active loss after commit before reply | The December 13 loopback test restored the saved pre-reply outbox after a successful commit. The promoted service accepted the exact signature, cleared the outbox, and left the head bytes unchanged. [Replay integration test](../tests/replication.rs#L297) |
+| Standby write failure | The rejected artifact leaves both heads at the preceding revision and the worker with a pending result. The retry publishes matching heads and verified bytes. A separately restored stale active head tests reconciliation against the standby. [Standby integration test](../tests/replication.rs#L11) |
+| Former active returns | The live former active cannot acknowledge work after promotion. When the promoted service stops, the worker retains its higher epoch and pending result on a failed reconnect to the former active's socket. The promoted service retires an uncommitted old result and accepts a higher attempt in the other test. [Fencing and reconnection](../tests/replication.rs#L576) · [Worker epoch check](../tests/replication.rs#L338) |
+| Cold or damaged recovery data | Corrupt accepted bytes block promotion. A worker resumes interrupted input and rejects corrupt retained data in separate loopback tests. The two-host pilot covers cold pinned-model retrieval by the worker. [Promotion verification](../tests/replication.rs#L554) · [Input transfer tests](../tests/remote_execution.rs#L300) |
+| Worker disappears with an initial or tiebreak lease | The four-worker test uses synthetic lease expiry for both cases, rejects late submissions, preserves distinct voters, and verifies replay after restart. [Elastic replica test](../src/coordinator.rs#L1339) |
+
+On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1), Hydra 0.1.0 with Iroh 1.5.0 at `05f4cf2` passed `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (88 tests), `cargo test -p hydra --no-default-features --locked --offline` (16 tests), and `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`. At the time of this review the checkout lacked a tracked workflow, and GitHub returned no push workflow runs or commit statuses for `05f4cf2`. [Implementation and fault gates](phase-3.md#implementation-and-fault-gates)
+
+## Phase 3 replacement standby and replication measurements · December 13, 2026
+
+`bootstrap-standby` now installs a replacement for a promoted coordinator under a new signed epoch. It preserves the scheduler state and signed result evidence, fences single-copy writes, and verifies the replacement before publishing its head. If seeding is interrupted, retry with the same directories and authority. The loopback CLI test covered an interrupted seed and retry, a live lease carried into the restored pair, a synchronous result commit, and worker reconnection after a second promotion. The active now logs application-stream bytes and acknowledgment latency for replication RPCs and result uploads. [Replacement run guide](phase-3.md#restore-two-copy-durability)
+
+The separate-host pilot used an M3 Max Mac (macOS 26.5.2 arm64) and a Celeron N4020 NUC (Ubuntu 22.04.5 LTS x86-64, kernel `5.8.18-glk`). Both ran Hydra 0.1.0 release builds from the working tree based on `7ee3b25`, built with Rust 1.97.1 and Iroh 1.5.0. The allowlisted Iroh relay 1.7.0 and pkarr lookup 1.5.0 used a private CA, with Mainline disabled. The NUC reached the HTTPS services through SSH reverse forwards over the shared LAN. The pilot killed the active process while retaining the Mac as a relay host.
+
+Before the fault, the Mac replicated a GSM8K row 55 result at revision 3. Its lease commit sent 3,664 application bytes and received 116 in 34.359 ms. The result upload sent 571 bytes, including the 322-byte artifact, and received 6 in 115.091 ms. The result commit sent 4,027 bytes and received 116 in 17.663 ms. The relay saw 135,764 datagram payload bytes in each direction over that interval, including worker traffic and connection setup. A second worker stopped mid-input transfer at revision 4. After the active process was killed, promotion published revision 5 in 9.225 s, retained the acknowledged evidence, and fenced a restart of the former active.
+
+The cold Mac worker downloaded and verified the pinned 1,055,609,536-byte SmolLM2 model from the promoted NUC. It retained 134,218,153 bytes at the injected interruption. The pilot's 620 s wait limit stopped the first retry at 956,538,693 bytes. After the private HTTPS services and worker restarted, the final 99,070,843 bytes took 83.678 s to transfer and sync. The worker verified the model's BLAKE3 and SHA-256 and ran llama.cpp `b13171` (`88405c1`) with Metal and two threads. The first reissued claim and result acknowledgment were both observed by 849.6 s after the fault, including the test restarts. Hydra replaced attempt 2 with attempt 3 and accepted the new signed result at revision 7.
+
+Replacement bootstrap seeded revision 8 under epoch 3 in 20.0 s on the NUC. The Mac rejoined with its original endpoint key and a fresh coordinator directory. The restored pair acknowledged two additional replicas for row 166. Its four lease and result commits sent 20,236 application bytes and received 467, with acknowledgments from 25.907 to 36.881 ms. The 321-byte result upload sent 570 bytes and received 6 in 61.832 ms. The second result reused the same artifact bytes. Both rows reached consensus. Both hosts passed `verify-recovery` with byte-identical revision 12 heads 97.0 s after replacement bootstrap began.
+
+| GSM8K row | Accepted attempts | Result bytes | BLAKE3 |
+| --- | --- | ---: | --- |
+| 55 | 1, 3 | 322 | `4c3b68b5fcd0989d35f0b33601261fc048e444a9dda06fabeae435a0dd3e70b4` |
+| 166 | 4, 5 | 321 | `6df945e12019400c1c47a25149f91137409ea252c2b0a840a96d5c31ca1b43c6` |
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (88 passed)
+- `cargo test -p hydra --no-default-features --locked --offline` (16 passed)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
+## Phase 3 promotion, worker recovery, and elastic replicas · December 13, 2026
+
+`promote-standby` applies an owner-signed epoch change under the replication lock. It verifies the recovery set, preserves committed evidence and the attempt counter, and retires outstanding leases. The promoted host serves from the persisted head with single-copy durability. The worker discovers the active through the signed candidate identities, persists its highest epoch and exact pending result, and replays pending evidence before claiming. The worker discards an obsolete result only after the current coordinator confirms that it cannot be committed or replayed. [Promotion and worker commands](phase-3.md#promote-and-reconnect)
+
+Catalog v2 supports elastic GSM8K replicas with three or more enrolled keys. A worker can take an open slot or replace an expired attempt. The initial and tiebreak replacements passed the synthetic four-worker test, including stale attempts, distinct votes, and exact replay after restart. Catalog v1 keeps its signed bytes and fixed rotation.
+
+The Mac loopback CLI tests exercised standby artifact write failure, retained transfer bytes, reconciliation of a stale active head, rejection of wrong or corrupted promotions, fencing of a live former active, and a restart of the promoted coordinator. The replay test restored the actual durable worker outbox from before the acknowledged commit to simulate a lost reply. The identical result cleared the outbox after promotion, persisted epoch 2, and left the promoted head byte-for-byte unchanged.
+
+On the M3 Max Mac (macOS 26.5.2 arm64, Rust 1.97.1, Hydra 0.1.0 debug with Iroh 1.5.0), a second loopback run used relay-only transport through local iroh-relay 1.7.0 and iroh-dns-server 1.5.0 with a private CA, disabled Mainline, and an endpoint allowlist. Killing the active left the last replicated head at revision 4. Promotion published revision 5 in 0.068 s. The replacement claim used attempt 3 instead of 2 after 0.979 s, reused 2,845 retained input bytes, and returned its signed result after 3.995 s from the fault. A cold worker used the original candidate list and completed a third task in 3.584 s. Recovery verification passed at revision 9. The initial replicated task completed in 0.441 s. This run used the Copy recipe, so the standby already held the result bytes as staged inputs.
+
+| Verified output | Bytes | BLAKE3 |
+| --- | ---: | --- |
+| Before the fault | 1,048,576 | `0935b6ecd9de294eb1861eac7864a63c782c73b7e20de62c88671af09bf472ff` |
+| Reissued after promotion | 1,048,577 | `fdbbe898ffd31392932bde71d1be1833faae587064b5d9b485fcb4ff609fe3d7` |
+| Cold worker | 1,048,578 | `faad7183d451a5d21b65fba9356ef9f7aa15c92b579ce1851939db8cc348e486` |
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (88 passed)
+- `cargo test -p hydra --no-default-features --locked --offline` (16 passed)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
+The relay-only run above used separate directories on one host. It predates replacement bootstrap and replication measurements.
+
+## Phase 3 standby replication · December 13, 2026
+
+`sign-authority` binds the project, generation, epoch, and coordinator endpoint keys. `bootstrap-standby` freezes the standalone coordinator at revision 1 and verifies the recovery set on both copies. `serve-standby` accepts replication only from the authorized active. The normal `serve-coordinator` and `work-remote` path synchronously replicates lease claims and accepted results. It publishes the active's next revision after the standby confirms the exact durable revision and digest. The active checks the standby before serving work and reconciles when its local head is behind. [Run guide](phase-3.md#run-with-a-standby)
+
+On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), Hydra 0.1.0 with Iroh 1.5.0 passed the loopback replication test using separate coordinator directories. Bootstrap preserved a previously accepted result and its signed evidence. A blocked standby output write left both heads at revision 2 with the faulted task still pending. The retry used a retained 17-byte prefix, committed revision 3, and left identical heads and a verified 65-byte output with BLAKE3 `2716b488df8e975ada80deeeb3961e2a3de87d22177b64141eadad2616a3ea50`. Restarting the active with a valid revision 2 head recovered revision 3 from the live standby. The test also rejects the wrong standby endpoint key and detects revision metadata damage during offline recovery verification.
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (80 passed)
+- `cargo test -p hydra --no-default-features --locked --offline` (14 passed)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
+Bootstrap seeds the standby on disk before deployment.
+
+## Phase 3 kickoff · December 13, 2026
+
+The design starts with one active coordinator, one synchronously replicated standby, and operator-triggered promotion. The standby serializes replication and the epoch change so acknowledged results survive promotion and the former primary cannot commit after it. A promoted coordinator reports single-copy durability until a verified replacement standby is installed. The design also specifies worker reconnect and result replay, reassignable inference replica slots, and the fault matrix for sign-off. [Phase 3 design](phase-3.md)
+
+`hydra verify-recovery <coordinator> <project_key>` checks one locked disk snapshot. It verifies the signed catalog, task inputs, pinned models, leases, accepted result evidence and artifacts, and stored inference decisions. The CLI integration test copies the coordinator directory and removes the source, then checks a healthy snapshot, missing files, same-size artifact corruption, and a damaged result signature. Each check preserves state and artifact bytes. The command verifies contents. Authority and freshness checking belong to the next implementation step.
+
+On the M3 Max Mac (macOS 26.5.2, arm64, Rust 1.97.1), the following checks passed on Hydra 0.1.0:
+
+- `cargo fmt --all --check`
+- `cargo test --workspace --all-features --locked --offline` (76 tests, including local Iroh 1.5.0 loopback)
+- `cargo test -p hydra --no-default-features --locked --offline` (14 tests)
+- `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`
+
 ## Phase 2 sign-off · December 13, 2026
 
 Reviewed and signed off by the project owner at commit `743725a` against the [Phase 2 exit criterion](../DESIGN.md#development-roadmap) ("Multiple heterogeneous machines complete a shared batch with validated, deduplicated results"), the [first concrete experiment](../DESIGN.md#first-concrete-experiment), and the Phase 2 architecture invariants (`hydra-protocol` has no networking or ML runtime dependencies; `Transport::call`, `bulk_connection`, `upload_bulk`, and `FilteredLookup` enforce the configured `Policy` and relay allowlist across reconnects). All local checks passed on the Mac (macOS 26.5.2, arm64, Rust 1.97.1): `cargo fmt --all --check`, `cargo test --workspace --all-features --locked --offline` (76/76), `cargo test -p hydra --no-default-features --locked --offline` (14/14), `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, `python3 -B scripts/hydra-services-test.py` (131/131), `python3 -B scripts/p1-separate-uplink-test.py`, and `python3 -m py_compile spikes/phase2-inference/benchmark.py`. `cargo zigbuild` was not re-run during this review (last passed on the `743725a` tree during [cold transfer verification](#phase-2-cold-model-transfer--december-13-2026)).
