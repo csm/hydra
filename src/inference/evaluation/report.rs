@@ -199,7 +199,7 @@ struct Binding {
     parent: Model,
     candidate: Model,
     preflight: ArtifactRef,
-    grant: ArtifactRef,
+    grant: Option<ArtifactRef>,
     profiles: ArtifactRef,
     first_generation: u64,
     workers: Vec<PublicKey>,
@@ -284,7 +284,9 @@ fn build(
     // These references are part of the signed run; retain their verified artifacts.
     let preflight: super::Preflight =
         serde_json::from_slice(&artifact(&cache, binding.preflight, 1024 * 1024)?)?;
-    artifact(&cache, binding.grant, 1024 * 1024)?;
+    if let Some(grant) = binding.grant {
+        artifact(&cache, grant, 1024 * 1024)?;
+    }
     let profiles: Vec<Profile> =
         serde_json::from_slice(&artifact(&cache, binding.profiles, 1024 * 1024)?)?;
     ensure!(
@@ -678,11 +680,9 @@ mod tests {
         let parent = dir.path().join("parent");
         let candidate = dir.path().join("candidate");
         let preflight_path = dir.path().join("preflight");
-        let grant = dir.path().join("grant");
         let profiles_path = dir.path().join("profiles");
         fs::write(&parent, b"parent bytes")?;
         fs::write(&candidate, b"candidate bytes")?;
-        fs::write(&grant, b"synthetic test grant attestation")?;
         let runner = hydra_protocol::Sha256([8; 32]);
         let profiles: Vec<_> = worker_keys.iter().enumerate().map(|(i,worker)| json!({"worker":worker,"backend":if i==0 {"arm64_cpu"} else {"x86_64_cpu"},"runner_sha256":runner,"runner_size":20,"threads":2,"gpu_layers":0})).collect();
         fs::write(&profiles_path, serde_json::to_vec(&profiles)?)?;
@@ -697,7 +697,7 @@ mod tests {
             parent,
             candidate,
             preflight_path,
-            grant,
+            None,
             profiles_path,
             worker_keys,
             1,

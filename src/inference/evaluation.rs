@@ -45,9 +45,9 @@ pub(crate) enum Command {
         candidate: PathBuf,
         #[arg(long)]
         preflight: PathBuf,
-        /// File recording the applicable grant to redistribute GSM1k prompts.
+        /// Optional grant record to retain with the run.
         #[arg(long)]
-        grant: PathBuf,
+        grant: Option<PathBuf>,
         /// JSON array of qualified, worker-specific backend and runner pins.
         #[arg(long)]
         profiles: PathBuf,
@@ -137,7 +137,8 @@ struct Binding {
     parent: Model,
     candidate: Model,
     preflight: ArtifactRef,
-    grant: ArtifactRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant: Option<ArtifactRef>,
     profiles: ArtifactRef,
     first_generation: u64,
     workers: Vec<PublicKey>,
@@ -300,7 +301,7 @@ fn stage_export(
     parent: PathBuf,
     candidate: PathBuf,
     preflight: PathBuf,
-    grant: PathBuf,
+    grant: Option<PathBuf>,
     profiles: PathBuf,
     workers: Vec<PublicKey>,
     generation: u64,
@@ -313,11 +314,10 @@ fn stage_export(
         pf.artifacts.parent.sha256 != pf.artifacts.candidate.sha256,
         "parent and candidate models must differ"
     );
-    let grant_bytes = bounded(&grant, 1024 * 1024)?;
-    ensure!(
-        std::str::from_utf8(&grant_bytes)?.trim().len() >= 20,
-        "grant record must describe an applicable redistribution grant"
-    );
+    let grant_bytes = grant
+        .as_deref()
+        .map(|path| bounded(path, 1024 * 1024))
+        .transpose()?;
     let profile_bytes = bounded(&profiles, 1024 * 1024)?;
     let declared: Vec<Profile> = serde_json::from_slice(&profile_bytes)?;
     ensure!(
@@ -350,7 +350,10 @@ fn stage_export(
     let parent = pin_model(&cache, &parent, &pf.artifacts.parent)?;
     let candidate = pin_model(&cache, &candidate, &pf.artifacts.candidate)?;
     let pf_ref = cache.insert(pf_bytes.as_slice())?;
-    let grant_ref = cache.insert(grant_bytes.as_slice())?;
+    let grant_ref = grant_bytes
+        .as_deref()
+        .map(|bytes| cache.insert(bytes))
+        .transpose()?;
     let profiles_ref = cache.insert(profile_bytes.as_slice())?;
     let binding = Binding {
         version: 1,
@@ -549,8 +552,6 @@ mod tests {
         let candidate = dir.path().join("candidate");
         fs::write(&parent, b"parent bytes").unwrap();
         fs::write(&candidate, b"candidate bytes").unwrap();
-        let grant = dir.path().join("grant");
-        fs::write(&grant, b"synthetic test grant attestation").unwrap();
         let profiles = dir.path().join("profiles");
         let runner = Sha256([8; 32]);
         let profiles_json: Vec<_> = workers.iter().enumerate().map(|(i,worker)| json!({"worker":worker,"backend":if i==0 {"arm64_cpu"} else {"x86_64_cpu"},"runner_sha256":runner,"runner_size":20,"threads":2,"gpu_layers":0})).collect();
@@ -567,12 +568,15 @@ mod tests {
             parent.clone(),
             candidate.clone(),
             preflight.clone(),
-            grant.clone(),
+            None,
             profiles.clone(),
             workers.clone(),
             1,
         )
         .unwrap();
+        let binding: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("run.json")).unwrap()).unwrap();
+        assert!(binding.get("grant").is_none());
         for (offset, name) in [
             "parent-0",
             "parent-1",
@@ -601,7 +605,7 @@ mod tests {
                 parent,
                 candidate,
                 preflight,
-                grant,
+                None,
                 profiles,
                 workers,
                 1

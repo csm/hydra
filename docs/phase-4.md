@@ -15,7 +15,7 @@ Use OpenAI's original GSM8K JSONL files from revision `b0bb162abedc65e1fdd8e93ed
 
 Use GSM8K train for training and development. Retain GSM8K test for the historical audit. Use Scale AI's full GSM1k release at revision `bc09569d09a614b9b530edc7f076fb214ac10493` for held-out evaluation. Its original `data/test/data-00000-of-00001.arrow` is 389,520 bytes, contains 1,205 rows, and has SHA-256 `bf7b848f2badbdcb138d6fbc1f246a1902337ce4c00cc079e4f35baf8ed10764`. The Arrow IPC stream contains `question` as UTF-8 string and `answer` as signed 64-bit integer. The generated dataset card describes `answer` as a string. Verify the pinned original bytes and actual schema on intake. [GSM1k release](https://huggingface.co/datasets/ScaleAI/gsm1k/tree/bc09569d09a614b9b530edc7f076fb214ac10493) · [Source file](https://huggingface.co/datasets/ScaleAI/gsm1k/blob/bc09569d09a614b9b530edc7f076fb214ac10493/data/test/data-00000-of-00001.arrow)
 
-Scale AI's paper commits to MIT terms for the full release. The pinned data repository omits a license declaration. Confirm and record the applicable grant before redistributing GSM1k prompts in a pilot catalog. [NeurIPS paper, Section 3](https://papers.nips.cc/paper_files/paper/2024/file/53384f2090c6a5cac952c598fd67992f-Paper-Datasets_and_Benchmarks_Track.pdf#page=4) · [Pinned repository files](https://huggingface.co/datasets/ScaleAI/gsm1k/tree/bc09569d09a614b9b530edc7f076fb214ac10493)
+Scale AI publishes the full dataset on Hugging Face, and its paper identifies MIT as the intended license for the full release. The Phase 4 pilot uses the pinned release on enrolled workers under the project owner's control. [NeurIPS paper, Section 3](https://papers.nips.cc/paper_files/paper/2024/file/53384f2090c6a5cac952c598fd67992f-Paper-Datasets_and_Benchmarks_Track.pdf#page=4) · [Pinned repository files](https://huggingface.co/datasets/ScaleAI/gsm1k/tree/bc09569d09a614b9b530edc7f076fb214ac10493)
 
 Use the source file hash, split identifier (`gsm8k-train`, `gsm8k-test`, or `gsm1k-test`), and zero-based row as the source identity. Number Arrow rows in stream order across record batches. For duplicate detection across all three files, normalize questions using Unicode 16.0.0 NFC, fold runs of characters with the `White_Space` property to one ASCII space, and trim leading and trailing ASCII spaces. Exclude every member of a cross-source duplicate group. Exclude held-out questions with recorded use in Hydra's earlier work, including any exact normalized duplicates. For each remaining within-source group, retain the lowest source row. Publish exclusion lists and counts. The audit covers exact normalized matches and documented Hydra exposure. Upstream model exposure and paraphrased overlap remain unknown. [Unicode 16.0.0 properties](https://www.unicode.org/Public/16.0.0/ucd/PropList.txt) · [Earlier batches](handoff-history.md)
 
@@ -46,7 +46,7 @@ hydra dataset reproduce "$project_key" "$manifest" "$reproduced_cache" \
 cmp "$manifest" reproduced.json
 ```
 
-Run `reproduce` on the independent host with a fresh private cache, its own verified copies of the sources, and the matching checkout. It verifies the signature against the supplied project key before rebuilding all artifacts. Compare SHA-256 for corresponding cache files across the two hosts. The training and development artifacts are in the coordinator cache. The private evaluation cache holds three question-only shards and one label file, plus the three raw question-only inputs. The stage catalog distributes GSM8K train and development work only while the GSM1k grant is pending.
+Run `reproduce` on the independent host with a fresh private cache, its own verified copies of the sources, and the matching checkout. It verifies the signature against the supplied project key before rebuilding all artifacts. Compare SHA-256 for corresponding cache files across the two hosts. The training and development artifacts are in the coordinator cache. The private evaluation cache holds three question-only shards and one label file, plus the three raw question-only inputs. The dataset preparation catalog distributes GSM8K training and development work. The evaluation stage uses the separately verified GSM1k shards.
 
 ### Dataset recipe and manifest v1
 
@@ -91,12 +91,12 @@ Account for each assigned row as correct or incorrect consensus, unresolved afte
 
 ### Stage, serve, and reconstruct the evaluation
 
-Use the [offline preflight](../scripts/phase4-eval/README.md) on the two final GGUFs and retain its report. The execution recipe takes the measured token IDs directly into completion with a 512-token context, a 320-token prompt limit, and a 192-token completion budget. Prepare a JSON array of enrolled profiles with `worker`, `backend`, `runner_sha256`, `runner_size`, `threads`, and `gpu_layers` fields. Use `metal`, `arm64_cpu`, or `x86_64_cpu` for the backend and include at least two profiles. The stage command records the operator's evidence of an applicable redistribution grant. Confirm the grant with the rights holder before staging GSM1k catalogs.
+Use the [offline preflight](../scripts/phase4-eval/README.md) on the two final GGUFs and retain its report. The execution recipe takes the measured token IDs directly into completion with a 512-token context, a 320-token prompt limit, and a 192-token completion budget. Prepare a JSON array of enrolled profiles with `worker`, `backend`, `runner_sha256`, `runner_size`, `threads`, and `gpu_layers` fields. Use `metal`, `arm64_cpu`, or `x86_64_cpu` for the backend and include at least two profiles. Use worker keys for machines under the project owner's control. Include `--grant` only when there is a record to retain with the run.
 
 ```sh
 hydra inference evaluation stage "$project_key_file" "$manifest" "$private_cache" "$stage" \
   --parent "$parent_gguf" --candidate "$candidate_gguf" --preflight "$preflight" \
-  --grant "$grant_record" --profiles "$profiles" --workers "$workers_csv" --generation "$first"
+  --profiles "$profiles" --workers "$workers_csv" --generation "$first"
 hydra inference evaluation init "$stage" "$project_key" "$parent_0" parent-0
 ```
 
