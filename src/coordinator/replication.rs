@@ -301,10 +301,15 @@ impl Coordinator {
             if copied.insert(task.input.digest) {
                 self.copy_bootstrap_artifact(standby, task.input, None)?;
             }
-            if let Recipe::Gsm8k(recipe) = &task.recipe
-                && models.insert(recipe.model.digest)
+            if let Recipe::ModelBoundEvalV1(recipe) = &task.recipe
+                && copied.insert(recipe.run.digest)
             {
-                self.copy_bootstrap_artifact(standby, recipe.model, Some(recipe.model_sha256))?;
+                self.copy_bootstrap_artifact(standby, recipe.run, None)?;
+            }
+            if let Some((model, sha256)) = task.recipe.inference_model()
+                && models.insert(model.digest)
+            {
+                self.copy_bootstrap_artifact(standby, model, Some(sha256))?;
             }
         }
         for output in state.outputs() {
@@ -553,11 +558,12 @@ mod network {
         fn check_recovery_inputs_present(&self, state: &State) -> Result<()> {
             let mut checked = BTreeSet::new();
             for task in &state.project.project.tasks {
-                let model = match &task.recipe {
-                    Recipe::Gsm8k(recipe) => Some(recipe.model),
+                let model = task.recipe.inference_model().map(|(artifact, _)| artifact);
+                let run = match &task.recipe {
+                    Recipe::ModelBoundEvalV1(recipe) => Some(recipe.run),
                     _ => None,
                 };
-                for artifact in std::iter::once(task.input).chain(model) {
+                for artifact in std::iter::once(task.input).chain(model).chain(run) {
                     if checked.insert((artifact.digest, artifact.size)) {
                         self.cache.open_reader(artifact)?;
                     }
@@ -670,7 +676,15 @@ mod network {
             ensure!(
                 self.project == predecessor.project
                     && self.lease_seconds == predecessor.lease_seconds
-                    && self.last_attempt >= predecessor.last_attempt,
+                    && self.last_attempt >= predecessor.last_attempt
+                    && predecessor
+                        .training_attempts
+                        .iter()
+                        .all(|(task, attempts)| {
+                            self.training_attempts
+                                .get(task)
+                                .is_some_and(|latest| latest.starts_with(attempts))
+                        }),
                 "candidate changed immutable catalog settings or rolled back attempts"
             );
             ensure!(

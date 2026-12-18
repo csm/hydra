@@ -5,7 +5,7 @@
 //! fields in declaration order. Integers are big-endian u64, keys and digests
 //! are raw 32 bytes, and vectors begin with a big-endian u64 count. A task's
 //! recipe starts with a discriminator (1 = BLAKE3, 2 = Copy, 3 = GSM8K,
-//! 4 = dataset preprocessing v1).
+//! 4 = dataset preprocessing v1, 5 = training v1, 6 = model-bound evaluation v1).
 //! GSM8K adds a big-endian u16 identifying the exact fixed inference recipe
 //! validated for that version. An artifact is digest then size. The
 //! signer and signature are not part of the signed payload; the verification
@@ -14,6 +14,7 @@
 pub mod authority;
 pub mod dataset;
 pub mod inference;
+pub mod training;
 pub mod work;
 
 pub use ed25519_dalek::SigningKey;
@@ -30,6 +31,8 @@ pub enum ProtocolError {
     UnsupportedVersion,
     #[error("invalid catalog: {0}")]
     InvalidCatalog(&'static str),
+    #[error("invalid training: {0}")]
+    InvalidTraining(&'static str),
     #[error("invalid authority: {0}")]
     InvalidAuthority(&'static str),
     #[error("project signer does not match trusted project key")]
@@ -93,9 +96,16 @@ pub enum Recipe {
     Copy,
     /// Execute the exact fixed inference recipe on a single GSM8K row.
     Gsm8k(Box<inference::InferenceRecipe>),
+    /// Model-bound Phase 4 evaluation with fixed generation settings.
+    ModelBoundEvalV1(Box<inference::EvaluationRecipe>),
     /// Canonical Phase 4 dataset preprocessing, pinned to tokenizer.json SHA-256
     /// 9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c.
     DatasetPreprocessV1,
+    /// Independent training using a verified TrainingBinding input.
+    TrainingV1 {
+        worker: PublicKey,
+        seed: u64,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +190,24 @@ impl Project {
                 "GSM8K catalogs require only inference tasks",
             ));
         }
+        let evaluations: Vec<_> = self
+            .tasks
+            .iter()
+            .filter_map(|task| match &task.recipe {
+                Recipe::ModelBoundEvalV1(recipe) => Some(recipe.as_ref()),
+                _ => None,
+            })
+            .collect();
+        if !evaluations.is_empty()
+            && (version != ELASTIC_PROJECT_VERSION
+                || evaluations.len() != self.tasks.len()
+                || evaluations.len() > 32
+                || evaluations.iter().any(|recipe| *recipe != evaluations[0]))
+        {
+            return Err(ProtocolError::InvalidCatalog(
+                "invalid model-bound evaluation catalog",
+            ));
+        }
         match version {
             VERSION if has_inference && self.workers.len() != 3 => {
                 return Err(ProtocolError::InvalidCatalog(
@@ -194,6 +222,29 @@ impl Project {
             VERSION | ELASTIC_PROJECT_VERSION => {}
             _ => return Err(ProtocolError::UnsupportedVersion),
         }
+        let training_tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .filter_map(|task| match task.recipe {
+                Recipe::TrainingV1 { worker, seed } => Some((worker, seed)),
+                _ => None,
+            })
+            .collect();
+        if !training_tasks.is_empty()
+            && (version != VERSION
+                || self.generation == 0
+                || self.tasks.len() != 2
+                || training_tasks.len() != 2
+                || training_tasks[0].0 == training_tasks[1].0
+                || !training::SEEDS
+                    .iter()
+                    .all(|seed| training_tasks.iter().any(|(_, s)| s == seed))
+                || training_tasks
+                    .iter()
+                    .any(|(worker, _)| !self.workers.contains(worker)))
+        {
+            return Err(ProtocolError::InvalidCatalog("invalid training catalog"));
+        }
         for task in &self.tasks {
             if !tasks.insert(task.id) {
                 return Err(ProtocolError::InvalidCatalog("duplicate task id"));
@@ -202,6 +253,21 @@ impl Project {
                 && !(1..=dataset::MAX_SHARD_BYTES).contains(&task.input.size)
             {
                 return Err(ProtocolError::InvalidCatalog("invalid dataset shard size"));
+            }
+            if matches!(task.recipe, Recipe::TrainingV1 { .. })
+                && !(1..=training::MAX_INPUT_PACKAGE_BYTES).contains(&task.input.size)
+            {
+                return Err(ProtocolError::InvalidCatalog(
+                    "invalid training binding size",
+                ));
+            }
+            if let Recipe::ModelBoundEvalV1(recipe) = &task.recipe {
+                recipe
+                    .validate()
+                    .map_err(|_| ProtocolError::InvalidCatalog("invalid evaluation recipe"))?;
+                if task.id >= u64::from(recipe.source.rows()) {
+                    return Err(ProtocolError::InvalidCatalog("unknown evaluation row"));
+                }
             }
             if let Recipe::Gsm8k(recipe) = &task.recipe {
                 if task.id >= u64::from(inference::GSM8K_ROWS) {
@@ -234,6 +300,21 @@ impl Project {
                 Recipe::Blake3 => out.push(1),
                 Recipe::Copy => out.push(2),
                 Recipe::DatasetPreprocessV1 => out.push(4),
+                Recipe::TrainingV1 { worker, seed } => {
+                    out.push(5);
+                    out.extend_from_slice(&worker.0);
+                    u64_bytes(&mut out, *seed);
+                }
+                Recipe::ModelBoundEvalV1(recipe) => {
+                    out.push(6);
+                    artifact(&mut out, recipe.model);
+                    out.extend_from_slice(&recipe.model_sha256.0);
+                    artifact(&mut out, recipe.run);
+                    out.push(match recipe.source {
+                        inference::EvaluationSource::Gsm8kTrain => 1,
+                        inference::EvaluationSource::Gsm1kTest => 2,
+                    });
+                }
                 Recipe::Gsm8k(recipe) => {
                     out.push(3);
                     out.extend_from_slice(&recipe.version.to_be_bytes());
@@ -244,8 +325,21 @@ impl Project {
     }
 }
 impl Recipe {
+    pub fn training_assignment(&self) -> Option<(PublicKey, u64)> {
+        match self {
+            Self::TrainingV1 { worker, seed } => Some((*worker, *seed)),
+            _ => None,
+        }
+    }
+    pub fn inference_model(&self) -> Option<(ArtifactRef, Sha256)> {
+        match self {
+            Self::Gsm8k(recipe) => Some((recipe.model, recipe.model_sha256)),
+            Self::ModelBoundEvalV1(recipe) => Some((recipe.model, recipe.model_sha256)),
+            _ => None,
+        }
+    }
     pub fn is_inference(&self) -> bool {
-        matches!(self, Self::Gsm8k(_))
+        matches!(self, Self::Gsm8k(_) | Self::ModelBoundEvalV1(_))
     }
 }
 impl TaskResult {
@@ -522,6 +616,102 @@ mod tests {
         let mut p = project();
         p.workers.push(PublicKey([0; 32]));
         assert!(SignedProject::sign(p, &key(1)).is_err());
+    }
+    #[test]
+    fn model_bound_catalog_is_strict_and_signed() {
+        use inference::{EvaluationRecipe, EvaluationSource};
+        let signer = key(1);
+        let mut p = project();
+        p.workers.extend([3, 4].map(|n| PublicKey::from(&key(n))));
+        let eval = EvaluationRecipe {
+            model: ArtifactRef {
+                digest: Digest([9; 32]),
+                size: 100,
+            },
+            model_sha256: Sha256([8; 32]),
+            run: ArtifactRef {
+                digest: Digest([7; 32]),
+                size: 50,
+            },
+            source: EvaluationSource::Gsm1kTest,
+        };
+        p.tasks[0].recipe = Recipe::ModelBoundEvalV1(Box::new(eval.clone()));
+        assert!(SignedProject::sign(p.clone(), &signer).is_err());
+        let signed = SignedProject::sign_elastic(p.clone(), &signer).unwrap();
+        signed.verify((&signer).into()).unwrap();
+        let mut changed = signed.clone();
+        if let Recipe::ModelBoundEvalV1(recipe) = &mut changed.project.tasks[0].recipe {
+            recipe.model_sha256.0[0] ^= 1;
+        }
+        assert!(changed.verify((&signer).into()).is_err());
+        let mut changed = signed.clone();
+        if let Recipe::ModelBoundEvalV1(recipe) = &mut changed.project.tasks[0].recipe {
+            recipe.source = EvaluationSource::Gsm8kTrain;
+        }
+        assert!(changed.verify((&signer).into()).is_err());
+        let mut changed = signed.clone();
+        if let Recipe::ModelBoundEvalV1(recipe) = &mut changed.project.tasks[0].recipe {
+            recipe.run.digest.0[0] ^= 1;
+        }
+        assert!(changed.verify((&signer).into()).is_err());
+        p.tasks[0].id = 1205;
+        assert!(SignedProject::sign_elastic(p.clone(), &signer).is_err());
+        p.tasks[0].id = 0;
+        let mut next = p.tasks[0].clone();
+        next.id = 1;
+        next.recipe = Recipe::Gsm8k(Box::new(inference::InferenceRecipe::v1()));
+        p.tasks.push(next);
+        assert!(SignedProject::sign_elastic(p, &signer).is_err());
+        assert_eq!(eval.inference_settings().max_prompt_tokens, 320);
+        let mut json = serde_json::to_value(eval).unwrap();
+        json["extra"] = true.into();
+        assert!(serde_json::from_value::<EvaluationRecipe>(json).is_err());
+    }
+    #[test]
+    fn training_catalog_signs_each_worker_and_seed() {
+        let signer = key(1);
+        let mut p = project();
+        let a = PublicKey::from(&key(2));
+        let b = PublicKey::from(&key(3));
+        p.workers.push(b);
+        p.tasks[0].recipe = Recipe::TrainingV1 {
+            worker: a,
+            seed: 42,
+        };
+        let mut other = p.tasks[0].clone();
+        other.id += 1;
+        other.recipe = Recipe::TrainingV1 {
+            worker: b,
+            seed: 43,
+        };
+        p.tasks.push(other);
+        let signed = SignedProject::sign(p.clone(), &signer).unwrap();
+        signed.verify((&signer).into()).unwrap();
+        let mut swapped = signed.clone();
+        swapped.project.tasks[0].recipe = Recipe::TrainingV1 {
+            worker: b,
+            seed: 42,
+        };
+        swapped.project.tasks[1].recipe = Recipe::TrainingV1 {
+            worker: a,
+            seed: 43,
+        };
+        assert!(swapped.verify((&signer).into()).is_err());
+        let mut swapped = signed.clone();
+        swapped.project.tasks[0].recipe = Recipe::TrainingV1 {
+            worker: a,
+            seed: 43,
+        };
+        swapped.project.tasks[1].recipe = Recipe::TrainingV1 {
+            worker: b,
+            seed: 42,
+        };
+        assert!(swapped.verify((&signer).into()).is_err());
+        p.tasks[1].recipe = Recipe::TrainingV1 {
+            worker: a,
+            seed: 43,
+        };
+        assert!(SignedProject::sign(p, &signer).is_err());
     }
     #[test]
     fn result_tampering() {

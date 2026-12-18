@@ -66,6 +66,51 @@ pub struct InferenceRecipe {
     pub flash_attention: bool,
 }
 
+/// Source identity selects the row-number domain for model-bound evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvaluationSource {
+    Gsm8kTrain,
+    Gsm1kTest,
+}
+impl EvaluationSource {
+    pub fn rows(self) -> u32 {
+        match self {
+            Self::Gsm8kTrain => 7473,
+            Self::Gsm1kTest => 1205,
+        }
+    }
+}
+
+pub const EVALUATION_MAX_PROMPT_TOKENS: u32 = 320;
+pub const MAX_EVALUATION_RUN_BYTES: u64 = 1024 * 1024;
+
+/// Model and separately approved run bound to the fixed evaluation settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationRecipe {
+    pub model: ArtifactRef,
+    pub model_sha256: Sha256,
+    pub run: ArtifactRef,
+    pub source: EvaluationSource,
+}
+impl EvaluationRecipe {
+    pub fn validate(&self) -> Result<(), InferenceError> {
+        if self.model.size == 0 || !(1..=MAX_EVALUATION_RUN_BYTES).contains(&self.run.size) {
+            return Err(InferenceError::InvalidRecipe);
+        }
+        Ok(())
+    }
+    /// Settings used by the executor after validating this model-bound recipe.
+    pub fn inference_settings(&self) -> InferenceRecipe {
+        let mut settings = InferenceRecipe::v1();
+        settings.model = self.model;
+        settings.model_sha256 = self.model_sha256;
+        settings.max_prompt_tokens = EVALUATION_MAX_PROMPT_TOKENS;
+        settings
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum InferenceError {
     #[error("inference recipe differs from fixed v1 configuration")]
@@ -124,7 +169,11 @@ pub struct ShardInput {
 
 impl ShardInput {
     pub fn validate(&self) -> Result<(), InferenceError> {
-        if self.row >= GSM8K_ROWS
+        self.validate_for_rows(GSM8K_ROWS)
+    }
+
+    pub fn validate_for_rows(&self, rows: u32) -> Result<(), InferenceError> {
+        if self.row >= rows
             || self.question.is_empty()
             || self.question.len() > MAX_QUESTION_BYTES
             || self.question.contains("<|im_start|>")
@@ -185,9 +234,13 @@ pub struct ShardOutput {
 impl ShardOutput {
     /// Structural bounds only; stop reason and truncation determine vote eligibility.
     pub fn validate(&self) -> Result<(), InferenceError> {
+        self.validate_with_prompt_limit(MAX_PROMPT_TOKENS)
+    }
+
+    pub fn validate_with_prompt_limit(&self, max_prompt_tokens: u32) -> Result<(), InferenceError> {
         if self.text.len() > MAX_TEXT_BYTES
             || self.prompt_tokens == 0
-            || self.prompt_tokens > MAX_PROMPT_TOKENS
+            || self.prompt_tokens > max_prompt_tokens
             || self.generated_tokens == 0
             || self.generated_tokens > MAX_GENERATED_TOKENS
         {

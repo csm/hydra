@@ -59,3 +59,45 @@ timeout -k 30s 30m "$run/conversion/bin/python" "$spike/convert.py" \
 ```
 
 `training.json` records steps, tokens, resource use, runtime versions and SHA-256 digests. `evidence.json` records the matched F16 and Q4_K_M conversions and verifies both local chat renders and token streams against Transformers. It also checks that quantization preserved a change in the LoRA target weights. Keep both JSON files, the run logs, `CMakeCache.txt`, and a copy of the source and environment pins for reproduction. The smoke checks establish load and execution compatibility. The held-out comparison in Phase 4 will measure model performance.
+
+## Pilot runner (qualification pending)
+
+`pilot.py` contains the provisional 512-step recipe. It uses the qualified
+smoke's fp32 LoRA rank 4, alpha 8, q/v targets, AdamW at 0.0002 with no weight
+decay, and batch size one. It trains one pass over all 512 training rows.
+SHA-256 of the eight-byte big-endian seed followed by the
+eight-byte row number orders the rows, with row number breaking ties. It
+tokenizes `prompt + target` with no implicit special tokens, rejects sequences
+longer than 576 tokens, and computes next-token loss on the full sequence.
+The 512 retained dataset rows measured 143–544 tokens (median 233.5, p95 374,
+p99 473), totaling 126,089, using the pinned tokenizer.json with SHA-256
+`9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c`.
+Seeds are 42 and 43. Attempt IDs are positive 64-bit integers. Budgets are
+512 steps, 131,072 tokens, 3,600 seconds, 10 GiB CUDA reserved memory and
+64 MiB output. The qualified L4 smoke covered two short examples. Measure peak
+GPU memory and runtime for the full workload before publishing pilot catalogs.
+CUDA runs require a
+nonroot Linux process with only the `lo` interface visible, including preflight.
+The operator's installed runner wrapper must enter the network namespace and
+enforce local memory, disk, process, and wall limits. The runner also applies
+an allocator cap, file size limit, and alarm.
+
+Before claiming work, run the locked environment with `pilot.py --parent DIR
+--preflight --device cuda`. It verifies the parent pins and runtime versions and
+returns device, free/total GPU memory and parent and recipe SHA-256 values.
+Run with `--parent DIR --task TASK.json --task-sha256 HEX --out NEW_DIR --device
+cuda`. The authenticated caller constructs the task JSON with exactly `seed`,
+`attempt`, and `shards`: 16 ordered objects containing `path`, `size`, and
+`sha256` for the prepared training outputs, each with 32 rows. The caller binds
+the exact task bytes and shard references to the signed assignment and provides
+read-only immutable inputs. The runner checks the task and shard SHA-256 values
+before parsing, rejects non-training rows and verifies the pinned parent before
+loading. The trusted worker constructs task paths in its local scratch
+directory and includes training rows only. Use a fresh private output directory.
+
+`result.json` binds the task, recipe, parent manifest, seed, attempt, adapter
+files, counts, runtime versions and measured resources. Hydra submits the
+Safetensors weights and PEFT configuration. To independently validate and smoke-load an adapter,
+use `pilot.py --parent DIR --validate-adapter ADAPTER_DIR --device cuda` in an
+isolated approved environment. Qualify the exact pilot workload, preflight,
+and resource policy on both training hosts before publishing pilot catalogs.

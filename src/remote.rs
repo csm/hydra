@@ -18,7 +18,7 @@ use hydra_network::{
     iroh::{EndpointId, SecretKey},
 };
 use hydra_protocol::{
-    ArtifactRef, PublicKey, Recipe, SignedProject, SignedResult,
+    ArtifactRef, PublicKey, SignedProject, SignedResult,
     authority::SignedAuthority,
     work::{Assignment, BulkRequest, EpochRequest, LeaseRef, Request, UploadRequest},
 };
@@ -106,6 +106,8 @@ pub(crate) struct Work {
     interrupt_model_after: Option<u64>,
     #[command(flatten)]
     executor: ExecutorOptions,
+    #[command(flatten)]
+    training: crate::training::ExecutorOptions,
 }
 
 impl Serve {
@@ -154,6 +156,19 @@ pub(crate) fn respond(
             generation,
         } => Ok(serde_json::to_vec(
             &coordinator.claim_remote(worker, project, generation, epoch)?,
+        )?),
+        Request::ClaimTraining {
+            project,
+            generation,
+            cuda,
+        } => Ok(serde_json::to_vec(
+            &coordinator.claim_remote_with_capability(
+                worker,
+                project,
+                generation,
+                epoch,
+                Some(cuda),
+            )?,
         )?),
         Request::Submit { result, output } => {
             coordinator.submit_remote(worker, result, &output, epoch)?;
@@ -212,19 +227,21 @@ impl Work {
                 .project
                 .tasks
                 .iter()
-                .find_map(|task| match &task.recipe {
-                    Recipe::Gsm8k(recipe) => Some(recipe.as_ref()),
-                    _ => None,
-                });
+                .find_map(|task| task.recipe.inference_model());
             let cached_catalog = catalog.clone();
             let prepared = tokio::task::spawn_blocking(move || {
-                Worker::prepare_local(&self.cache, key, &cached_catalog, self.executor)
+                Worker::prepare_local(
+                    &self.cache,
+                    key,
+                    &cached_catalog,
+                    self.executor,
+                    self.training,
+                )
             })
             .await
             .context("join local worker preparation")??;
-            let warm_model = if let Some(recipe) = model {
-                recipe.validate().context("validate inference recipe")?;
-                let path = prepared.cache.artifact_path(&recipe.model);
+            let warm_model = if let Some(model) = model {
+                let path = prepared.cache.artifact_path(&model.0);
                 match std::fs::symlink_metadata(path) {
                     Ok(_) => true,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -235,7 +252,7 @@ impl Work {
                                     &session.routes.reader,
                                     &prepared.cache,
                                     &catalog,
-                                    recipe,
+                                    model,
                                     self.interrupt_model_after,
                                     epoch,
                                 )
@@ -420,11 +437,11 @@ async fn fetch_model(
     reader: &Reader,
     cache: &Cache,
     catalog: &SignedProject,
-    recipe: &hydra_protocol::inference::InferenceRecipe,
+    (artifact, sha256): (ArtifactRef, hydra_protocol::Sha256),
     interrupt: Option<u64>,
     epoch: Option<u64>,
 ) -> Result<()> {
-    let mut partial = match cache.partial(recipe.model) {
+    let mut partial = match cache.partial(artifact) {
         Ok(partial) => partial,
         Err(CacheError::Busy) => {
             bail!("another worker process is already downloading this model into the cache")
@@ -441,15 +458,7 @@ async fn fetch_model(
         epoch,
     )
     .context("encode model request")?;
-    let outcome = download(
-        reader,
-        &mut partial,
-        &request,
-        recipe.model,
-        interrupt,
-        "model",
-    )
-    .await;
+    let outcome = download(reader, &mut partial, &request, artifact, interrupt, "model").await;
     let payload_bytes = partial.offset() - starting_offset;
     let synced = partial.sync().context("sync partial model");
     let status = match &outcome {
@@ -465,7 +474,6 @@ async fn fetch_model(
     );
     outcome.context("download inference model")?;
     synced?;
-    let sha256 = recipe.model_sha256;
     tokio::task::spawn_blocking(move || partial.finish_pinned(sha256))
         .await
         .context("join model verification")?
@@ -520,13 +528,18 @@ async fn run_once(
     let epoch = session.refresh(catalog.project.generation).await?;
     let reader = &session.routes.reader;
     worker.verify_before_claim()?;
-    let claim = encode_work(
-        &Request::Claim {
+    let request = match worker.cuda_capability() {
+        Some(cuda) => Request::ClaimTraining {
+            project: catalog.signer,
+            generation: catalog.project.generation,
+            cuda,
+        },
+        None => Request::Claim {
             project: catalog.signer,
             generation: catalog.project.generation,
         },
-        epoch,
-    )?;
+    };
+    let claim = encode_work(&request, epoch)?;
     let response = call(reader, &claim).await.context("claim remote task")?;
     let Some(assignment): Option<Assignment> =
         serde_json::from_slice(&response).context("decode assignment")?
@@ -543,6 +556,8 @@ async fn run_once(
     let input = assignment.task.input;
     let limit = if assignment.task.recipe.is_inference() {
         max_input_bytes.min(MAX_SHARD_INPUT_BYTES)
+    } else if assignment.task.recipe.training_assignment().is_some() {
+        max_input_bytes.min(hydra_protocol::training::MAX_INPUT_PACKAGE_BYTES)
     } else {
         max_input_bytes
     };

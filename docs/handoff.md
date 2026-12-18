@@ -1,6 +1,18 @@
 # Hydra handoff
 
-Updated December 16, 2026.
+Updated December 17, 2026.
+
+## Phase 4 training and model-bound evaluation · December 17, 2026
+
+Hydra can stage the two-seed LoRA catalog from a sealed dataset, gate claims on an enrolled L4 runner, and accept and recover a signed adapter package. Each seed has a designated worker key and a durable two-attempt history. The coordinator checks the package's component digests, approved PEFT configuration, 96 Safetensors tensor keys and shapes, offsets, and finite weights before committing the result. The evaluator can stage and initialize six signed 32-row catalogs and reconstruct paired scores and bootstrap bounds from completed snapshots. [Training and evaluation runbook](phase-4.md#stage-and-run-the-training-catalog)
+
+- **Training fit.** The pinned tokenizer gave 143–544 tokens per complete training example and 126,089 tokens across all 512. The provisional recipe keeps the full examples with a 576-token sequence limit and a 131,072-token budget. On the M3 Max Mac (macOS 26.5.2 arm64), one 544-token step with CPython 3.12.16 and PyTorch 2.7.1 took 3.73 s for forward, backward, and optimizer work. Load through adapter save, reload, and finite-logit smoke took 6.19 s, with 10.43 GB peak RSS. Independent load validation also checked all 96 tensors of the retained CUDA smoke adapter against the pinned parent.
+- **Private preflight.** On the M3 Max Mac, `hydra dataset export-evaluation` reproduced the verified question export byte for byte. llama.cpp `b13171` (`88405c1`, AppleClang 17.0.0) reproduced the preflight against the retained Mac parent and merged compatibility GGUFs. Both models returned identical counts of 83–211 tokens for all 96 frozen prompts, with zero rejections at 512 context, 320 prompt, and 192 completion tokens. Local evidence is under `target/phase4-integration`. Preflight must be repeated on the final selected candidate and matched parent.
+- **Model-bound execution.** Two local worker keys per GGUF ran a 303-token synthetic prompt through `hydra work` on the Mac with llama.cpp `b13171`, two CPU threads and zero GPU layers. All four completions stopped at EOS and yielded consensus `4`. Both coordinator snapshots passed `hydra verify-recovery`. These trials used the retained compatibility models and local artifacts.
+- **Synthetic report and training tests.** The test rebuilt a byte-identical report from a signed toy dataset, six catalogs, and 384 signed replica submissions. Swapped coordinators and tampered preflight artifacts were rejected. The training regression checked capability gating, live lease replay, expiry, stale-result refusal, adapter validation, exact submission replay, and attempt caps after reload. It simulated lease clearing on promotion. A live replicated training run remains pending.
+- **GSM1k grant.** The pinned Hugging Face revision still has no license metadata or license file. The paper describes MIT for the full release. Keep the preflight private and obtain a directly applicable grant before staging or distributing the evaluation catalogs. [Scale AI dataset card](https://huggingface.co/datasets/ScaleAI/gsm1k) · [GSM1k paper](https://papers.nips.cc/paper_files/paper/2024/file/53384f2090c6a5cac952c598fd67992f-Paper-Datasets_and_Benchmarks_Track.pdf#page=4)
+
+The M3 Max Mac ran Hydra 0.1.0 from `dbf5dd4` plus this work, with Rust 1.97.1 and Iroh 1.5.0. `cargo test --workspace --all-features --locked --offline` passed 105 tests, including Iroh loopback. `cargo test -p hydra --no-default-features --locked --offline` passed 26. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, `cargo zigbuild --release --features network --target x86_64-unknown-linux-musl --locked --offline`, `git diff --check`, local Markdown links, Python compilation, and three preflight tests passed.
 
 ## Phase 4 dataset preparation · December 16, 2026
 
@@ -93,7 +105,7 @@ The M3 Max Mac passed `cargo fmt --all --check`, `cargo test --workspace --all-f
 
 ## Next work
 
-1. **Add capability-aware training and model-bound evaluation.** Freeze the measured LoRA pilot recipe, bind task inputs and adapter outputs to signed evidence, qualify a second independent training host, and preflight the 96 frozen prompts on both evaluation models. Obtain the GSM1k grant for redistribution before publishing evaluation catalogs. [Implementation order](phase-4.md#implementation-order-and-exit-checks)
+1. **Qualify and run the Phase 4 pilot.** Measure the full 512-step recipe on two independent L4 hosts and freeze its resource bounds. Record the signed evaluation protocol before training. Exercise adapter transfer and recovery with live training. Score both adapters on development rows, select the candidate, and rerun preflight against the final GGUF pair. Finish transfer and retry accounting and the 12-row single-host reference for the final report. Obtain the GSM1k redistribution grant before publishing evaluation catalogs. [Implementation order](phase-4.md#implementation-order-and-exit-checks)
 2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 3 sign-off · December 14, 2026

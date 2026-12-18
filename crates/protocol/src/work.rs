@@ -45,6 +45,12 @@ pub enum Request {
         project: PublicKey,
         generation: u64,
     },
+    /// Claim a training task after an operator-approved CUDA runner passes preflight.
+    ClaimTraining {
+        project: PublicKey,
+        generation: u64,
+        cuda: crate::training::CudaCapability,
+    },
     Submit {
         result: SignedResult,
         output: Vec<u8>,

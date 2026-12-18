@@ -64,6 +64,21 @@ Freeze one measured recipe. Pin the LoRA targets and rank, optimizer and schedul
 
 Use the existing signed output reference to bind a bounded result descriptor with the adapter reference, recipe and input digests, seed, attempt, runtime, effective step/token counts, and measured resources. Extend artifact upload and recovery to verify the referenced adapter before committing the descriptor. Check the adapter's Safetensors keys, shapes, dtypes, and byte limits against the recipe and reject non-finite weights. Check in isolation that the adapter loads against the pinned parent and passes smoke inference. The worker signature and artifact digests establish attribution and integrity. The development and test reports establish measured performance.
 
+### Stage and run the training catalog
+
+Qualify the [pilot runner](../spikes/phase4-compatibility/README.md#pilot-runner-qualification-pending) on both L4 hosts first. Prepare the pinned parent and lockfile environment locally on each host, then enroll a different worker key for each seed. Set up an operator-owned launcher at an absolute path that enters the worker's resource and loopback-only network sandbox, then uses `exec` to run the locked Python with the received arguments. Mount the verified parent read-only in that sandbox. The training process runs as an unprivileged user. The Iroh worker stays outside the sandbox to transfer packages.
+
+```sh
+umask 077
+hydra training stage "$coordinator" "$project_key_file" "$manifest" "$dataset_cache" \
+  --generation "$generation" --seed-42-worker "$worker_42" --seed-43-worker "$worker_43" > "$catalog"
+hydra init "$coordinator" "$project_key" "$catalog"
+```
+
+The dataset cache is the artifact cache from dataset preparation or reproduction. Staging packages only its 16 training shards. The catalog signs the designated worker and seed, and the task input binds the sealed dataset file, exact runner bundle, recipe, parent manifest, device requirement, and ordered shard references. Use the ordinary `hydra work` or `hydra work-remote` command with `--training-python "$launcher" --training-parent "$parent_dir"`. Hydra runs CUDA preflight before requesting a training lease. A live retry reuses its attempt ID, and a replacement after expiry consumes one of the two attempts for that seed. `hydra status` shows the recorded attempt IDs. The 4,200-second lease leaves time for the 3,600-second runner limit and transfers.
+
+The signed result references one package containing the descriptor, PEFT configuration, and Safetensors weights. The active coordinator and standby verify the component digests, configuration, tensor layout and weights. Export a committed adapter with `hydra training export "$coordinator" "$project_key" 42 "$adapter_directory"`. Retain the JSON evidence printed on stdout and use the approved runner's isolated `--validate-adapter` command to verify the exported adapter against the parent before conversion and development scoring.
+
 ## Distributed evaluation and report
 
 Sign the evaluation protocol before training. Include selection, prompt/rendering, token limits, generation and scoring rules, and coverage and reporting criteria. After development selection, sign the run manifest binding that protocol to the exact parent and candidate GGUF digests, conversion records, runner pins, and worker profiles. Use matching settings and balanced hardware assignments for both models. The Phase 2 recipe hard-codes the GGUF and a 160-token prompt limit. Add a versioned model-bound recipe with preflight on both models. Preserve any prompt incompatibilities in the report and keep the selected row set fixed.
@@ -73,6 +88,27 @@ Publish three disjoint 32-row catalogs per model, each with its own generation. 
 Reuse the Phase 3 elastic two-worker vote and third-worker tiebreak. An untruncated completion with stop reason `eos` or `word` and a valid final `FINAL:` decimal can vote. Two matching normalized decimal values from distinct enrolled workers establish consensus. Score the normalized consensus value against the canonical integer label by exact equality. Run the pinned recipe for both models on the same 12 reference rows on one approved host. Use those same rows to compare valid votes and failures by hardware profile. Report any assignment differences caused by retries or tiebreaks. [Scoring and replica rules](phase-2.md#validate-a-batch)
 
 Account for each assigned row as correct or incorrect consensus, unresolved after voting, or terminally failed before voting, including prompts rejected at preflight. Surface missing evidence as an incomplete run. Report exact-match accuracy with all 96 assigned rows as the denominator, alongside consensus coverage and resolved-only accuracy. Include paired per-row outcomes and a paired 95% bootstrap interval for the accuracy difference, resampling 96 row pairs 10,000 times with a fixed seed. Also report agreement, tiebreaks, failures, execution time, transfer bytes and retries by profile. Require at least 90 paired consensus rows and an interval above zero before reporting a measured improvement on this sample. Archive the report and evidence regardless of the outcome.
+
+### Stage, serve, and reconstruct the evaluation
+
+Use the [offline preflight](../scripts/phase4-eval/README.md) on the two final GGUFs and retain its report. The execution recipe takes the measured token IDs directly into completion with a 512-token context, a 320-token prompt limit, and a 192-token completion budget. Prepare a JSON array of enrolled profiles with `worker`, `backend`, `runner_sha256`, `runner_size`, `threads`, and `gpu_layers` fields. Use `metal`, `arm64_cpu`, or `x86_64_cpu` for the backend and include at least two profiles. The stage command records the operator's evidence of an applicable redistribution grant. Confirm the grant with the rights holder before staging GSM1k catalogs.
+
+```sh
+hydra inference evaluation stage "$project_key_file" "$manifest" "$private_cache" "$stage" \
+  --parent "$parent_gguf" --candidate "$candidate_gguf" --preflight "$preflight" \
+  --grant "$grant_record" --profiles "$profiles" --workers "$workers_csv" --generation "$first"
+hydra inference evaluation init "$stage" "$project_key" "$parent_0" parent-0
+```
+
+Stage requires all 96 prompts to pass on both models and rejects any difference in paired token counts. The six signed catalogs use the same worker order. Each signs the run reference, model digests, and task inputs for its generation. Initialize and serve `parent-0` through `parent-2`, then `candidate-0` through `candidate-2`, in generation order. The worker signs its observed model, runner, backend, execution settings, and elapsed time with each outcome. Keep the stage inventory and coordinator directories for reconstruction.
+
+```sh
+hydra inference evaluation report "$stage" "$project_key" "$manifest" "$private_cache" \
+  --coordinators "$parent_0" "$parent_1" "$parent_2" "$candidate_0" "$candidate_1" "$candidate_2" \
+  > "$report"
+```
+
+The report verifies the sealed dataset, preflight, catalogs, coordinator snapshots, and signed votes. It records paired scores and bootstrap bounds, profile timings and failures, and initial assignment differences. The current report marks transfer, retry, and single-host reference evidence as pending and withholds a measured-improvement claim. Keep this report private because it includes answer labels.
 
 ## Implementation order and exit checks
 

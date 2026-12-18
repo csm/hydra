@@ -7,6 +7,7 @@ mod inference;
 mod remote;
 #[cfg(feature = "network")]
 mod replication;
+mod training;
 mod worker;
 
 use std::fs::File;
@@ -68,12 +69,17 @@ enum Command {
         #[command(subcommand)]
         command: dataset::Command,
     },
+    /// Stage or verify a Phase 4 training run.
+    Training {
+        #[command(subcommand)]
+        command: training::Command,
+    },
     /// Initialize a coordinator using a pinned project key and signed catalog.
     Init {
         coordinator: PathBuf,
         project_key: PublicKey,
         signed_project: PathBuf,
-        /// Lease duration in seconds. Defaults to 60 for Phase 1 and 900 for inference.
+        /// Lease duration in seconds. Inference and training use their recipe defaults.
         #[arg(long)]
         lease_seconds: Option<NonZeroU32>,
     },
@@ -88,6 +94,8 @@ enum Command {
         once: bool,
         #[command(flatten)]
         executor: inference::executor::ExecutorOptions,
+        #[command(flatten)]
+        training: training::ExecutorOptions,
     },
     /// Verify the contents of one coordinator snapshot.
     VerifyRecovery {
@@ -174,6 +182,7 @@ fn main() -> Result<()> {
         }
         Command::Inference { command } => command.run()?,
         Command::Dataset { command } => command.run()?,
+        Command::Training { command } => command.run()?,
         Command::Init {
             coordinator,
             project_key,
@@ -183,6 +192,13 @@ fn main() -> Result<()> {
             let signed: SignedProject = serde_json::from_reader(File::open(signed_project)?)?;
             let lease_seconds = lease_seconds.unwrap_or_else(|| {
                 if signed
+                    .project
+                    .tasks
+                    .iter()
+                    .any(|task| task.recipe.training_assignment().is_some())
+                {
+                    training::LEASE_SECONDS
+                } else if signed
                     .project
                     .tasks
                     .iter()
@@ -202,11 +218,13 @@ fn main() -> Result<()> {
             cache,
             once,
             executor,
+            training,
         } => {
             let key = read_key(&worker_key_file)?;
             let coordinator = Coordinator::open(&coordinator, project_key)?;
             coordinator.authorize((&key).into())?;
-            let worker = worker::Worker::prepare(&cache, key, &coordinator.project()?, executor)?;
+            let worker =
+                worker::Worker::prepare(&cache, key, &coordinator.project()?, executor, training)?;
             if once {
                 if let Some(result) = worker::run_once(&coordinator, &worker)? {
                     print_json(&result)?;

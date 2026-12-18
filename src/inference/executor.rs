@@ -107,7 +107,11 @@ impl FileStamp {
 }
 
 impl ExecutorOptions {
-    pub(crate) fn prepare_local(self, cache_root: &Path) -> Result<PreparedExecutor> {
+    pub(crate) fn prepare_local(
+        self,
+        cache_root: &Path,
+        model: (ArtifactRef, Sha256),
+    ) -> Result<PreparedExecutor> {
         let executable = self
             .llama_server
             .context("inference requires --llama-server")?
@@ -139,6 +143,7 @@ impl ExecutorOptions {
             threads: self.threads,
             gpu_layers,
             cache_lock,
+            model,
         })
     }
 }
@@ -151,17 +156,18 @@ pub(crate) struct PreparedExecutor {
     threads: i32,
     gpu_layers: i32,
     cache_lock: CacheLock,
+    model: (ArtifactRef, Sha256),
 }
 
 impl PreparedExecutor {
     pub(crate) fn finish(self, cache: &Cache) -> Result<Executor> {
-        let recipe = InferenceRecipe::v1();
+        let (artifact, sha256) = self.model;
         let started = Instant::now();
-        let model = cache.artifact_path(&recipe.model);
+        let model = cache.artifact_path(&artifact);
         let metadata = fs::symlink_metadata(&model).context("verify cached inference model")?;
         let verified_model = FileStamp::of(&metadata);
         let pinned = cache
-            .open_pinned(recipe.model, recipe.model_sha256)
+            .open_pinned(artifact, sha256)
             .context("verify cached inference model")?;
         ensure!(
             FileStamp::of(&pinned.metadata()?) == verified_model,
@@ -270,23 +276,36 @@ impl Executor {
 
     pub(crate) fn execute(
         &self,
-        recipe: &InferenceRecipe,
+        recipe: &hydra_protocol::Recipe,
         input: ArtifactRef,
         shard: &ShardInput,
     ) -> Result<Outcome> {
-        recipe.validate()?;
-        shard.validate()?;
+        let dynamic;
+        let (settings, add_special) = match recipe {
+            hydra_protocol::Recipe::Gsm8k(settings) => {
+                settings.validate()?;
+                shard.validate()?;
+                (settings.as_ref(), true)
+            }
+            hydra_protocol::Recipe::ModelBoundEvalV1(bound) => {
+                bound.validate()?;
+                shard.validate_for_rows(bound.source.rows())?;
+                dynamic = bound.inference_settings();
+                (&dynamic, false)
+            }
+            _ => anyhow::bail!("task has no inference recipe"),
+        };
         self.verify_assets()?;
         verify_binary(&self.executable, self.binary_sha256)?;
         let started = Instant::now();
-        match self.run(recipe, input, shard, started) {
+        let outcome = match self.run(settings, input, shard, started, add_special) {
             Ok(outcome) => {
                 eprintln!(
                     "inference row {} finished in {:.3}s",
                     shard.row,
                     started.elapsed().as_secs_f64()
                 );
-                Ok(outcome)
+                outcome
             }
             Err(error) => {
                 eprintln!(
@@ -294,9 +313,25 @@ impl Executor {
                     shard.row,
                     started.elapsed().as_secs_f64()
                 );
-                Ok(Outcome::ExecutionFailed)
+                Outcome::ExecutionFailed
             }
+        };
+        if let hydra_protocol::Recipe::ModelBoundEvalV1(bound) = recipe {
+            return Ok(Outcome::Evaluated {
+                execution: super::EvaluationExecution {
+                    model: bound.model,
+                    run: bound.run,
+                    backend: self.backend,
+                    binary_sha256: self.binary_sha256,
+                    binary_size: self.verified_executable.size,
+                    threads: self.threads.try_into()?,
+                    gpu_layers: self.gpu_layers.try_into()?,
+                    elapsed_ms: started.elapsed().as_millis().try_into()?,
+                },
+                outcome: Box::new(outcome),
+            });
         }
+        Ok(outcome)
     }
 
     fn run(
@@ -305,6 +340,7 @@ impl Executor {
         input: ArtifactRef,
         shard: &ShardInput,
         started: Instant,
+        add_special: bool,
     ) -> Result<Outcome> {
         let deadline = started + EXECUTION_LIMIT;
         let work_deadline = deadline - CLEANUP_RESERVE;
@@ -360,7 +396,7 @@ impl Executor {
                     "tokenize",
                     json!({
                         "content": &prompt,
-                        "add_special": true,
+                        "add_special": add_special,
                         "parse_special": true,
                     }),
                 ),
@@ -376,6 +412,12 @@ impl Executor {
                 return Ok(Outcome::PromptTooLong { prompt_tokens });
             }
 
+            // Phase 4 uses the exact IDs measured by preflight, with no implicit BOS/EOS.
+            let prompt = if add_special {
+                json!(prompt)
+            } else {
+                json!(tokenization.tokens)
+            };
             child.ensure_running()?;
             let completion: Completion = read_json(
                 post(
@@ -572,7 +614,7 @@ impl Completion {
             generated_tokens: self.tokens_predicted,
             text: self.content,
         };
-        output.validate()?;
+        output.validate_with_prompt_limit(recipe.max_prompt_tokens)?;
         Ok(output)
     }
 }

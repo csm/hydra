@@ -18,6 +18,7 @@ use sha2::{Digest as _, Sha256 as Sha256Hasher};
 
 use crate::coordinator::Coordinator;
 
+pub(crate) mod evaluation;
 pub(crate) mod executor;
 
 // Twelve rows spread across the test split, outside the feasibility sample.
@@ -30,6 +31,11 @@ pub(crate) const MAX_OUTCOME_BYTES: u64 = (6 * MAX_TEXT_BYTES + 1024) as u64;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
+    /// Stage or report a Phase 4 evaluation.
+    Evaluation {
+        #[command(subcommand)]
+        command: evaluation::Command,
+    },
     /// Verify and pre-stage the pinned GGUF, then print its inference recipe.
     StageModel { cache: PathBuf, model: PathBuf },
     /// Verify a staged model against an inference recipe.
@@ -73,6 +79,7 @@ pub(crate) enum Command {
 impl Command {
     pub(crate) fn run(self) -> Result<()> {
         match self {
+            Self::Evaluation { command } => command.run(),
             Self::StageModel { cache, model } => {
                 let file = File::open(model).context("open local GGUF")?;
                 let recipe = InferenceRecipe::v1();
@@ -154,6 +161,43 @@ impl Command {
             }
         }
     }
+}
+
+fn initialize_evaluation(
+    stage: &Path,
+    project: PublicKey,
+    coordinator: &Path,
+    catalog: &str,
+) -> Result<()> {
+    ensure!(
+        matches!(
+            catalog,
+            "parent-0" | "parent-1" | "parent-2" | "candidate-0" | "candidate-1" | "candidate-2"
+        ),
+        "invalid staged catalog name"
+    );
+    let signed: SignedProject = read_json(&stage.join(format!("{catalog}.json")))?;
+    signed.verify(project)?;
+    let first = signed
+        .project
+        .tasks
+        .first()
+        .context("empty evaluation catalog")?;
+    let Recipe::ModelBoundEvalV1(recipe) = &first.recipe else {
+        anyhow::bail!("catalog has no model-bound evaluation recipe");
+    };
+    let source = Cache::open(stage.join("artifacts"))?;
+    let destination = Cache::open(coordinator.join("artifacts"))?;
+    source.transfer_to(&destination, recipe.run)?;
+    destination.import_pinned(
+        recipe.model,
+        recipe.model_sha256,
+        source.open_reader(recipe.model)?,
+    )?;
+    for task in &signed.project.tasks {
+        source.transfer_to(&destination, task.input)?;
+    }
+    Coordinator::initialize(coordinator, project, signed, LEASE_SECONDS)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
@@ -250,7 +294,10 @@ pub(crate) fn decode_shard(task: &Task, bytes: &[u8]) -> Result<ShardInput> {
     );
     let input: ShardInput =
         serde_json::from_slice(bytes).context("decode inference shard input")?;
-    input.validate()?;
+    match &task.recipe {
+        Recipe::ModelBoundEvalV1(recipe) => input.validate_for_rows(recipe.source.rows())?,
+        _ => input.validate()?,
+    }
     ensure!(
         u64::from(input.row) == task.id,
         "inference input row differs from the catalog task ID"
@@ -258,20 +305,45 @@ pub(crate) fn decode_shard(task: &Task, bytes: &[u8]) -> Result<ShardInput> {
     Ok(input)
 }
 
-pub(crate) fn decode_outcome(
-    row: u32,
-    input: ArtifactRef,
-    worker: PublicKey,
-    bytes: &[u8],
-) -> Result<Observation> {
+pub(crate) fn prompt_limit(recipe: &Recipe) -> u32 {
+    match recipe {
+        Recipe::ModelBoundEvalV1(_) => hydra_protocol::inference::EVALUATION_MAX_PROMPT_TOKENS,
+        _ => MAX_PROMPT_TOKENS,
+    }
+}
+
+pub(crate) fn decode_outcome(task: &Task, worker: PublicKey, bytes: &[u8]) -> Result<Observation> {
     ensure!(
         bytes.len() as u64 <= MAX_OUTCOME_BYTES,
         "inference output exceeds size limit"
     );
     let outcome: Outcome = serde_json::from_slice(bytes).context("decode inference outcome")?;
-    outcome.verify_input(input)?;
+    match (&task.recipe, &outcome) {
+        (Recipe::ModelBoundEvalV1(recipe), Outcome::Evaluated { execution, outcome }) => {
+            ensure!(
+                execution.model == recipe.model
+                    && execution.run == recipe.run
+                    && (1..=64).contains(&execution.threads)
+                    && execution.gpu_layers <= 256
+                    && execution.binary_size > 0
+                    && execution.elapsed_ms <= 610_000
+                    && (execution.backend == BackendProfile::Metal || execution.gpu_layers == 0),
+                "execution evidence differs from the model-bound recipe"
+            );
+            outcome.verify_input(task.input, prompt_limit(&task.recipe))?;
+            if let Outcome::Completed { output } = outcome.as_ref() {
+                ensure!(
+                    output.backend == execution.backend
+                        && output.binary_sha256 == execution.binary_sha256,
+                    "completion differs from the execution profile"
+                );
+            }
+        }
+        (Recipe::ModelBoundEvalV1(_), _) => anyhow::bail!("missing model-bound execution evidence"),
+        _ => outcome.verify_input(task.input, prompt_limit(&task.recipe))?,
+    }
     Ok(Observation {
-        row,
+        row: task.id.try_into()?,
         worker,
         outcome,
     })
@@ -286,40 +358,69 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-    pub(crate) fn value(&self) -> Option<String> {
-        self.outcome.vote().1
+    pub(crate) fn value_for(&self, limit: u32) -> Option<String> {
+        self.outcome.vote(limit).1
     }
+
+    pub(crate) fn model_bound(&self) -> Option<(&EvaluationExecution, &Outcome)> {
+        match &self.outcome {
+            Outcome::Evaluated { execution, outcome } => Some((execution, outcome)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EvaluationExecution {
+    pub model: ArtifactRef,
+    pub run: ArtifactRef,
+    pub backend: BackendProfile,
+    pub binary_sha256: Sha256,
+    pub binary_size: u64,
+    pub threads: u32,
+    pub gpu_layers: u32,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Outcome {
-    Completed { output: ShardOutput },
+    Completed {
+        output: ShardOutput,
+    },
     ExecutionFailed,
-    PromptTooLong { prompt_tokens: u32 },
+    PromptTooLong {
+        prompt_tokens: u32,
+    },
+    Evaluated {
+        execution: EvaluationExecution,
+        outcome: Box<Outcome>,
+    },
 }
 
 impl Outcome {
-    fn verify_input(&self, input: ArtifactRef) -> Result<()> {
+    fn verify_input(&self, input: ArtifactRef, limit: u32) -> Result<()> {
         match self {
             Self::Completed { output } => ensure!(
                 output.input == input,
                 "output references a different shard artifact"
             ),
-            Self::PromptTooLong { prompt_tokens } => ensure!(
-                *prompt_tokens > MAX_PROMPT_TOKENS,
-                "invalid prompt_too_long evidence"
-            ),
+            Self::PromptTooLong { prompt_tokens } => {
+                ensure!(*prompt_tokens > limit, "invalid prompt_too_long evidence")
+            }
             Self::ExecutionFailed => {}
+            Self::Evaluated { .. } => anyhow::bail!("unexpected model-bound outcome"),
         }
         Ok(())
     }
 
-    fn vote(&self) -> (VoteStatus, Option<String>) {
+    fn vote(&self, limit: u32) -> (VoteStatus, Option<String>) {
         match self {
+            Self::Evaluated { outcome, .. } => outcome.vote(limit),
             Self::ExecutionFailed => (VoteStatus::ExecutionFailed, None),
             Self::PromptTooLong { .. } => (VoteStatus::PromptTooLong, None),
-            Self::Completed { output } if output.validate().is_err() => {
+            Self::Completed { output } if output.validate_with_prompt_limit(limit).is_err() => {
                 (VoteStatus::InvalidOutput, None)
             }
             Self::Completed { output }
@@ -365,8 +466,10 @@ impl Vote {
         artifact: ArtifactRef,
         reference: &str,
     ) -> Result<Self> {
-        observation.outcome.verify_input(artifact)?;
-        let (status, answer) = observation.outcome.vote();
+        observation
+            .outcome
+            .verify_input(artifact, MAX_PROMPT_TOKENS)?;
+        let (status, answer) = observation.outcome.vote(MAX_PROMPT_TOKENS);
         let mut vote = Self {
             worker: observation.worker,
             backend: None,
@@ -378,6 +481,7 @@ impl Vote {
             answer,
         };
         match observation.outcome {
+            Outcome::Evaluated { .. } => anyhow::bail!("unexpected model-bound outcome"),
             Outcome::ExecutionFailed => {}
             Outcome::PromptTooLong { prompt_tokens } => {
                 vote.prompt_tokens = Some(prompt_tokens);

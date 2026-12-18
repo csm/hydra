@@ -69,8 +69,10 @@ def hashes(directory):
     return result
 
 
-def validate_adapter(adapter, model_config):
+def validate_adapter(adapter, model_config, require_readme=True):
     expected_files = {"README.md", "adapter_config.json", "adapter_model.safetensors"}
+    if not require_readme:
+        expected_files.remove("README.md")
     if (
         adapter.is_symlink()
         or not adapter.is_dir()
@@ -83,6 +85,8 @@ def validate_adapter(adapter, model_config):
         "adapter_model.safetensors": 64 * 1024 * 1024,
     }
     for name, limit in limits.items():
+        if name not in expected_files:
+            continue
         info = (adapter / name).lstat()
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
             raise ValueError(f"invalid adapter file: {name}")
@@ -98,6 +102,23 @@ def validate_adapter(adapter, model_config):
     for key, value in expected.items():
         if config.get(key) != value:
             raise ValueError(f"unexpected adapter config {key}: {config.get(key)!r}")
+    fixed_options = {
+        "alpha_pattern": {}, "auto_mapping": None, "corda_config": None,
+        "eva_config": None, "exclude_modules": None, "fan_in_fan_out": False,
+        "inference_mode": True, "init_lora_weights": True, "layer_replication": None,
+        "layers_pattern": None, "layers_to_transform": None, "loftq_config": {},
+        "lora_bias": False, "megatron_config": None, "megatron_core": "megatron.core",
+        "modules_to_save": None, "qalora_group_size": 16, "rank_pattern": {},
+        "revision": None, "trainable_token_indices": None, "use_dora": False,
+        "use_qalora": False, "use_rslora": False,
+    }
+    if set(config) != set(expected) | set(fixed_options) | {"target_modules", "base_model_name_or_path"}:
+        raise ValueError("unexpected adapter config fields")
+    if not isinstance(config["base_model_name_or_path"], str):
+        raise ValueError("invalid adapter base path")
+    for key, value in fixed_options.items():
+        if config[key] != value:
+            raise ValueError(f"unexpected adapter config {key}: {config[key]!r}")
     if set(config.get("target_modules", [])) != {"q_proj", "v_proj"}:
         raise ValueError("unexpected adapter targets")
     for key in (

@@ -72,6 +72,12 @@ pub(crate) enum Command {
         /// Private cache for the reproduced artifacts, including evaluation labels.
         cache: PathBuf,
     },
+    /// Export verified question-only prompts from a private evaluation cache.
+    ExportEvaluation {
+        project_key: PublicKey,
+        manifest: PathBuf,
+        private_cache: PathBuf,
+    },
 }
 
 #[derive(Deserialize)]
@@ -167,6 +173,22 @@ struct Envelope {
     signed: SignedDataset,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EvaluationRow {
+    #[serde(rename(deserialize = "source", serialize = "source_sha256"))]
+    pub(crate) source: Sha256,
+    pub(crate) split: String,
+    pub(crate) row: u64,
+    pub(crate) prompt: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct EvaluationExport {
+    pub(crate) dataset: ArtifactRef,
+    pub(crate) rows: Vec<EvaluationRow>,
+}
+
 struct Build {
     manifest: Manifest,
     shards: Vec<ShardBytes>,
@@ -250,13 +272,7 @@ impl Command {
                 manifest,
                 cache,
             } => {
-                let mut envelope: Envelope = read_json(&manifest)?;
-                envelope.manifest.evidence.sort_all_objects();
-                envelope.signed.verify(project_key)?;
-                ensure!(
-                    envelope.signed.body == reference(&serde_json::to_vec(&envelope.manifest)?),
-                    "dataset manifest body does not match its signature"
-                );
+                let (mut envelope, _) = verify_manifest(&manifest, project_key)?;
                 let build = sources.build()?;
                 ensure!(
                     build.manifest == envelope.manifest,
@@ -266,8 +282,191 @@ impl Command {
                 envelope.manifest = build.manifest;
                 print_json(&envelope)
             }
+            Self::ExportEvaluation {
+                project_key,
+                manifest,
+                private_cache,
+            } => print_json(&export_evaluation(
+                &manifest,
+                project_key,
+                &Cache::open(private_cache)?,
+            )?),
         }
     }
+}
+
+fn verify_manifest(path: &Path, project_key: PublicKey) -> Result<(Envelope, ArtifactRef)> {
+    let bytes = read_bounded(path)?;
+    let mut envelope: Envelope =
+        serde_json::from_slice(&bytes).with_context(|| format!("read {}", path.display()))?;
+    envelope.manifest.evidence.sort_all_objects();
+    envelope.signed.verify(project_key)?;
+    ensure!(
+        envelope.signed.body == reference(&serde_json::to_vec(&envelope.manifest)?),
+        "dataset manifest body does not match its signature"
+    );
+    ensure!(
+        envelope.manifest.version == VERSION && envelope.manifest.recipe == RECIPE,
+        "unsupported dataset manifest version or recipe"
+    );
+    Ok((envelope, reference(&bytes)))
+}
+
+pub(crate) fn training_shards(
+    path: &Path,
+    project_key: PublicKey,
+) -> Result<(ArtifactRef, Vec<ArtifactRef>)> {
+    let (envelope, dataset) = verify_manifest(path, project_key)?;
+    let manifest = envelope.manifest;
+    let mut selected = manifest.training;
+    selected.sort_unstable();
+    ensure!(
+        selected.len() == 512 && selected.windows(2).all(|pair| pair[0] < pair[1]),
+        "invalid training selection"
+    );
+    let mut covered = Vec::new();
+    let mut refs = Vec::new();
+    for shard in manifest
+        .shards
+        .into_iter()
+        .filter(|s| s.split == Split::Training)
+    {
+        ensure!(
+            shard.rows.len() == SHARD_ROWS,
+            "invalid training shard row count"
+        );
+        covered.extend(shard.rows);
+        refs.push(shard.output);
+    }
+    ensure!(
+        covered == selected,
+        "training shards differ from the signed selection"
+    );
+    Ok((dataset, refs))
+}
+
+pub(crate) fn export_evaluation(
+    path: &Path,
+    project_key: PublicKey,
+    cache: &Cache,
+) -> Result<EvaluationExport> {
+    let (envelope, dataset) = verify_manifest(path, project_key)?;
+    let manifest = envelope.manifest;
+    let evidence: SelectionEvidence = serde_json::from_value(manifest.evidence)?;
+    let pin = evidence
+        .sources
+        .get("gsm1k-test")
+        .context("missing evaluation source pin")?;
+    ensure!(
+        manifest.evaluation.len() == 96,
+        "invalid evaluation selection size"
+    );
+    let mut rows = BTreeMap::new();
+    for shard in manifest
+        .shards
+        .into_iter()
+        .filter(|s| s.split == Split::Evaluation)
+    {
+        ensure!(
+            shard.rows.len() == SHARD_ROWS && shard.output.size <= recipe::MAX_SHARD_BYTES,
+            "invalid evaluation shard size"
+        );
+        let mut bytes = Vec::new();
+        cache.copy_verified(shard.output, &mut bytes)?;
+        let text = std::str::from_utf8(&bytes)?
+            .strip_suffix('\n')
+            .context("evaluation shard is missing final newline")?;
+        let lines: Vec<_> = text.split('\n').collect();
+        ensure!(
+            lines.len() == shard.rows.len(),
+            "evaluation shard row count differs"
+        );
+        for (line, expected) in lines.into_iter().zip(shard.rows) {
+            let row: EvaluationRow = serde_json::from_str(line)?;
+            ensure!(
+                row.source == pin.sha256
+                    && row.split == "gsm1k-test"
+                    && row.row == expected
+                    && row.row < pin.rows,
+                "evaluation shard row differs from the signed selection"
+            );
+            ensure!(
+                rows.insert(row.row, row).is_none(),
+                "duplicate evaluation row"
+            );
+        }
+    }
+    let ordered = manifest
+        .evaluation
+        .iter()
+        .map(|id| {
+            rows.remove(id)
+                .context("missing or duplicate selected evaluation row")
+        })
+        .collect::<Result<_>>()?;
+    ensure!(rows.is_empty(), "unexpected evaluation rows");
+    Ok(EvaluationExport {
+        dataset,
+        rows: ordered,
+    })
+}
+
+pub(crate) fn evaluation_labels(
+    path: &Path,
+    project_key: PublicKey,
+    cache: &Cache,
+) -> Result<BTreeMap<u64, String>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StoredLabel {
+        source: Sha256,
+        split: String,
+        row: u64,
+        answer: String,
+    }
+
+    let (envelope, _) = verify_manifest(path, project_key)?;
+    let manifest = envelope.manifest;
+    let evidence: SelectionEvidence = serde_json::from_value(manifest.evidence)?;
+    let pin = evidence
+        .sources
+        .get("gsm1k-test")
+        .context("missing evaluation source pin")?;
+    let selected: BTreeSet<_> = manifest.evaluation.into_iter().collect();
+    ensure!(selected.len() == 96, "invalid evaluation selection");
+    ensure!(
+        manifest.evaluation_labels.size <= recipe::MAX_SHARD_BYTES,
+        "evaluation labels exceed byte limit"
+    );
+    let mut bytes = Vec::new();
+    cache.copy_verified(manifest.evaluation_labels, &mut bytes)?;
+    let text = std::str::from_utf8(&bytes)?
+        .strip_suffix('\n')
+        .context("labels are missing final newline")?;
+    let mut labels = BTreeMap::new();
+    for line in text.split('\n') {
+        let label: StoredLabel = serde_json::from_str(line)?;
+        ensure!(
+            label.source == pin.sha256
+                && label.split == "gsm1k-test"
+                && label.row < pin.rows
+                && selected.contains(&label.row)
+                && label
+                    .answer
+                    .parse::<i64>()
+                    .is_ok_and(|n| n >= 0 && n.to_string() == label.answer),
+            "invalid evaluation label"
+        );
+        ensure!(
+            labels.insert(label.row, label.answer).is_none(),
+            "duplicate evaluation label"
+        );
+    }
+    ensure!(
+        labels.len() == selected.len(),
+        "incomplete evaluation labels"
+    );
+    Ok(labels)
 }
 
 impl Sources {
@@ -500,4 +699,70 @@ fn json_line(output: &mut Vec<u8>, record: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *output, record)?;
     output.push(b'\n');
     Ok(())
+}
+
+/// Synthetic signed private dataset for report reconstruction tests only.
+#[cfg(test)]
+pub(crate) fn synthetic_evaluation_fixture(
+    path: &Path,
+    key: &hydra_protocol::SigningKey,
+    cache: &Cache,
+) -> Result<EvaluationExport> {
+    let source = Sha256([7; 32]);
+    let rows: Vec<u64> = (0..96).collect();
+    let mut labels = Vec::new();
+    let mut shards = Vec::new();
+    for chunk in rows.chunks(SHARD_ROWS) {
+        let mut output = Vec::new();
+        for &row in chunk {
+            json_line(
+                &mut output,
+                &serde_json::json!({
+                    "source": source,
+                    "split": "gsm1k-test",
+                    "row": row,
+                    "prompt": hydra_protocol::inference::render_prompt(&format!("Question {row}?")),
+                }),
+            )?;
+            json_line(
+                &mut labels,
+                &Label {
+                    source,
+                    split: "gsm1k-test",
+                    row,
+                    answer: "1",
+                },
+            )?;
+        }
+        let output_ref = cache.insert(output.as_slice())?;
+        shards.push(Shard {
+            split: Split::Evaluation,
+            rows: chunk.to_vec(),
+            input: output_ref,
+            output: output_ref,
+        });
+    }
+    let labels_ref = cache.insert(labels.as_slice())?;
+    let mut evidence = serde_json::json!({"sources":{"gsm1k-test":{"sha256":source,"rows":1205}},"reference":rows[..12]});
+    evidence.sort_all_objects();
+    let manifest = Manifest {
+        version: VERSION,
+        evidence,
+        intake_sha256: Sha256([0; 32]),
+        recipe: RECIPE,
+        tokenizer_sha256: Sha256([0; 32]),
+        rows_per_shard: SHARD_ROWS,
+        max_shard_bytes: recipe::MAX_SHARD_BYTES,
+        max_record_bytes: recipe::MAX_RECORD_BYTES,
+        max_shard_rows: recipe::MAX_ROWS,
+        training: vec![],
+        development: vec![],
+        evaluation: rows,
+        shards,
+        evaluation_labels: labels_ref,
+    };
+    let signed = SignedDataset::sign(reference(&serde_json::to_vec(&manifest)?), key);
+    let envelope = Envelope { manifest, signed };
+    std::fs::write(path, serde_json::to_vec(&envelope)?)?;
+    export_evaluation(path, key.into(), cache)
 }

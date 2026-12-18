@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use hydra_artifacts::Cache;
+use hydra_protocol::training::CudaCapability;
 use hydra_protocol::work::{Assignment, LeaseRef};
 use hydra_protocol::{ArtifactRef, Digest, PublicKey, Recipe, SignedProject, SignedResult, Task};
 use serde::{Deserialize, Serialize};
@@ -99,13 +100,15 @@ struct State {
     accepted: BTreeMap<u64, SignedResult>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     replicas: BTreeMap<u64, ReplicaSet>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    training_attempts: BTreeMap<u64, Vec<u64>>,
 }
 
 #[derive(Clone, Copy)]
 enum Submission {
     Replay,
     Legacy,
-    Inference { input: ArtifactRef, slot: usize },
+    Inference { slot: usize },
 }
 
 #[derive(Serialize)]
@@ -122,6 +125,8 @@ struct TaskStatus {
     accepted: Option<SignedResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inference: Option<ShardStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    training_attempts: Option<Vec<u64>>,
 }
 
 impl Coordinator {
@@ -140,8 +145,11 @@ impl Coordinator {
             !coordinator.state_path().try_exists()?,
             "coordinator is already initialized"
         );
+        let mut training_binding = None;
+        let mut evaluation_run = None;
         for task in &project.project.tasks {
             if task.recipe.is_inference() {
+                coordinator.verify_evaluation_run(task, &mut evaluation_run)?;
                 ensure!(
                     task.input.size <= MAX_SHARD_INPUT_BYTES,
                     "shard input exceeds size limit"
@@ -149,6 +157,8 @@ impl Coordinator {
                 let mut bytes = Vec::new();
                 coordinator.cache.copy_verified(task.input, &mut bytes)?;
                 decode_shard(task, &bytes)?;
+            } else if matches!(task.recipe, Recipe::TrainingV1 { .. }) {
+                coordinator.verify_training_input(task, &mut training_binding)?;
             } else {
                 coordinator
                     .cache
@@ -192,11 +202,20 @@ impl Coordinator {
         self
     }
 
+    #[cfg(test)]
     pub fn claim(&self, worker: PublicKey) -> Result<Option<Assignment>> {
+        self.claim_with_capability(worker, None)
+    }
+
+    pub fn claim_with_capability(
+        &self,
+        worker: PublicKey,
+        cuda: Option<CudaCapability>,
+    ) -> Result<Option<Assignment>> {
         let _lock = self.lock()?;
         let mut state = self.load()?;
-        let recover_live_lease = !state.replicas.is_empty();
-        self.claim_locked(&mut state, worker, recover_live_lease)
+        let recover_live_lease = !state.replicas.is_empty() || cuda.is_some();
+        self.claim_locked(&mut state, worker, recover_live_lease, cuda)
     }
 
     pub fn project(&self) -> Result<SignedProject> {
@@ -256,6 +275,18 @@ impl Coordinator {
         project: PublicKey,
         generation: u64,
         epoch: Option<u64>,
+    ) -> Result<Option<Assignment>> {
+        self.claim_remote_with_capability(worker, project, generation, epoch, None)
+    }
+
+    #[cfg(feature = "network")]
+    pub fn claim_remote_with_capability(
+        &self,
+        worker: PublicKey,
+        project: PublicKey,
+        generation: u64,
+        epoch: Option<u64>,
+        cuda: Option<CudaCapability>,
     ) -> Result<Option<hydra_protocol::work::Assignment>> {
         let _lock = self.lock()?;
         let mut state = self.load_for_epoch(epoch)?;
@@ -265,7 +296,7 @@ impl Coordinator {
             generation == state.project.project.generation,
             "project generation mismatch"
         );
-        self.claim_locked(&mut state, worker, true)
+        self.claim_locked(&mut state, worker, true, cuda)
     }
 
     fn claim_locked(
@@ -273,9 +304,24 @@ impl Coordinator {
         state: &mut State,
         worker: PublicKey,
         recover_live_lease: bool,
+        cuda: Option<CudaCapability>,
     ) -> Result<Option<Assignment>> {
         let now = now_ms()?;
+        let training = state.project.project.tasks.iter().find(|task| {
+            matches!(task.recipe, Recipe::TrainingV1 { worker: assigned, .. } if assigned == worker)
+        });
+        let training_ready = match (training, cuda) {
+            (Some(task), Some(cuda)) => {
+                let (binding, _) = crate::training::read_input(&self.cache, task)?;
+                crate::training::check_capability(&binding, &cuda)?;
+                true
+            }
+            _ => false,
+        };
         if recover_live_lease && let Some(assignment) = state.live_assignment(worker, now) {
+            if matches!(assignment.task.recipe, Recipe::TrainingV1 { .. }) && !training_ready {
+                return Ok(None);
+            }
             // A previous claim may have renamed state before its directory sync failed.
             self.sync_state()?;
             return Ok(Some(assignment));
@@ -283,7 +329,7 @@ impl Coordinator {
         let expires_at_ms = now
             .checked_add(u64::from(state.lease_seconds.get()) * 1000)
             .context("lease duration exceeds supported range")?;
-        let assignment = state.claim(worker, now, expires_at_ms)?;
+        let assignment = state.claim_with_training(worker, now, expires_at_ms, training_ready)?;
         if assignment.is_some() {
             self.save(state, false)?;
         }
@@ -328,13 +374,9 @@ impl Coordinator {
             .project
             .tasks
             .iter()
-            .find_map(|task| match &task.recipe {
-                Recipe::Gsm8k(recipe) => Some(recipe),
-                _ => None,
-            })
+            .find_map(|task| task.recipe.inference_model())
             .context("catalog has no inference tasks")?;
-        recipe.validate().context("invalid inference recipe")?;
-        Ok(recipe.model)
+        Ok(recipe.0)
     }
 
     #[cfg(feature = "network")]
@@ -424,10 +466,10 @@ impl Coordinator {
                 source.transfer_to(&self.cache, output)?;
                 self.commit_legacy(&mut state, result)
             }
-            Submission::Inference { input, slot } => {
+            Submission::Inference { slot } => {
                 let mut bytes = Vec::new();
                 source.copy_verified(output, &mut bytes)?;
-                self.commit_inference(&mut state, result, input, slot, &bytes)
+                self.commit_inference(&mut state, result, slot, &bytes)
             }
         }
     }
@@ -446,15 +488,15 @@ impl Coordinator {
                 self.cache.import(result.result.output, bytes)?;
                 self.commit_legacy(&mut state, result)
             }
-            Submission::Inference { input, slot } => {
-                self.commit_inference(&mut state, result, input, slot, bytes)
+            Submission::Inference { slot } => {
+                self.commit_inference(&mut state, result, slot, bytes)
             }
         }
     }
 
     fn commit_legacy(&self, state: &mut State, result: SignedResult) -> Result<()> {
         let (_, task) = state.lookup_task(result_ref(&result))?;
-        self.verify_recipe_output(task, result.result.output)?;
+        self.verify_recipe_output(task, &result)?;
         state.leases.remove(&result.result.task);
         state.accepted.insert(result.result.task, result);
         self.save(state, false)
@@ -464,13 +506,12 @@ impl Coordinator {
         &self,
         state: &mut State,
         result: SignedResult,
-        input: ArtifactRef,
         slot: usize,
         bytes: &[u8],
     ) -> Result<()> {
-        let row = u32::try_from(result.result.task)?;
-        let observation = decode_outcome(row, input, result.signer, bytes)?;
-        let answer = observation.value();
+        let (_, task) = state.lookup_task(result_ref(&result))?;
+        let observation = decode_outcome(task, result.signer, bytes)?;
+        let answer = observation.value_for(crate::inference::prompt_limit(&task.recipe));
         let id = result.result.task;
 
         self.cache.import(result.result.output, bytes)?;
@@ -510,6 +551,15 @@ impl Coordinator {
                             state.project.uses_elastic_replicas(),
                         )
                     }),
+                    training_attempts: matches!(task.recipe, Recipe::TrainingV1 { .. }).then(
+                        || {
+                            state
+                                .training_attempts
+                                .get(&task.id)
+                                .cloned()
+                                .unwrap_or_default()
+                        },
+                    ),
                 })
                 .collect(),
         })
@@ -522,10 +572,73 @@ impl Coordinator {
             !state.replicas.is_empty(),
             "project has no inference shards"
         );
-        self.observations_locked(&state)
+        Ok(self
+            .observations_locked(&state)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect())
     }
 
-    fn observations_locked(&self, state: &State) -> Result<Vec<Observation>> {
+    pub(crate) fn model_bound_results(
+        root: &Path,
+        project: PublicKey,
+        expected: &SignedProject,
+    ) -> Result<Vec<(SignedResult, Observation)>> {
+        ensure!(
+            root.join("artifacts").is_dir(),
+            "coordinator artifact cache is missing"
+        );
+        let coordinator = Self::at(root, project)?;
+        let _lock = coordinator.lock()?;
+        let state = coordinator.recovery_state()?;
+        ensure!(
+            &state.project == expected,
+            "coordinator catalog differs from inventory"
+        );
+        ensure!(
+            state
+                .project
+                .project
+                .tasks
+                .iter()
+                .all(|task| matches!(task.recipe, Recipe::ModelBoundEvalV1(_)))
+                && !state.replicas.is_empty()
+                && state
+                    .replicas
+                    .values()
+                    .all(|shard| shard.decision().is_some()),
+            "model-bound evaluation catalog is incomplete"
+        );
+        coordinator.verify_snapshot(&state)?;
+        coordinator.observations_locked(&state)
+    }
+
+    pub(crate) fn training_result(
+        root: &Path,
+        project: PublicKey,
+        id: u64,
+    ) -> Result<(Task, SignedResult)> {
+        ensure!(
+            root.join("artifacts").is_dir(),
+            "coordinator artifact cache is missing"
+        );
+        let coordinator = Self::at(root, project)?;
+        let _lock = coordinator.lock()?;
+        let mut state = coordinator.recovery_state()?;
+        coordinator.verify_snapshot(&state)?;
+        let result = state
+            .accepted
+            .remove(&id)
+            .context("task has no committed result")?;
+        let (_, task) = state.lookup_task(result_ref(&result))?;
+        ensure!(
+            task.recipe.training_assignment().is_some(),
+            "task has no training recipe"
+        );
+        Ok((task.clone(), result))
+    }
+
+    fn observations_locked(&self, state: &State) -> Result<Vec<(SignedResult, Observation)>> {
         let mut observations = Vec::new();
         for (index, task) in state.project.project.tasks.iter().enumerate() {
             let Some(replicas) = state.replicas.get(&task.id) else {
@@ -558,13 +671,13 @@ impl Coordinator {
                 );
                 let mut bytes = Vec::new();
                 self.cache.copy_verified(output, &mut bytes)?;
-                let observation =
-                    decode_outcome(task.id.try_into()?, task.input, signed.signer, &bytes)?;
+                let observation = decode_outcome(task, signed.signer, &bytes)?;
                 ensure!(
-                    observation.value() == replica.answer,
+                    observation.value_for(crate::inference::prompt_limit(&task.recipe))
+                        == replica.answer,
                     "stored replica vote disagrees with outcome"
                 );
-                observations.push(observation);
+                observations.push((signed.clone(), observation));
             }
             replicas.verify_decision()?;
         }
@@ -579,12 +692,15 @@ impl Coordinator {
         );
         let coordinator = Self::at(root, trusted_project)?;
         let _lock = coordinator.lock()?;
-        let state = if revision::exists(root)? {
-            Head::load(root, trusted_project)?.state
+        coordinator.verify_snapshot(&coordinator.recovery_state()?)
+    }
+
+    fn recovery_state(&self) -> Result<State> {
+        if revision::exists(&self.root)? {
+            Ok(Head::load(&self.root, self.trusted_project)?.state)
         } else {
-            coordinator.load_standalone()?
-        };
-        coordinator.verify_snapshot(&state)
+            self.load_standalone()
+        }
     }
 
     fn verify_snapshot(&self, state: &State) -> Result<()> {
@@ -594,9 +710,12 @@ impl Coordinator {
     fn verify_snapshot_with_inputs(&self, state: &State, verify_inputs: bool) -> Result<()> {
         state.verify_shape()?;
         let mut models = Vec::new();
+        let mut training_binding = None;
+        let mut evaluation_run = None;
         for (index, task) in state.project.project.tasks.iter().enumerate() {
-            if let Recipe::Gsm8k(recipe) = &task.recipe {
+            if let Some(model) = task.recipe.inference_model() {
                 if verify_inputs {
+                    self.verify_evaluation_run(task, &mut evaluation_run)?;
                     ensure!(
                         task.input.size <= MAX_SHARD_INPUT_BYTES,
                         "shard input exceeds size limit"
@@ -607,7 +726,6 @@ impl Coordinator {
                         .with_context(|| format!("verify input for task {}", task.id))?;
                     decode_shard(task, &bytes)
                         .with_context(|| format!("decode input for task {}", task.id))?;
-                    let model = (recipe.model, recipe.model_sha256);
                     if !models.contains(&model) {
                         self.cache
                             .open_pinned(model.0, model.1)
@@ -618,6 +736,8 @@ impl Coordinator {
                 if !state.project.uses_elastic_replicas() {
                     state.verify_replica_leases(index, task, false)?;
                 }
+            } else if verify_inputs && matches!(task.recipe, Recipe::TrainingV1 { .. }) {
+                self.verify_training_input(task, &mut training_binding)?;
             } else if verify_inputs {
                 self.cache
                     .verify(task.input)
@@ -662,7 +782,7 @@ impl Coordinator {
                 signed.result.attempt > 0 && signed.result.attempt <= state.last_attempt,
                 "invalid accepted attempt for task {task_id}"
             );
-            self.verify_recipe_output(task, signed.result.output)
+            self.verify_recipe_output(task, signed)
                 .with_context(|| format!("verify recipe output for task {task_id}"))?;
             self.cache
                 .verify(signed.result.output)
@@ -673,7 +793,41 @@ impl Coordinator {
         Ok(())
     }
 
-    fn verify_recipe_output(&self, task: &Task, output: ArtifactRef) -> Result<()> {
+    fn verify_training_input(
+        &self,
+        task: &Task,
+        previous: &mut Option<hydra_protocol::training::TrainingBinding>,
+    ) -> Result<()> {
+        let (mut binding, _) = crate::training::read_input(&self.cache, task)?;
+        binding.seed = hydra_protocol::training::SEEDS[0];
+        if let Some(previous) = previous {
+            ensure!(
+                *previous == binding,
+                "training seeds have different input bindings"
+            );
+        } else {
+            *previous = Some(binding);
+        }
+        Ok(())
+    }
+
+    fn verify_evaluation_run(&self, task: &Task, verified: &mut Option<ArtifactRef>) -> Result<()> {
+        if let Recipe::ModelBoundEvalV1(recipe) = &task.recipe
+            && *verified != Some(recipe.run)
+        {
+            self.cache
+                .verify(recipe.run)
+                .context("verify bound evaluation run")?;
+            *verified = Some(recipe.run);
+        }
+        Ok(())
+    }
+
+    fn verify_recipe_output(&self, task: &Task, signed: &SignedResult) -> Result<()> {
+        let output = signed.result.output;
+        if matches!(task.recipe, Recipe::TrainingV1 { .. }) {
+            return crate::training::verify_output(&self.cache, task, signed);
+        }
         if matches!(task.recipe, Recipe::DatasetPreprocessV1) {
             ensure!(
                 task.input.size <= crate::dataset::recipe::MAX_SHARD_BYTES,
@@ -829,6 +983,48 @@ impl hydra_network::bulk::UploadSink for OutputUpload {
 impl State {
     fn verify_shape(&self) -> Result<()> {
         validate_lease_duration(&self.project, self.lease_seconds)?;
+        let mut training_ids = std::collections::BTreeSet::new();
+        for (&id, attempts) in &self.training_attempts {
+            let task = self
+                .project
+                .project
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .context("training history references unknown task")?;
+            let (worker, _) = task
+                .recipe
+                .training_assignment()
+                .context("training history references another recipe")?;
+            ensure!(
+                (1..=crate::training::MAX_ATTEMPTS).contains(&attempts.len())
+                    && attempts.windows(2).all(|p| p[0] < p[1])
+                    && attempts.iter().all(|&attempt| {
+                        (1..=self.last_attempt).contains(&attempt) && training_ids.insert(attempt)
+                    }),
+                "invalid training attempt history"
+            );
+            let latest = *attempts.last().unwrap();
+            let lease = self.leases.get(&id);
+            let result = self.accepted.get(&id);
+            ensure!(
+                lease.is_none_or(|lease| lease.worker == worker && lease.attempt == latest)
+                    && result.is_none_or(
+                        |result| result.signer == worker && result.result.attempt == latest
+                    ),
+                "training history does not match the latest lease or result"
+            );
+        }
+        for task in &self.project.project.tasks {
+            if task.recipe.training_assignment().is_some()
+                && (self.leases.contains_key(&task.id) || self.accepted.contains_key(&task.id))
+            {
+                ensure!(
+                    self.training_attempts.contains_key(&task.id),
+                    "missing training history"
+                );
+            }
+        }
         ensure!(
             self.replicas.len()
                 == self
@@ -909,6 +1105,7 @@ impl State {
             leases: BTreeMap::new(),
             accepted: BTreeMap::new(),
             replicas,
+            training_attempts: BTreeMap::new(),
         }
     }
 
@@ -962,11 +1159,22 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
     fn claim(
         &mut self,
         worker: PublicKey,
         now: u64,
         expires_at_ms: u64,
+    ) -> Result<Option<Assignment>> {
+        self.claim_with_training(worker, now, expires_at_ms, false)
+    }
+
+    fn claim_with_training(
+        &mut self,
+        worker: PublicKey,
+        now: u64,
+        expires_at_ms: u64,
+        training_ready: bool,
     ) -> Result<Option<Assignment>> {
         self.authorize(worker)?;
         let elastic = self.project.uses_elastic_replicas();
@@ -992,6 +1200,20 @@ impl State {
                     };
                     Some((task, Some(slot)))
                 } else {
+                    if let Recipe::TrainingV1 {
+                        worker: assigned, ..
+                    } = task.recipe
+                        && (worker != assigned
+                            || !training_ready
+                            || self
+                                .training_attempts
+                                .get(&task.id)
+                                .is_some_and(|attempts| {
+                                    attempts.len() >= crate::training::MAX_ATTEMPTS
+                                }))
+                    {
+                        return None;
+                    }
                     let available = !self.accepted.contains_key(&task.id)
                         && self
                             .leases
@@ -1021,6 +1243,12 @@ impl State {
             self.replicas.get_mut(&task.id).unwrap().lease(slot, lease);
         } else {
             self.leases.insert(task.id, lease);
+            if matches!(task.recipe, Recipe::TrainingV1 { .. }) {
+                self.training_attempts
+                    .entry(task.id)
+                    .or_default()
+                    .push(lease.attempt);
+            }
         }
         Ok(Some(self.assignment(task, lease)))
     }
@@ -1095,10 +1323,7 @@ impl State {
                 "replica is not eligible for submission"
             );
             self.check_lease(index, task.id, signed.signer, result.attempt, now)?;
-            return Ok(Submission::Inference {
-                input: task.input,
-                slot,
-            });
+            return Ok(Submission::Inference { slot });
         }
 
         if let Some(accepted) = self.accepted.get(&task.id) {
@@ -1106,13 +1331,22 @@ impl State {
             return Ok(Submission::Replay);
         }
         self.check_lease(index, task.id, signed.signer, result.attempt, now)?;
-        if !matches!(task.recipe, Recipe::DatasetPreprocessV1) {
-            verify_legacy_output(task, result.output)?;
-        } else {
-            ensure!(
+        match task.recipe {
+            Recipe::TrainingV1 { worker, .. } => {
+                ensure!(
+                    signed.signer == worker,
+                    "result signer differs from training assignment"
+                );
+                ensure!(
+                    result.output.size <= crate::training::MAX_OUTPUT_BYTES,
+                    "training output exceeds size limit"
+                );
+            }
+            Recipe::DatasetPreprocessV1 => ensure!(
                 result.output.size <= crate::dataset::recipe::MAX_SHARD_BYTES,
                 "dataset output exceeds size limit"
-            );
+            ),
+            _ => verify_legacy_output(task, result.output)?,
         }
         Ok(Submission::Legacy)
     }
@@ -1128,8 +1362,11 @@ fn verify_legacy_output(task: &Task, output: ArtifactRef) -> Result<()> {
             }
         }
         Recipe::Copy => task.input,
-        Recipe::Gsm8k(_) => bail!("inference task has no replica state"),
+        Recipe::Gsm8k(_) | Recipe::ModelBoundEvalV1(_) => {
+            bail!("inference task has no replica state")
+        }
         Recipe::DatasetPreprocessV1 => bail!("dataset recipe requires verified input"),
+        Recipe::TrainingV1 { .. } => bail!("training recipe requires verified input and output"),
     };
     ensure!(output == expected, "result does not match the recipe");
     Ok(())
@@ -1145,6 +1382,18 @@ fn validate_lease_duration(project: &SignedProject, lease_seconds: NonZeroU32) -
         !inference || lease_seconds == LEASE_SECONDS,
         "inference requires a {LEASE_SECONDS}-second lease"
     );
+    if project
+        .project
+        .tasks
+        .iter()
+        .any(|task| matches!(task.recipe, Recipe::TrainingV1 { .. }))
+    {
+        ensure!(
+            lease_seconds == crate::training::LEASE_SECONDS,
+            "training requires a {}-second lease",
+            crate::training::LEASE_SECONDS
+        );
+    }
     Ok(())
 }
 
@@ -1479,7 +1728,8 @@ mod tests {
             reopened
                 .observations()?
                 .iter()
-                .map(Observation::value)
+                .map(|observation| observation
+                    .value_for(hydra_protocol::inference::MAX_PROMPT_TOKENS))
                 .collect::<Vec<_>>(),
             vec![Some("2".into()), Some("3".into()), Some("2".into())]
         );
@@ -1599,7 +1849,8 @@ mod tests {
             reopened
                 .observations()?
                 .iter()
-                .map(Observation::value)
+                .map(|observation| observation
+                    .value_for(hydra_protocol::inference::MAX_PROMPT_TOKENS))
                 .collect::<Vec<_>>(),
             vec![None, Some("2".into()), Some("2".into())]
         );
@@ -1663,11 +1914,11 @@ mod tests {
         );
         let observations = coordinator.observations()?;
         assert_eq!(observations.len(), 3);
-        assert!(
-            observations
-                .iter()
-                .all(|observation| observation.value().is_none())
-        );
+        assert!(observations.iter().all(|observation| {
+            observation
+                .value_for(hydra_protocol::inference::MAX_PROMPT_TOKENS)
+                .is_none()
+        }));
         Ok(())
     }
 
@@ -2191,3 +2442,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod training_tests;

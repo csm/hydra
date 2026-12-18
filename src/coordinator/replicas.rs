@@ -48,7 +48,6 @@ impl ReplicaSet {
         }
     }
 
-    #[cfg(test)]
     pub fn decision(&self) -> Option<&Decision> {
         self.decision.as_ref()
     }
