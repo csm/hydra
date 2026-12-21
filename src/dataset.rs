@@ -78,6 +78,13 @@ pub(crate) enum Command {
         manifest: PathBuf,
         private_cache: PathBuf,
     },
+    /// Export verified development prompts, without targets, from a cache holding the shards.
+    ExportDevelopment {
+        project_key: PublicKey,
+        manifest: PathBuf,
+        /// The dataset coordinator's artifact cache or a reproduced cache.
+        cache: PathBuf,
+    },
 }
 
 #[derive(Deserialize)]
@@ -291,6 +298,15 @@ impl Command {
                 project_key,
                 &Cache::open(private_cache)?,
             )?),
+            Self::ExportDevelopment {
+                project_key,
+                manifest,
+                cache,
+            } => print_json(&export_development(
+                &manifest,
+                project_key,
+                &Cache::open(cache)?,
+            )?),
         }
     }
 }
@@ -345,70 +361,149 @@ pub(crate) fn training_shards(
     Ok((dataset, refs))
 }
 
-pub(crate) fn export_evaluation(
+/// One prepared shard line. Development lines carry a target; evaluation lines never do.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRow {
+    source: Sha256,
+    split: String,
+    row: u64,
+    prompt: String,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+impl Split {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Evaluation => "gsm1k-test",
+            Self::Training | Self::Development => "gsm8k-train",
+        }
+    }
+}
+
+/// Read the selected rows of one held-out split in signed selection order.
+fn read_split(
     path: &Path,
     project_key: PublicKey,
     cache: &Cache,
-) -> Result<EvaluationExport> {
+    split: Split,
+) -> Result<(ArtifactRef, Vec<StoredRow>)> {
     let (envelope, dataset) = verify_manifest(path, project_key)?;
     let manifest = envelope.manifest;
     let evidence: SelectionEvidence = serde_json::from_value(manifest.evidence)?;
-    let pin = evidence
-        .sources
-        .get("gsm1k-test")
-        .context("missing evaluation source pin")?;
-    ensure!(
-        manifest.evaluation.len() == 96,
-        "invalid evaluation selection size"
-    );
+    let source = split.source();
+    let pin = evidence.sources.get(source).context("missing source pin")?;
+    let (selection, count) = match split {
+        Split::Development => (manifest.development, 64),
+        Split::Evaluation => (manifest.evaluation, 96),
+        Split::Training => anyhow::bail!("training rows are not exported"),
+    };
+    ensure!(selection.len() == count, "invalid {split:?} selection size");
     let mut rows = BTreeMap::new();
-    for shard in manifest
-        .shards
-        .into_iter()
-        .filter(|s| s.split == Split::Evaluation)
-    {
+    for shard in manifest.shards.into_iter().filter(|s| s.split == split) {
         ensure!(
             shard.rows.len() == SHARD_ROWS && shard.output.size <= recipe::MAX_SHARD_BYTES,
-            "invalid evaluation shard size"
+            "invalid {split:?} shard size"
         );
         let mut bytes = Vec::new();
         cache.copy_verified(shard.output, &mut bytes)?;
         let text = std::str::from_utf8(&bytes)?
             .strip_suffix('\n')
-            .context("evaluation shard is missing final newline")?;
+            .context("shard is missing final newline")?;
         let lines: Vec<_> = text.split('\n').collect();
         ensure!(
             lines.len() == shard.rows.len(),
-            "evaluation shard row count differs"
+            "{split:?} shard row count differs"
         );
         for (line, expected) in lines.into_iter().zip(shard.rows) {
-            let row: EvaluationRow = serde_json::from_str(line)?;
+            let row: StoredRow = serde_json::from_str(line)?;
             ensure!(
                 row.source == pin.sha256
-                    && row.split == "gsm1k-test"
+                    && row.split == source
                     && row.row == expected
-                    && row.row < pin.rows,
-                "evaluation shard row differs from the signed selection"
+                    && row.row < pin.rows
+                    && row.target.is_some() == (split == Split::Development),
+                "{split:?} shard row differs from the signed selection"
             );
             ensure!(
                 rows.insert(row.row, row).is_none(),
-                "duplicate evaluation row"
+                "duplicate {split:?} row"
             );
         }
     }
-    let ordered = manifest
-        .evaluation
+    let ordered = selection
         .iter()
         .map(|id| {
             rows.remove(id)
-                .context("missing or duplicate selected evaluation row")
+                .with_context(|| format!("missing or duplicate selected {split:?} row"))
         })
         .collect::<Result<_>>()?;
-    ensure!(rows.is_empty(), "unexpected evaluation rows");
+    ensure!(rows.is_empty(), "unexpected {split:?} rows");
+    Ok((dataset, ordered))
+}
+
+fn export_split(
+    path: &Path,
+    project_key: PublicKey,
+    cache: &Cache,
+    split: Split,
+) -> Result<EvaluationExport> {
+    let (dataset, rows) = read_split(path, project_key, cache, split)?;
     Ok(EvaluationExport {
         dataset,
-        rows: ordered,
+        rows: rows
+            .into_iter()
+            .map(|r| EvaluationRow {
+                source: r.source,
+                split: r.split,
+                row: r.row,
+                prompt: r.prompt,
+            })
+            .collect(),
     })
+}
+
+pub(crate) fn export_evaluation(
+    path: &Path,
+    project_key: PublicKey,
+    cache: &Cache,
+) -> Result<EvaluationExport> {
+    export_split(path, project_key, cache, Split::Evaluation)
+}
+
+/// Development prompts in signed selection order. Targets stay in the cache.
+pub(crate) fn export_development(
+    path: &Path,
+    project_key: PublicKey,
+    cache: &Cache,
+) -> Result<EvaluationExport> {
+    export_split(path, project_key, cache, Split::Development)
+}
+
+/// Canonical integer labels, which may be negative, parsed from development targets.
+pub(crate) fn development_labels(
+    path: &Path,
+    project_key: PublicKey,
+    cache: &Cache,
+) -> Result<BTreeMap<u64, String>> {
+    let (_, rows) = read_split(path, project_key, cache, Split::Development)?;
+    let mut labels = BTreeMap::new();
+    for row in rows {
+        let value = row
+            .target
+            .as_deref()
+            .and_then(|t| t.strip_suffix("<|im_end|>"))
+            .and_then(|t| t.rsplit('\n').next())
+            .and_then(|line| line.strip_prefix("FINAL: "))
+            .filter(|v| v.parse::<i64>().is_ok_and(|n| n.to_string() == *v))
+            .context("invalid development target")?;
+        ensure!(
+            labels.insert(row.row, value.to_owned()).is_none(),
+            "duplicate development label"
+        );
+    }
+    Ok(labels)
 }
 
 pub(crate) fn evaluation_labels(
@@ -701,7 +796,13 @@ fn json_line(output: &mut Vec<u8>, record: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-/// Synthetic signed private dataset for report reconstruction tests only.
+/// Development label of a synthetic row. Some are negative.
+#[cfg(test)]
+pub(crate) fn synthetic_development_label(row: u64) -> String {
+    (row as i64 % 5 - 2).to_string()
+}
+
+/// Synthetic signed dataset with evaluation and development rows, for report tests only.
 #[cfg(test)]
 pub(crate) fn synthetic_evaluation_fixture(
     path: &Path,
@@ -709,7 +810,12 @@ pub(crate) fn synthetic_evaluation_fixture(
     cache: &Cache,
 ) -> Result<EvaluationExport> {
     let source = Sha256([7; 32]);
+    let train = Sha256([9; 32]);
     let rows: Vec<u64> = (0..96).collect();
+    // Development selection order differs from source-row order.
+    let development: Vec<u64> = (0..64).map(|i| 7000 - 3 * i).collect();
+    let mut sorted = development.clone();
+    sorted.sort_unstable();
     let mut labels = Vec::new();
     let mut shards = Vec::new();
     for chunk in rows.chunks(SHARD_ROWS) {
@@ -742,8 +848,30 @@ pub(crate) fn synthetic_evaluation_fixture(
             output: output_ref,
         });
     }
+    for chunk in sorted.chunks(SHARD_ROWS) {
+        let mut output = Vec::new();
+        for &row in chunk {
+            json_line(
+                &mut output,
+                &serde_json::json!({
+                    "source": train,
+                    "split": "gsm8k-train",
+                    "row": row,
+                    "prompt": hydra_protocol::inference::render_prompt(&format!("Train {row}?")),
+                    "target": format!("work\nFINAL: {}<|im_end|>", synthetic_development_label(row)),
+                }),
+            )?;
+        }
+        let output_ref = cache.insert(output.as_slice())?;
+        shards.push(Shard {
+            split: Split::Development,
+            rows: chunk.to_vec(),
+            input: output_ref,
+            output: output_ref,
+        });
+    }
     let labels_ref = cache.insert(labels.as_slice())?;
-    let mut evidence = serde_json::json!({"sources":{"gsm1k-test":{"sha256":source,"rows":1205}},"reference":rows[..12]});
+    let mut evidence = serde_json::json!({"sources":{"gsm1k-test":{"sha256":source,"rows":1205},"gsm8k-train":{"sha256":train,"rows":7473}},"reference":rows[..12]});
     evidence.sort_all_objects();
     let manifest = Manifest {
         version: VERSION,
@@ -756,7 +884,7 @@ pub(crate) fn synthetic_evaluation_fixture(
         max_record_bytes: recipe::MAX_RECORD_BYTES,
         max_shard_rows: recipe::MAX_ROWS,
         training: vec![],
-        development: vec![],
+        development,
         evaluation: rows,
         shards,
         evaluation_labels: labels_ref,

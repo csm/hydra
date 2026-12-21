@@ -3,18 +3,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use hydra_protocol::{ArtifactRef, PublicKey, SignedResult};
+use hydra_protocol::{ArtifactRef, PublicKey, SignedResult, evaluation::Reporting};
 use serde::Serialize;
 
 use crate::inference::{Decision, Observation, Outcome, decide};
-
-const BOOTSTRAPS: usize = 10_000;
-const BOOTSTRAP_SEED: u64 = 42;
 
 #[derive(Serialize)]
 pub(super) struct PairedReport {
     pub version: u16,
     pub run: ArtifactRef,
+    pub protocol: ArtifactRef,
+    /// The locked development selection record.
+    pub selection: ArtifactRef,
     pub catalogs: Vec<ArtifactRef>,
     pub assigned_rows: usize,
     pub parent_correct: usize,
@@ -135,16 +135,18 @@ fn finish_row(reference: &str, evidence: Vec<Evidence>, prompt_limit: u32) -> Re
 // Each draw is a uniformly distributed index generated from a domain-separated
 // BLAKE3 stream. Rejection sampling avoids modulo bias and makes the interval
 // independent of a platform RNG implementation.
-fn bootstrap(rows: &[PairedRow]) -> Bootstrap {
+fn bootstrap(rows: &[PairedRow], reporting: &Reporting) -> Bootstrap {
     let n = rows.len();
     assert!(n > 0);
+    let samples_count = reporting.bootstrap_resamples as usize;
+    let seed = reporting.bootstrap_seed;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"hydra/phase4/paired-bootstrap/v1\0");
-    hasher.update(&BOOTSTRAP_SEED.to_be_bytes());
+    hasher.update(&seed.to_be_bytes());
     let mut stream = hasher.finalize_xof();
     let threshold = (n as u64).wrapping_neg() % n as u64;
-    let mut samples = Vec::with_capacity(BOOTSTRAPS);
-    for _ in 0..BOOTSTRAPS {
+    let mut samples = Vec::with_capacity(samples_count);
+    for _ in 0..samples_count {
         let mut difference = 0i64;
         for _ in 0..n {
             let index = loop {
@@ -161,43 +163,25 @@ fn bootstrap(rows: &[PairedRow]) -> Bootstrap {
         samples.push(difference);
     }
     samples.sort_unstable();
+    // Percentile ranks for the central interval, for example 250 draws per tail at 95%.
+    let tail = samples_count * (100 - reporting.interval_percent as usize) / 200;
     Bootstrap {
-        seed: BOOTSTRAP_SEED,
-        samples: BOOTSTRAPS,
-        lower_numerator: samples[249],
-        upper_numerator: samples[9749],
+        seed,
+        samples: samples_count,
+        lower_numerator: samples[tail - 1],
+        upper_numerator: samples[samples_count - tail - 1],
         denominator: n,
         method: "paired percentile, BLAKE3 XOF rejection sampling",
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Inventory {
-    run: ArtifactRef,
-    catalogs: Vec<InventoryEntry>,
-}
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InventoryEntry {
-    model: String,
-    generation: u64,
-    rows: Vec<u64>,
-    catalog: ArtifactRef,
-}
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Model {
-    artifact: ArtifactRef,
-    sha256: hydra_protocol::Sha256,
-}
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Binding {
-    version: u32,
+use super::{Binding, Inventory, Kind, Model, Profile};
+
+/// The run binding fields that scoring needs, for either kind of run.
+struct Common {
     dataset: ArtifactRef,
-    parent: Model,
-    candidate: Model,
+    protocol: ArtifactRef,
+    models: [Model; 2],
     preflight: ArtifactRef,
     grant: Option<ArtifactRef>,
     profiles: ArtifactRef,
@@ -205,15 +189,35 @@ struct Binding {
     workers: Vec<PublicKey>,
     rows: Vec<u64>,
 }
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Profile {
-    worker: PublicKey,
-    backend: hydra_protocol::inference::BackendProfile,
-    runner_sha256: hydra_protocol::Sha256,
-    runner_size: u64,
-    threads: u32,
-    gpu_layers: u32,
+impl From<Binding> for Common {
+    fn from(b: Binding) -> Self {
+        Self {
+            dataset: b.dataset,
+            protocol: b.protocol,
+            models: [b.parent, b.candidate],
+            preflight: b.preflight,
+            grant: b.grant,
+            profiles: b.profiles,
+            first_generation: b.first_generation,
+            workers: b.workers,
+            rows: b.rows,
+        }
+    }
+}
+impl From<super::develop::Binding> for Common {
+    fn from(b: super::develop::Binding) -> Self {
+        Self {
+            dataset: b.dataset,
+            protocol: b.protocol,
+            models: [b.seed_42, b.seed_43],
+            preflight: b.preflight,
+            grant: None,
+            profiles: b.profiles,
+            first_generation: b.first_generation,
+            workers: b.workers,
+            rows: b.rows,
+        }
+    }
 }
 
 fn artifact(cache: &hydra_artifacts::Cache, reference: ArtifactRef, limit: u64) -> Result<Vec<u8>> {
@@ -232,6 +236,7 @@ pub(super) fn run(
     manifest: PathBuf,
     private_cache: PathBuf,
     coordinators: Vec<PathBuf>,
+    development: &super::develop::DevEvidence,
 ) -> Result<()> {
     crate::print_json(&build(
         stage,
@@ -239,35 +244,120 @@ pub(super) fn run(
         manifest,
         private_cache,
         coordinators,
+        development,
     )?)
 }
 
-fn build(
-    stage: PathBuf,
+/// Run evidence that passed every binding, catalog, snapshot and signature check.
+/// Scoring starts from here, whatever the run kind.
+pub(super) struct Verified {
+    pub run: ArtifactRef,
+    pub protocol_ref: ArtifactRef,
+    pub protocol: hydra_protocol::evaluation::EvaluationProtocol,
+    pub models: [Model; 2],
+    pub rows: Vec<u32>,
+    pub labels: BTreeMap<u64, String>,
+    pub catalogs: Vec<ArtifactRef>,
+    pub first_generation: u64,
+    pub selection: Option<ArtifactRef>,
+    profiles: Vec<Profile>,
+    profile_metrics: BTreeMap<String, ProfileMetrics>,
+    by_model: [BTreeMap<u32, Vec<Evidence>>; 2],
+}
+
+impl Verified {
+    /// Decide one row of one model. Missing or incomplete evidence is an error.
+    pub fn finish(&mut self, model: usize, row: u32) -> Result<ModelRow> {
+        let reference = self
+            .labels
+            .get(&u64::from(row))
+            .context("missing label for assigned row")?;
+        finish_row(
+            reference,
+            self.by_model[model].remove(&row).unwrap_or_default(),
+            self.protocol.limits.prompt_tokens,
+        )
+    }
+
+    pub fn ensure_complete(&self) -> Result<()> {
+        ensure!(
+            self.labels.len() == self.rows.len() && self.by_model.iter().all(BTreeMap::is_empty),
+            "unexpected labels or results"
+        );
+        Ok(())
+    }
+}
+
+/// Verify the stage inventory, run binding, catalogs and the signed votes in each coordinator.
+pub(super) fn verify_run(
+    kind: Kind,
+    stage: &std::path::Path,
     project: PublicKey,
-    manifest: PathBuf,
-    private_cache: PathBuf,
-    coordinators: Vec<PathBuf>,
-) -> Result<PairedReport> {
+    manifest: &std::path::Path,
+    private_cache: &std::path::Path,
+    coordinators: &[PathBuf],
+    development: Option<&super::develop::DevEvidence>,
+) -> Result<Verified> {
     use crate::Coordinator;
-    use hydra_protocol::inference::{EVALUATION_MAX_PROMPT_TOKENS, EvaluationSource};
     use hydra_protocol::{Recipe, SignedProject};
-    ensure!(
-        coordinators.len() == 6,
-        "exactly six coordinator directories required"
-    );
+    let models_names = kind.models();
     let inventory_bytes = super::bounded(&stage.join("inventory.json"), 1024 * 1024)?;
     let inventory: Inventory = serde_json::from_slice(&inventory_bytes)?;
-    ensure!(
-        inventory.catalogs.len() == 6,
-        "inventory must contain six catalogs"
-    );
     let cache = hydra_artifacts::Cache::open(stage.join("artifacts"))?;
-    let binding: Binding = serde_json::from_slice(&artifact(&cache, inventory.run, 1024 * 1024)?)?;
+    let binding_bytes = artifact(&cache, inventory.run, 1024 * 1024)?;
+    let (binding, selection) = match kind {
+        Kind::Test => {
+            let binding: Binding = serde_json::from_slice(&binding_bytes)?;
+            ensure!(binding.version == 3, "unsupported test run binding version");
+            let selection = binding.selection;
+            (Common::from(binding), Some(selection))
+        }
+        Kind::Development => (
+            Common::from(serde_json::from_slice::<super::develop::Binding>(
+                &binding_bytes,
+            )?),
+            None,
+        ),
+    };
+    let private = hydra_artifacts::Cache::open(private_cache)?;
+    let (exported, labels) = match kind {
+        Kind::Test => (
+            crate::dataset::export_evaluation(manifest, project, &private)?,
+            crate::dataset::evaluation_labels(manifest, project, &private)?,
+        ),
+        Kind::Development => (
+            crate::dataset::export_development(manifest, project, &private)?,
+            crate::dataset::development_labels(manifest, project, &private)?,
+        ),
+    };
     ensure!(
-        binding.version == 1
-            && binding.rows.len() == 96
-            && binding.rows.iter().copied().collect::<BTreeSet<_>>().len() == 96,
+        exported.dataset == binding.dataset,
+        "labels refer to a different dataset"
+    );
+    let protocol_bytes = artifact(&cache, binding.protocol, 1024 * 1024)?;
+    let protocol = super::load_protocol(&protocol_bytes, project, exported.dataset)?;
+    let count = kind.rows(&protocol);
+    ensure!(
+        exported.rows.len() == count
+            && labels.len() == count
+            && count
+                == match kind {
+                    Kind::Test => protocol.reporting.denominator_rows,
+                    Kind::Development => protocol.selection.development_rows,
+                } as usize,
+        "assigned rows differ from the protocol denominator"
+    );
+    ensure!(
+        coordinators.len() == models_names.len() * kind.shards(&protocol),
+        "wrong number of coordinator directories"
+    );
+    ensure!(
+        inventory.catalogs.len() == coordinators.len(),
+        "inventory has the wrong number of catalogs"
+    );
+    ensure!(
+        binding.rows.len() == count
+            && binding.rows.iter().copied().collect::<BTreeSet<_>>().len() == count,
         "invalid run binding rows"
     );
     ensure!(
@@ -301,21 +391,30 @@ fn build(
             .all(|p| p.runner_size > 0 && (1..=64).contains(&p.threads) && p.gpu_layers <= 256),
         "invalid worker profile"
     );
-    let private = hydra_artifacts::Cache::open(private_cache)?;
-    let labels = crate::dataset::evaluation_labels(&manifest, project, &private)?;
-    let exported = crate::dataset::export_evaluation(&manifest, project, &private)?;
+    super::validate_preflight(&exported, &preflight, &protocol, kind)?;
+    let [first, second] = binding.models;
     ensure!(
-        exported.dataset == binding.dataset,
-        "labels refer to a different dataset"
-    );
-    super::validate_preflight(&exported, &preflight)?;
-    ensure!(
-        preflight.artifacts.parent.sha256 == binding.parent.sha256
-            && preflight.artifacts.parent.size == binding.parent.artifact.size
-            && preflight.artifacts.candidate.sha256 == binding.candidate.sha256
-            && preflight.artifacts.candidate.size == binding.candidate.artifact.size,
+        preflight.artifacts.parent.sha256 == first.sha256
+            && preflight.artifacts.parent.size == first.artifact.size
+            && preflight.artifacts.candidate.sha256 == second.sha256
+            && preflight.artifacts.candidate.size == second.artifact.size,
         "preflight model pins differ from run"
     );
+    if let Some(selection) = selection {
+        // The test comparison must follow a development selection that chose this candidate.
+        let record = artifact(&cache, selection, 1024 * 1024)?;
+        development
+            .context("test runs need the development evidence")?
+            .ensure_derives(project, manifest, &record)?;
+        super::develop::verify_locked(
+            &record,
+            &protocol,
+            binding.protocol,
+            binding.dataset,
+            second.sha256,
+            binding.first_generation,
+        )?;
+    }
     ensure!(
         profiles
             .iter()
@@ -329,26 +428,21 @@ fn build(
         exported.rows.iter().map(|r| r.row).collect::<Vec<_>>() == binding.rows,
         "run rows differ from sealed dataset"
     );
+    let prompt_limit = protocol.limits.prompt_tokens;
+    let shards = kind.shards(&protocol);
+    let models = [first, second];
     let mut by_model: [BTreeMap<u32, Vec<Evidence>>; 2] = [BTreeMap::new(), BTreeMap::new()];
     let mut catalogs = Vec::new();
     let mut profile_metrics: BTreeMap<String, ProfileMetrics> = BTreeMap::new();
-    for (i, (entry, directory)) in inventory.catalogs.iter().zip(&coordinators).enumerate() {
-        let model_index = i / 3;
-        let name = if model_index == 0 {
-            "parent"
-        } else {
-            "candidate"
-        };
-        let model = if model_index == 0 {
-            &binding.parent
-        } else {
-            &binding.candidate
-        };
+    for (i, (entry, directory)) in inventory.catalogs.iter().zip(coordinators).enumerate() {
+        let model_index = i / shards;
+        let name = models_names[model_index];
+        let model = &models[model_index];
         let expected_generation = binding
             .first_generation
             .checked_add(i as u64)
             .context("generation overflow")?;
-        let expected_rows = &binding.rows[(i % 3) * 32..(i % 3 + 1) * 32];
+        let expected_rows = &binding.rows[(i % shards) * 32..(i % shards + 1) * 32];
         ensure!(
             entry.model == name
                 && entry.generation == expected_generation
@@ -383,7 +477,7 @@ fn build(
                     recipe.run == inventory.run
                         && recipe.model == model.artifact
                         && recipe.model_sha256 == model.sha256
-                        && recipe.source == EvaluationSource::Gsm1kTest,
+                        && recipe.source == kind.source(),
                     "catalog recipe binding mismatch"
                 ),
                 _ => anyhow::bail!("unexpected catalog recipe"),
@@ -450,11 +544,7 @@ fn build(
                     elapsed_ms: 0,
                 });
             metric.observations += 1;
-            metric.valid_votes += u64::from(
-                observation
-                    .value_for(EVALUATION_MAX_PROMPT_TOKENS)
-                    .is_some(),
-            );
+            metric.valid_votes += u64::from(observation.value_for(prompt_limit).is_some());
             metric.execution_failures += u64::from(matches!(outcome, Outcome::ExecutionFailed));
             metric.elapsed_ms = metric
                 .elapsed_ms
@@ -470,23 +560,48 @@ fn build(
         }
         catalogs.push(entry.catalog);
     }
-    let mut rows = Vec::with_capacity(96);
-    for &row in &binding.rows {
-        let row: u32 = row.try_into()?;
-        let reference = labels
-            .get(&u64::from(row))
-            .context("missing label for assigned row")?
-            .clone();
-        let parent = finish_row(
-            &reference,
-            by_model[0].remove(&row).unwrap_or_default(),
-            EVALUATION_MAX_PROMPT_TOKENS,
-        )?;
-        let candidate = finish_row(
-            &reference,
-            by_model[1].remove(&row).unwrap_or_default(),
-            EVALUATION_MAX_PROMPT_TOKENS,
-        )?;
+    Ok(Verified {
+        run: inventory.run,
+        protocol_ref: binding.protocol,
+        protocol,
+        models,
+        rows: binding.rows.iter().map(|&r| r as u32).collect(),
+        labels,
+        catalogs,
+        first_generation: binding.first_generation,
+        selection,
+        profiles,
+        profile_metrics,
+        by_model,
+    })
+}
+
+pub(super) fn build(
+    stage: PathBuf,
+    project: PublicKey,
+    manifest: PathBuf,
+    private_cache: PathBuf,
+    coordinators: Vec<PathBuf>,
+    development: &super::develop::DevEvidence,
+) -> Result<PairedReport> {
+    ensure!(
+        coordinators.len() == 6,
+        "exactly six coordinator directories required"
+    );
+    let mut v = verify_run(
+        Kind::Test,
+        &stage,
+        project,
+        &manifest,
+        &private_cache,
+        &coordinators,
+        Some(development),
+    )?;
+    let mut rows = Vec::with_capacity(v.rows.len());
+    for row in v.rows.clone() {
+        let reference = v.labels[&u64::from(row)].clone();
+        let parent = v.finish(0, row)?;
+        let candidate = v.finish(1, row)?;
         let parent_workers: BTreeSet<_> = parent
             .observations
             .iter()
@@ -500,7 +615,8 @@ fn build(
             .map(|e| e.observation.worker)
             .collect();
         let profile_key = |worker: PublicKey| -> Result<String> {
-            let profile = profiles
+            let profile = v
+                .profiles
                 .iter()
                 .find(|p| p.worker == worker)
                 .context("worker profile missing")?;
@@ -512,17 +628,15 @@ fn build(
                 profile.gpu_layers,
             ))?)
         };
-        let parent_profiles = parent_workers
+        let mut parent_profiles = parent_workers
             .iter()
             .map(|w| profile_key(*w))
             .collect::<Result<Vec<_>>>()?;
-        let candidate_profiles = candidate_workers
+        let mut candidate_profiles = candidate_workers
             .iter()
             .map(|w| profile_key(*w))
             .collect::<Result<Vec<_>>>()?;
-        let mut parent_profiles = parent_profiles;
         parent_profiles.sort();
-        let mut candidate_profiles = candidate_profiles;
         candidate_profiles.sort();
         rows.push(PairedRow {
             row,
@@ -533,19 +647,18 @@ fn build(
             candidate,
         });
     }
-    ensure!(
-        labels.len() == 96 && by_model.iter().all(BTreeMap::is_empty),
-        "unexpected labels or results"
-    );
-    let interval = bootstrap(&rows);
+    v.ensure_complete()?;
+    let interval = bootstrap(&rows, &v.protocol.reporting);
     let paired_consensus = rows
         .iter()
         .filter(|row| row.parent.consensus && row.candidate.consensus)
         .count();
     let report = PairedReport {
-        version: 1,
-        run: inventory.run,
-        catalogs,
+        version: 3,
+        run: v.run,
+        protocol: v.protocol_ref,
+        selection: v.selection.context("test run has no selection")?,
+        catalogs: v.catalogs,
         assigned_rows: rows.len(),
         parent_correct: rows.iter().filter(|r| r.parent.correct).count(),
         candidate_correct: rows.iter().filter(|r| r.candidate.correct).count(),
@@ -568,10 +681,11 @@ fn build(
             .iter()
             .filter(|r| r.candidate.status == "unresolved")
             .count(),
-        profile_metrics,
+        profile_metrics: v.profile_metrics,
         unavailable_metrics: vec!["transfer_bytes", "retry_history", "single_host_reference"],
         report_complete: false,
-        statistical_improvement_criterion_met: paired_consensus >= 90
+        statistical_improvement_criterion_met: paired_consensus
+            >= v.protocol.reporting.min_paired_consensus_rows as usize
             && interval.lower_numerator > 0,
         measured_improvement: false,
         bootstrap: interval,
@@ -634,9 +748,14 @@ mod tests {
 
     #[test]
     fn paired_bootstrap_is_deterministic_and_uses_all_assigned_rows() {
+        let reporting = hydra_protocol::evaluation::EvaluationProtocol::v1(ArtifactRef {
+            digest: hydra_protocol::Digest([0; 32]),
+            size: 1,
+        })
+        .reporting;
         let rows: Vec<_> = (0..96).map(|_| empty_row(true, false)).collect();
-        let a = bootstrap(&rows);
-        let b = bootstrap(&rows);
+        let a = bootstrap(&rows, &reporting);
+        let b = bootstrap(&rows, &reporting);
         assert_eq!(
             (a.lower_numerator, a.upper_numerator, a.denominator),
             (96, 96, 96)
@@ -658,121 +777,23 @@ mod tests {
     }
     #[test]
     fn reconstructs_signed_paired_report_and_rejects_mixed_or_tampered_evidence() -> Result<()> {
-        use crate::inference::{EvaluationExecution, Outcome};
-        use hydra_protocol::{
-            Recipe, SigningKey, TaskResult,
-            inference::{BackendProfile, ShardOutput, StopReason},
-        };
-        use serde_json::json;
+        use super::super::develop::tests::Fixture;
         use std::fs;
 
-        let dir = tempfile::tempdir()?;
-        let key = SigningKey::from_bytes(&[40; 32]);
-        let project = PublicKey::from(&key);
-        let workers = [1u8, 2, 3].map(|n| SigningKey::from_bytes(&[n; 32]));
-        let worker_keys: Vec<_> = workers.iter().map(PublicKey::from).collect();
-        let private_path = dir.path().join("private");
-        let private = hydra_artifacts::Cache::open(&private_path)?;
-        let manifest = dir.path().join("dataset.json");
-        let exported = crate::dataset::synthetic_evaluation_fixture(&manifest, &key, &private)?;
-        let mut export_bytes = serde_json::to_vec_pretty(&exported)?;
-        export_bytes.push(b'\n');
-        let parent = dir.path().join("parent");
-        let candidate = dir.path().join("candidate");
-        let preflight_path = dir.path().join("preflight");
-        let profiles_path = dir.path().join("profiles");
-        fs::write(&parent, b"parent bytes")?;
-        fs::write(&candidate, b"candidate bytes")?;
-        let runner = hydra_protocol::Sha256([8; 32]);
-        let profiles: Vec<_> = worker_keys.iter().enumerate().map(|(i,worker)| json!({"worker":worker,"backend":if i==0 {"arm64_cpu"} else {"x86_64_cpu"},"runner_sha256":runner,"runner_size":20,"threads":2,"gpu_layers":0})).collect();
-        fs::write(&profiles_path, serde_json::to_vec(&profiles)?)?;
-        let pf_rows: Vec<_> = exported.rows.iter().map(|r| json!({"source_sha256":r.source,"split":r.split,"row":r.row,"parent":{"token_count":100,"rejection":null},"candidate":{"token_count":100,"rejection":null}})).collect();
-        let pf = json!({"version":1,"dataset":exported.dataset,"verified_export_sha256":{"sha256":super::super::sha(&export_bytes),"size":export_bytes.len()},"artifacts":{"runner":{"sha256":runner,"size":20},"parent":{"sha256":super::super::sha(b"parent bytes"),"size":12},"candidate":{"sha256":super::super::sha(b"candidate bytes"),"size":15}},"runner_version":"version: (build 13171, commit 88405c1)","settings":{"context_tokens":512,"prompt_tokens":320,"generation_tokens":192,"threads":2,"gpu_layers":0,"temperature":0,"top_k":1,"seed":42,"stop_word":"<|im_end|>","stream":false,"add_special":false,"parse_special":true,"parallel":1},"render":"hydra-phase2-chatml-v1","rows":pf_rows});
-        fs::write(&preflight_path, serde_json::to_vec(&pf)?)?;
-        let stage = dir.path().join("stage");
-        super::super::stage_export(
-            &exported,
-            &key,
-            stage.clone(),
-            parent,
-            candidate,
-            preflight_path,
-            None,
-            profiles_path,
-            worker_keys,
-            1,
-        )?;
-        let names = [
-            "parent-0",
-            "parent-1",
-            "parent-2",
-            "candidate-0",
-            "candidate-1",
-            "candidate-2",
-        ];
-        let mut paths = Vec::new();
-        for name in names {
-            let path = dir.path().join(format!("coord-{name}"));
-            crate::inference::initialize_evaluation(&stage, project, &path, name)?;
-            let coordinator = crate::Coordinator::open(&path, project)?;
-            let output_cache = hydra_artifacts::Cache::open(path.join("worker-cache"))?;
-            for (i, worker) in workers.iter().enumerate() {
-                while let Some(assignment) = coordinator.claim(worker.into())? {
-                    let Recipe::ModelBoundEvalV1(recipe) = &assignment.task.recipe else {
-                        panic!("unexpected recipe")
-                    };
-                    let backend = if i == 0 {
-                        BackendProfile::Arm64Cpu
-                    } else {
-                        BackendProfile::X86_64Cpu
-                    };
-                    let outcome = Outcome::Evaluated {
-                        execution: EvaluationExecution {
-                            model: recipe.model,
-                            run: recipe.run,
-                            backend,
-                            binary_sha256: runner,
-                            binary_size: 20,
-                            threads: 2,
-                            gpu_layers: 0,
-                            elapsed_ms: 10,
-                        },
-                        outcome: Box::new(Outcome::Completed {
-                            output: ShardOutput {
-                                input: assignment.task.input,
-                                backend,
-                                binary_sha256: runner,
-                                stop: StopReason::Eos,
-                                truncated: false,
-                                prompt_tokens: 100,
-                                generated_tokens: 3,
-                                text: "FINAL: 1".into(),
-                            },
-                        }),
-                    };
-                    let output = output_cache.insert(serde_json::to_vec(&outcome)?.as_slice())?;
-                    let result = SignedResult::sign(
-                        TaskResult {
-                            project,
-                            generation: assignment.generation,
-                            task: assignment.task.id,
-                            attempt: assignment.attempt,
-                            output,
-                        },
-                        worker,
-                    );
-                    coordinator.submit(result, &output_cache)?;
-                }
-            }
-            paths.push(path);
-        }
-        let report = build(
-            stage.clone(),
-            project,
-            manifest.clone(),
-            private_path.clone(),
-            paths.clone(),
-        )?;
+        let f = Fixture::new();
+        let locked = f.locked();
+        let (stage, paths) = f.test_run(&locked);
+        let run = |paths: Vec<PathBuf>| {
+            build(
+                stage.clone(),
+                f.project,
+                f.manifest.clone(),
+                f.private.clone(),
+                paths,
+                &locked.evidence,
+            )
+        };
+        let report = run(paths.clone())?;
         assert_eq!(
             (
                 report.assigned_rows,
@@ -783,24 +804,30 @@ mod tests {
             (96, 96, 96, 96)
         );
         assert!(!report.report_complete);
+        assert_eq!(
+            report.protocol,
+            super::super::ref_bytes(&fs::read(&f.protocol)?)
+        );
+        assert_eq!(
+            report.selection,
+            super::super::ref_bytes(&fs::read(&locked.record)?)
+        );
         let first = serde_json::to_vec(&report)?;
-        let second = serde_json::to_vec(&build(
-            stage.clone(),
-            project,
-            manifest.clone(),
-            private_path.clone(),
-            paths.clone(),
-        )?)?;
-        assert_eq!(first, second);
+        assert_eq!(first, serde_json::to_vec(&run(paths.clone())?)?);
         let mut mixed = paths.clone();
         mixed.swap(0, 3);
+        assert!(run(mixed).is_err());
+        // Development evidence that does not derive the stored record is refused.
+        let mut swapped = locked.evidence.clone();
+        swapped.development_coordinators.swap(0, 2);
         assert!(
             build(
                 stage.clone(),
-                project,
-                manifest.clone(),
-                private_path.clone(),
-                mixed
+                f.project,
+                f.manifest.clone(),
+                f.private.clone(),
+                paths.clone(),
+                &swapped,
             )
             .is_err()
         );
@@ -815,7 +842,7 @@ mod tests {
                 .join(binding.preflight.digest.to_string()),
             b"tampered",
         )?;
-        assert!(build(stage, project, manifest, private_path, paths).is_err());
+        assert!(run(paths).is_err());
         Ok(())
     }
 }

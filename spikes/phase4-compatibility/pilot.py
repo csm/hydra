@@ -158,7 +158,7 @@ def main():
         free, total = torch.cuda.mem_get_info(device)
         if free < RECIPE["gpu_reserved_limit_bytes"]:
             raise ValueError("insufficient free CUDA memory")
-        torch.cuda.set_per_process_memory_fraction(RECIPE["gpu_reserved_limit_bytes"] / total, device)
+        torch.cuda.set_per_process_memory_fraction(RECIPE["gpu_reserved_limit_bytes"] / total, torch.cuda.current_device())
         torch.cuda.reset_peak_memory_stats(device)
     tokenizer = AutoTokenizer.from_pretrained(str(args.parent), local_files_only=True, trust_remote_code=False)
     # Check the whole task before allocating the model or performing any updates.

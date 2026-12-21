@@ -60,7 +60,7 @@ timeout -k 30s 30m "$run/conversion/bin/python" "$spike/convert.py" \
 
 `training.json` records steps, tokens, resource use, runtime versions and SHA-256 digests. `evidence.json` records the matched F16 and Q4_K_M conversions and verifies both local chat renders and token streams against Transformers. It also checks that quantization preserved a change in the LoRA target weights. Keep both JSON files, the run logs, `CMakeCache.txt`, and a copy of the source and environment pins for reproduction. The smoke checks establish load and execution compatibility. The held-out comparison in Phase 4 will measure model performance.
 
-## Pilot runner (qualification pending)
+## Pilot runner
 
 `pilot.py` contains the provisional 512-step recipe. It uses the qualified
 smoke's fp32 LoRA rank 4, alpha 8, q/v targets, AdamW at 0.0002 with no weight
@@ -74,8 +74,10 @@ p99 473), totaling 126,089, using the pinned tokenizer.json with SHA-256
 `9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c`.
 Seeds are 42 and 43. Attempt IDs are positive 64-bit integers. Budgets are
 512 steps, 131,072 tokens, 3,600 seconds, 10 GiB CUDA reserved memory and
-64 MiB output. The qualified L4 smoke covered two short examples. Measure peak
-GPU memory and runtime for the full workload before publishing pilot catalogs.
+64 MiB output. On December 21, 2026, two EC2 L4 hosts ran the full workload
+for both seeds in 132–144 s each, with 8.96–9.07 GiB peak CUDA reserved memory
+and 10.95 GiB peak RSS. The runner SHA-256 was
+`9ebe6a6bc4e747276c4cafa6a337cbfff23552c6594253f90641cb4623dc5248`.
 CUDA runs require a
 nonroot Linux process with only the `lo` interface visible, including preflight.
 The operator's installed runner wrapper must enter the network namespace and
@@ -99,5 +101,7 @@ directory and includes training rows only. Use a fresh private output directory.
 files, counts, runtime versions and measured resources. Hydra submits the
 Safetensors weights and PEFT configuration. To independently validate and smoke-load an adapter,
 use `pilot.py --parent DIR --validate-adapter ADAPTER_DIR --device cuda` in an
-isolated approved environment. Qualify the exact pilot workload, preflight,
-and resource policy on both training hosts before publishing pilot catalogs.
+isolated approved environment. `ADAPTER_DIR` must hold only
+`adapter_config.json` and `adapter_model.safetensors`, as `hydra training
+export` writes them. The raw training output also has a `README.md` and is
+refused.

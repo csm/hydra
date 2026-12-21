@@ -1,9 +1,11 @@
 //! Offline preparation of model-bound, paired evaluation catalogs.
+mod develop;
 mod report;
 use anyhow::{Context, Result, ensure};
 use hydra_artifacts::Cache;
 use hydra_protocol::{
     ArtifactRef, Digest, Project, PublicKey, Recipe, Sha256, SignedProject, Task,
+    evaluation::{EvaluationProtocol, SignedEvaluationProtocol},
     inference::{BackendProfile, EvaluationRecipe, EvaluationSource, ShardInput, render_prompt},
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,16 @@ use std::{
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
+    /// Sign or verify the fixed evaluation protocol for a sealed dataset.
+    Protocol {
+        #[command(subcommand)]
+        command: ProtocolCommand,
+    },
+    /// Score development rows for the two seeds and lock the candidate selection.
+    Develop {
+        #[command(subcommand)]
+        command: develop::Command,
+    },
     /// Initialize one verified staged catalog for serving.
     Init {
         stage: PathBuf,
@@ -32,6 +44,8 @@ pub(crate) enum Command {
         private_cache: PathBuf,
         #[arg(long, required = true, num_args = 6)]
         coordinators: Vec<PathBuf>,
+        #[command(flatten)]
+        development: develop::DevEvidence,
     },
     /// Stage six signed catalogs without serving or activating them.
     Stage {
@@ -45,6 +59,14 @@ pub(crate) enum Command {
         candidate: PathBuf,
         #[arg(long)]
         preflight: PathBuf,
+        /// Project-signed evaluation protocol document.
+        #[arg(long)]
+        protocol: PathBuf,
+        /// Selection record printed by `develop select`. Its model must be the candidate.
+        #[arg(long)]
+        selection: PathBuf,
+        #[command(flatten)]
+        development: develop::DevEvidence,
         /// Optional grant record to retain with the run.
         #[arg(long)]
         grant: Option<PathBuf>,
@@ -56,6 +78,102 @@ pub(crate) enum Command {
         #[arg(long)]
         generation: u64,
     },
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum ProtocolCommand {
+    /// Print the project-signed v1 protocol for the sealed dataset.
+    Sign {
+        project_key_file: PathBuf,
+        manifest: PathBuf,
+        private_cache: PathBuf,
+    },
+    /// Verify a signed protocol against the project key and sealed dataset.
+    Verify {
+        project: PublicKey,
+        protocol: PathBuf,
+        manifest: PathBuf,
+        private_cache: PathBuf,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtocolDocument {
+    protocol: EvaluationProtocol,
+    signed: SignedEvaluationProtocol,
+}
+
+/// Verify the signature, canonical body, v1 values, and dataset binding.
+fn load_protocol(
+    bytes: &[u8],
+    project: PublicKey,
+    dataset: ArtifactRef,
+) -> Result<EvaluationProtocol> {
+    let document: ProtocolDocument = serde_json::from_slice(bytes)?;
+    document.signed.verify(project)?;
+    ensure!(
+        document.signed.body == ref_bytes(&serde_json::to_vec(&document.protocol)?),
+        "protocol body differs from its signature"
+    );
+    document.protocol.validate()?;
+    ensure!(
+        document.protocol.dataset == dataset,
+        "protocol is bound to a different dataset"
+    );
+    Ok(document.protocol)
+}
+
+/// Staged catalog names: three per model for the test run, two per seed for development.
+pub(super) const CATALOG_NAMES: [&str; 10] = [
+    "parent-0",
+    "parent-1",
+    "parent-2",
+    "candidate-0",
+    "candidate-1",
+    "candidate-2",
+    "seed-42-0",
+    "seed-42-1",
+    "seed-43-0",
+    "seed-43-1",
+];
+
+/// Which signed run a stage, report or selection concerns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Parent and candidate on the held-out test rows.
+    Test,
+    /// Seed 42 and seed 43 candidates on the development rows.
+    Development,
+}
+impl Kind {
+    /// Model names in catalog order. They name the signed catalogs and inventory entries.
+    fn models(self) -> [&'static str; 2] {
+        match self {
+            Self::Test => ["parent", "candidate"],
+            Self::Development => ["seed-42", "seed-43"],
+        }
+    }
+    fn source(self) -> EvaluationSource {
+        match self {
+            Self::Test => EvaluationSource::Gsm1kTest,
+            Self::Development => EvaluationSource::Gsm8kTrain,
+        }
+    }
+    /// The preflight `split` value. Test preflights omit the field.
+    fn split(self) -> Option<&'static str> {
+        (self == Self::Development).then_some("development")
+    }
+    fn rows(self, protocol: &EvaluationProtocol) -> usize {
+        match self {
+            Self::Test => protocol.selection.test_rows as usize,
+            Self::Development => protocol.selection.development_rows as usize,
+        }
+    }
+    /// Catalogs per model. Each holds 32 rows.
+    fn shards(self, protocol: &EvaluationProtocol) -> usize {
+        self.rows(protocol) / 32
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +225,9 @@ struct Row {
 #[serde(deny_unknown_fields)]
 struct Preflight {
     version: u32,
+    /// Absent for the test comparison. `development` puts seed 42 in `parent` and seed 43 in `candidate`.
+    #[serde(default)]
+    split: Option<String>,
     dataset: ArtifactRef,
     verified_export_sha256: FilePin,
     artifacts: Artifacts,
@@ -125,15 +246,21 @@ struct Profile {
     threads: u32,
     gpu_layers: u32,
 }
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Model {
     artifact: ArtifactRef,
     sha256: Sha256,
 }
-#[derive(Serialize)]
+/// The test run binding, version 3. A development binding has its own `kind` and fields.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Binding {
     version: u32,
     dataset: ArtifactRef,
+    protocol: ArtifactRef,
+    /// The locked development selection record.
+    selection: ArtifactRef,
     parent: Model,
     candidate: Model,
     preflight: ArtifactRef,
@@ -144,14 +271,16 @@ struct Binding {
     workers: Vec<PublicKey>,
     rows: Vec<u64>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InventoryEntry {
-    model: &'static str,
+    model: String,
     generation: u64,
     rows: Vec<u64>,
     catalog: ArtifactRef,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Inventory {
     run: ArtifactRef,
     catalogs: Vec<InventoryEntry>,
@@ -217,11 +346,17 @@ fn pin_model(cache: &Cache, path: &Path, expected: &FilePin) -> Result<Model> {
 fn prepare_rows(
     rows: &[crate::dataset::EvaluationRow],
     preflight_rows: &[Row],
+    protocol: &EvaluationProtocol,
+    count: usize,
 ) -> Result<Vec<ShardInput>> {
     ensure!(
-        rows.len() == 96 && preflight_rows.len() == 96,
+        count > 0
+            && count.is_multiple_of(32)
+            && rows.len() == count
+            && preflight_rows.len() == count,
         "wrong row count"
     );
+    let prompt_limit = 1..=protocol.limits.prompt_tokens;
     let mut inputs = Vec::new();
     let empty = render_prompt("");
     let (prefix, suffix) = empty
@@ -234,8 +369,8 @@ fn prepare_rows(
                 && r.row == p.row
                 && p.parent.rejection.is_none()
                 && p.candidate.rejection.is_none()
-                && (1..=320).contains(&p.parent.token_count)
-                && (1..=320).contains(&p.candidate.token_count)
+                && prompt_limit.contains(&p.parent.token_count)
+                && prompt_limit.contains(&p.candidate.token_count)
                 && p.parent.token_count == p.candidate.token_count,
             "preflight row mismatch or rejection"
         );
@@ -248,7 +383,7 @@ fn prepare_rows(
             row: u32::try_from(r.row)?,
             question: question.to_owned(),
         };
-        input.validate()?;
+        input.validate_for_rows(kind_rows(r)?)?;
         ensure!(
             render_prompt(&input.question) == r.prompt,
             "prompt roundtrip failed"
@@ -258,67 +393,97 @@ fn prepare_rows(
     Ok(inputs)
 }
 
+/// Row-number domain of an exported row's source split.
+fn kind_rows(row: &crate::dataset::EvaluationRow) -> Result<u32> {
+    match row.split.as_str() {
+        "gsm1k-test" => Ok(EvaluationSource::Gsm1kTest.rows()),
+        "gsm8k-train" => Ok(EvaluationSource::Gsm8kTrain.rows()),
+        _ => anyhow::bail!("unexpected row split"),
+    }
+}
+
 fn validate_preflight(
     exported: &crate::dataset::EvaluationExport,
     pf: &Preflight,
+    protocol: &EvaluationProtocol,
+    kind: Kind,
 ) -> Result<Vec<ShardInput>> {
     let mut export_bytes = serde_json::to_vec_pretty(&exported)?;
     export_bytes.push(b'\n');
     ensure!(
         pf.version == 1
+            && pf.split.as_deref() == kind.split()
             && pf.dataset == exported.dataset
             && pf.verified_export_sha256.size == export_bytes.len() as u64
             && pf.verified_export_sha256.sha256 == sha(&export_bytes),
-        "preflight dataset/export mismatch"
+        "preflight dataset/export/split mismatch"
     );
     let s = &pf.settings;
+    let (limits, g, r) = (&protocol.limits, &protocol.generation, &protocol.rendering);
+    let runner = format!(
+        "build {}, commit {}",
+        g.runner_release.trim_start_matches('b'),
+        g.runner_revision
+            .get(..7)
+            .context("short runner revision")?
+    );
     ensure!(
-        s.context_tokens == 512
-            && s.prompt_tokens == 320
-            && s.generation_tokens == 192
-            && s.temperature == 0
-            && s.top_k == 1
-            && s.seed == 42
-            && s.stop_word == "<|im_end|>"
-            && !s.stream
-            && !s.add_special
-            && s.parse_special
-            && s.parallel == 1
+        s.context_tokens == limits.context_tokens
+            && s.prompt_tokens == limits.prompt_tokens
+            && s.generation_tokens == limits.completion_tokens
+            && s.temperature == g.temperature
+            && s.top_k == g.top_k
+            && s.seed == g.seed
+            && s.stop_word == r.stop_word
+            && s.stream == g.stream
+            && s.add_special == r.add_special
+            && s.parse_special == r.parse_special
+            && s.parallel == g.parallel
             && (1..=64).contains(&s.threads)
             && s.gpu_layers <= 256
-            && pf.render == "hydra-phase2-chatml-v1"
-            && pf.runner_version.contains("build 13171, commit 88405c1"),
-        "unsupported preflight settings"
+            && pf.render == r.render_id
+            && pf.runner_version.contains(&runner),
+        "preflight settings differ from the signed protocol"
     );
-    prepare_rows(&exported.rows, &pf.rows)
+    prepare_rows(&exported.rows, &pf.rows, protocol, kind.rows(protocol))
 }
 
+/// Verified inputs shared by test and development staging. Nothing is written yet.
+struct Staged {
+    kind: Kind,
+    protocol: EvaluationProtocol,
+    protocol_bytes: Vec<u8>,
+    pf_bytes: Vec<u8>,
+    pf: Preflight,
+    profile_bytes: Vec<u8>,
+    grant_bytes: Option<Vec<u8>>,
+    inputs: Vec<ShardInput>,
+}
+
+/// Check the protocol, preflight, profiles and workers against the exported rows.
 #[allow(clippy::too_many_arguments)]
-fn stage_export(
+fn validate_staging(
+    kind: Kind,
     exported: &crate::dataset::EvaluationExport,
-    key: &hydra_protocol::SigningKey,
-    output_dir: PathBuf,
-    parent: PathBuf,
-    candidate: PathBuf,
-    preflight: PathBuf,
-    grant: Option<PathBuf>,
-    profiles: PathBuf,
-    workers: Vec<PublicKey>,
-    generation: u64,
-) -> Result<Inventory> {
-    let pf_bytes = bounded(&preflight, 1024 * 1024)?;
+    project: PublicKey,
+    protocol: &Path,
+    preflight: &Path,
+    grant: Option<&Path>,
+    profiles: &Path,
+    workers: &[PublicKey],
+) -> Result<Staged> {
+    let protocol_bytes = bounded(protocol, 1024 * 1024)?;
+    let protocol = load_protocol(&protocol_bytes, project, exported.dataset)?;
+    let pf_bytes = bounded(preflight, 1024 * 1024)?;
     let pf: Preflight = serde_json::from_slice(&pf_bytes)?;
-    let inputs = validate_preflight(exported, &pf)?;
+    let inputs = validate_preflight(exported, &pf, &protocol, kind)?;
     let s = &pf.settings;
     ensure!(
         pf.artifacts.parent.sha256 != pf.artifacts.candidate.sha256,
-        "parent and candidate models must differ"
+        "the two models must differ"
     );
-    let grant_bytes = grant
-        .as_deref()
-        .map(|path| bounded(path, 1024 * 1024))
-        .transpose()?;
-    let profile_bytes = bounded(&profiles, 1024 * 1024)?;
+    let grant_bytes = grant.map(|path| bounded(path, 1024 * 1024)).transpose()?;
+    let profile_bytes = bounded(profiles, 1024 * 1024)?;
     let declared: Vec<Profile> = serde_json::from_slice(&profile_bytes)?;
     ensure!(
         declared.len() == workers.len()
@@ -345,46 +510,78 @@ fn stage_export(
         declared.iter().any(|p| p.backend != declared[0].backend),
         "need two hardware profiles"
     );
+    Ok(Staged {
+        kind,
+        protocol,
+        protocol_bytes,
+        pf_bytes,
+        pf,
+        profile_bytes,
+        grant_bytes,
+        inputs,
+    })
+}
+
+/// Cache references to the verified inputs that a run binding retains.
+struct StagedRefs {
+    protocol: ArtifactRef,
+    preflight: ArtifactRef,
+    grant: Option<ArtifactRef>,
+    profiles: ArtifactRef,
+}
+
+/// Where and how to write one staged run.
+struct StageTarget<'a> {
+    key: &'a hydra_protocol::SigningKey,
+    output_dir: PathBuf,
+    /// GGUF paths in the preflight's `parent` and `candidate` slot order.
+    models: [PathBuf; 2],
+    workers: &'a [PublicKey],
+    generation: u64,
+}
+
+/// Pin both models, write the run binding from `bind`, and sign the catalogs and inventory.
+fn stage_run(
+    staged: &Staged,
+    target: StageTarget,
+    bind: impl FnOnce(&Cache, &StagedRefs, [Model; 2]) -> Result<Vec<u8>>,
+) -> Result<Inventory> {
+    let StageTarget {
+        key,
+        output_dir,
+        models,
+        workers,
+        generation,
+    } = target;
     fs::create_dir(&output_dir)?;
     let cache = Cache::open(output_dir.join("artifacts"))?;
-    let parent = pin_model(&cache, &parent, &pf.artifacts.parent)?;
-    let candidate = pin_model(&cache, &candidate, &pf.artifacts.candidate)?;
-    let pf_ref = cache.insert(pf_bytes.as_slice())?;
-    let grant_ref = grant_bytes
-        .as_deref()
-        .map(|bytes| cache.insert(bytes))
-        .transpose()?;
-    let profiles_ref = cache.insert(profile_bytes.as_slice())?;
-    let binding = Binding {
-        version: 1,
-        dataset: exported.dataset,
-        parent,
-        candidate,
-        preflight: pf_ref,
-        grant: grant_ref,
-        profiles: profiles_ref,
-        first_generation: generation,
-        workers: workers.clone(),
-        rows: inputs.iter().map(|r| u64::from(r.row)).collect(),
+    let models = [
+        pin_model(&cache, &models[0], &staged.pf.artifacts.parent)?,
+        pin_model(&cache, &models[1], &staged.pf.artifacts.candidate)?,
+    ];
+    let refs = StagedRefs {
+        protocol: cache.insert(staged.protocol_bytes.as_slice())?,
+        preflight: cache.insert(staged.pf_bytes.as_slice())?,
+        grant: staged
+            .grant_bytes
+            .as_deref()
+            .map(|bytes| cache.insert(bytes))
+            .transpose()?,
+        profiles: cache.insert(staged.profile_bytes.as_slice())?,
     };
-    let binding_bytes = serde_json::to_vec(&binding)?;
+    let binding_bytes = bind(&cache, &refs, models)?;
     let run = cache.insert(binding_bytes.as_slice())?;
     write_new(&output_dir.join("run.json"), &binding_bytes)?;
     let mut entries = Vec::new();
-    for (model_index, (name, model)) in [
-        ("parent", &binding.parent),
-        ("candidate", &binding.candidate),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (shard, rows) in inputs.chunks_exact(32).enumerate() {
-            let generation = generation + (model_index * 3 + shard) as u64;
+    let per_model = staged.inputs.len() / 32;
+    for (model_index, (name, model)) in staged.kind.models().into_iter().zip(&models).enumerate() {
+        for (shard, rows) in staged.inputs.chunks_exact(32).enumerate() {
+            let generation = generation + (model_index * per_model + shard) as u64;
             let recipe = Recipe::ModelBoundEvalV1(Box::new(EvaluationRecipe {
                 model: model.artifact,
                 model_sha256: model.sha256,
                 run,
-                source: EvaluationSource::Gsm1kTest,
+                source: staged.kind.source(),
             }));
             let mut tasks = Vec::new();
             for row in rows {
@@ -399,7 +596,7 @@ fn stage_export(
             let catalog = SignedProject::sign_elastic(
                 Project {
                     generation,
-                    workers: workers.clone(),
+                    workers: workers.to_vec(),
                     tasks,
                 },
                 key,
@@ -410,7 +607,7 @@ fn stage_export(
             ensure!(reference == ref_bytes(&bytes), "catalog reference mismatch");
             write_new(&output_dir.join(format!("{name}-{shard}.json")), &bytes)?;
             entries.push(InventoryEntry {
-                model: name,
+                model: name.into(),
                 generation,
                 rows: rows.iter().map(|r| u64::from(r.row)).collect(),
                 catalog: reference,
@@ -428,68 +625,332 @@ fn stage_export(
     Ok(inventory)
 }
 
+fn ensure_workers(workers: &[PublicKey], generation: u64, catalogs: u64) -> Result<()> {
+    ensure!(
+        workers.len() >= 3
+            && workers.iter().copied().collect::<BTreeSet<_>>().len() == workers.len(),
+        "need at least three distinct workers"
+    );
+    ensure!(
+        generation > 0 && generation.checked_add(catalogs - 1).is_some(),
+        "invalid generation range"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_export(
+    exported: &crate::dataset::EvaluationExport,
+    key: &hydra_protocol::SigningKey,
+    manifest: &Path,
+    development: &develop::DevEvidence,
+    output_dir: PathBuf,
+    parent: PathBuf,
+    candidate: PathBuf,
+    preflight: PathBuf,
+    protocol: PathBuf,
+    selection: PathBuf,
+    grant: Option<PathBuf>,
+    profiles: PathBuf,
+    workers: Vec<PublicKey>,
+    generation: u64,
+) -> Result<Inventory> {
+    let staged = validate_staging(
+        Kind::Test,
+        exported,
+        key.into(),
+        &protocol,
+        &preflight,
+        grant.as_deref(),
+        &profiles,
+        &workers,
+    )?;
+    // The test comparison starts only from a development selection that chose this candidate.
+    let selection_bytes = bounded(&selection, 1024 * 1024)?;
+    develop::verify_locked(
+        &selection_bytes,
+        &staged.protocol,
+        ref_bytes(&staged.protocol_bytes),
+        exported.dataset,
+        staged.pf.artifacts.candidate.sha256,
+        generation,
+    )?;
+    // The record must equal the one derived from the development evidence, not merely be
+    // internally consistent.
+    development.ensure_derives(key.into(), manifest, &selection_bytes)?;
+    stage_run(
+        &staged,
+        StageTarget {
+            key,
+            output_dir,
+            models: [parent, candidate],
+            workers: &workers,
+            generation,
+        },
+        |cache, refs, [parent, candidate]| {
+            Ok(serde_json::to_vec(&Binding {
+                version: 3,
+                dataset: exported.dataset,
+                protocol: refs.protocol,
+                selection: cache.insert(selection_bytes.as_slice())?,
+                parent,
+                candidate,
+                preflight: refs.preflight,
+                grant: refs.grant,
+                profiles: refs.profiles,
+                first_generation: generation,
+                workers: workers.clone(),
+                rows: staged.inputs.iter().map(|r| u64::from(r.row)).collect(),
+            })?)
+        },
+    )
+}
+
 impl Command {
     pub(crate) fn run(self) -> Result<()> {
-        let Self::Stage {
-            project_key_file,
-            manifest,
-            private_cache,
-            output_dir,
-            parent,
-            candidate,
-            preflight,
-            grant,
-            profiles,
-            workers,
-            generation,
-        } = self
-        else {
-            if let Self::Init {
+        match self {
+            Self::Init {
                 stage,
                 project,
                 coordinator,
                 catalog,
-            } = self
-            {
-                return super::initialize_evaluation(&stage, project, &coordinator, &catalog);
-            }
-            if let Self::Report {
+            } => super::initialize_evaluation(&stage, project, &coordinator, &catalog),
+            Self::Report {
                 stage,
                 project,
                 manifest,
                 private_cache,
                 coordinators,
-            } = self
-            {
-                return report::run(stage, project, manifest, private_cache, coordinators);
+                development,
+            } => report::run(
+                stage,
+                project,
+                manifest,
+                private_cache,
+                coordinators,
+                &development,
+            ),
+            Self::Protocol { command } => command.run(),
+            Self::Develop { command } => command.run(),
+            Self::Stage {
+                project_key_file,
+                manifest,
+                private_cache,
+                output_dir,
+                parent,
+                candidate,
+                preflight,
+                protocol,
+                selection,
+                development,
+                grant,
+                profiles,
+                workers,
+                generation,
+            } => {
+                ensure_workers(&workers, generation, 6)?;
+                let key = crate::read_key(&project_key_file)?;
+                let exported = crate::dataset::export_evaluation(
+                    &manifest,
+                    (&key).into(),
+                    &Cache::open(private_cache)?,
+                )?;
+                crate::print_json(&stage_export(
+                    &exported,
+                    &key,
+                    &manifest,
+                    &development,
+                    output_dir,
+                    parent,
+                    candidate,
+                    preflight,
+                    protocol,
+                    selection,
+                    grant,
+                    profiles,
+                    workers,
+                    generation,
+                )?)
             }
-            unreachable!();
-        };
-        ensure!(
-            workers.len() >= 3
-                && workers.iter().copied().collect::<BTreeSet<_>>().len() == workers.len(),
-            "need at least three distinct workers"
-        );
-        ensure!(
-            generation > 0 && generation.checked_add(5).is_some(),
-            "invalid generation range"
-        );
-        let key = crate::read_key(&project_key_file)?;
-        let exported = crate::dataset::export_evaluation(
-            &manifest,
-            (&key).into(),
-            &Cache::open(private_cache)?,
-        )?;
-        crate::print_json(&stage_export(
-            &exported, &key, output_dir, parent, candidate, preflight, grant, profiles, workers,
-            generation,
-        )?)
+        }
+    }
+}
+
+/// Canonical signed document: compact JSON of the protocol and its envelope.
+fn sign_protocol(
+    exported: &crate::dataset::EvaluationExport,
+    key: &hydra_protocol::SigningKey,
+) -> Result<Vec<u8>> {
+    let protocol = EvaluationProtocol::v1(exported.dataset);
+    let signed = SignedEvaluationProtocol::sign(ref_bytes(&serde_json::to_vec(&protocol)?), key);
+    let mut bytes = serde_json::to_vec(&ProtocolDocument { protocol, signed })?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+impl ProtocolCommand {
+    fn run(self) -> Result<()> {
+        match self {
+            Self::Sign {
+                project_key_file,
+                manifest,
+                private_cache,
+            } => {
+                let key = crate::read_key(&project_key_file)?;
+                let exported = crate::dataset::export_evaluation(
+                    &manifest,
+                    (&key).into(),
+                    &Cache::open(private_cache)?,
+                )?;
+                std::io::stdout().write_all(&sign_protocol(&exported, &key)?)?;
+                Ok(())
+            }
+            Self::Verify {
+                project,
+                protocol,
+                manifest,
+                private_cache,
+            } => {
+                let bytes = bounded(&protocol, 1024 * 1024)?;
+                let exported = crate::dataset::export_evaluation(
+                    &manifest,
+                    project,
+                    &Cache::open(private_cache)?,
+                )?;
+                load_protocol(&bytes, project, exported.dataset)?;
+                #[derive(Serialize)]
+                struct Summary {
+                    protocol: ArtifactRef,
+                    dataset: ArtifactRef,
+                    version: u16,
+                }
+                crate::print_json(&Summary {
+                    protocol: ref_bytes(&bytes),
+                    dataset: exported.dataset,
+                    version: 1,
+                })
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn write_protocol(
+        dir: &Path,
+        name: &str,
+        dataset: ArtifactRef,
+        key: &hydra_protocol::SigningKey,
+    ) -> PathBuf {
+        let path = dir.join(name);
+        let protocol = EvaluationProtocol::v1(dataset);
+        let signed =
+            SignedEvaluationProtocol::sign(ref_bytes(&serde_json::to_vec(&protocol).unwrap()), key);
+        let document = ProtocolDocument { protocol, signed };
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        path
+    }
+
+    /// A preflight report for `export` with equal token counts for both model slots.
+    pub(super) fn preflight_json(
+        exported: &crate::dataset::EvaluationExport,
+        runner: Sha256,
+        slots: [&[u8]; 2],
+        split: Option<&str>,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let mut encoded = serde_json::to_vec_pretty(exported).unwrap();
+        encoded.push(b'\n');
+        let rows: Vec<_> = exported.rows.iter().map(|r| json!({"source_sha256":r.source,"split":r.split,"row":r.row,"parent":{"token_count":100,"rejection":null},"candidate":{"token_count":100,"rejection":null}})).collect();
+        let mut pf = json!({"version":1,"dataset":exported.dataset,"verified_export_sha256":{"sha256":sha(&encoded),"size":encoded.len()},"artifacts":{"runner":{"sha256":runner,"size":20},"parent":{"sha256":sha(slots[0]),"size":slots[0].len()},"candidate":{"sha256":sha(slots[1]),"size":slots[1].len()}},"runner_version":"version: (build 13171, commit 88405c1)","settings":{"context_tokens":512,"prompt_tokens":320,"generation_tokens":192,"threads":2,"gpu_layers":0,"temperature":0,"top_k":1,"seed":42,"stop_word":"<|im_end|>","stream":false,"add_special":false,"parse_special":true,"parallel":1},"render":"hydra-phase2-chatml-v1","rows":rows});
+        if let Some(split) = split {
+            pf["split"] = json!(split);
+        }
+        pf
+    }
+
+    pub(super) fn profiles_json(workers: &[PublicKey], runner: Sha256) -> serde_json::Value {
+        use serde_json::json;
+        workers.iter().enumerate().map(|(i,worker)| json!({"worker":worker,"backend":if i==0 {"arm64_cpu"} else {"x86_64_cpu"},"runner_sha256":runner,"runner_size":20,"threads":2,"gpu_layers":0})).collect()
+    }
+
+    /// Initialize and fully serve each named catalog with three workers. `answer` gives the
+    /// completion text for a catalog, row and worker index. Returns the coordinator directories.
+    pub(super) fn serve(
+        stage: &Path,
+        dir: &Path,
+        key: &hydra_protocol::SigningKey,
+        workers: &[hydra_protocol::SigningKey],
+        names: &[&str],
+        runner: Sha256,
+        answer: &dyn Fn(&str, u32, usize) -> String,
+    ) -> Result<Vec<PathBuf>> {
+        use crate::inference::{EvaluationExecution, Outcome};
+        use hydra_protocol::{
+            SignedResult, TaskResult,
+            inference::{BackendProfile, ShardOutput, StopReason},
+        };
+        let project = PublicKey::from(key);
+        let mut paths = Vec::new();
+        for name in names {
+            let path = dir.join(format!("coord-{name}"));
+            crate::inference::initialize_evaluation(stage, project, &path, name)?;
+            let coordinator = crate::Coordinator::open(&path, project)?;
+            let output_cache = Cache::open(path.join("worker-cache"))?;
+            for (i, worker) in workers.iter().enumerate() {
+                while let Some(assignment) = coordinator.claim(worker.into())? {
+                    let Recipe::ModelBoundEvalV1(recipe) = &assignment.task.recipe else {
+                        panic!("unexpected recipe")
+                    };
+                    let backend = if i == 0 {
+                        BackendProfile::Arm64Cpu
+                    } else {
+                        BackendProfile::X86_64Cpu
+                    };
+                    let outcome = Outcome::Evaluated {
+                        execution: EvaluationExecution {
+                            model: recipe.model,
+                            run: recipe.run,
+                            backend,
+                            binary_sha256: runner,
+                            binary_size: 20,
+                            threads: 2,
+                            gpu_layers: 0,
+                            elapsed_ms: 10,
+                        },
+                        outcome: Box::new(Outcome::Completed {
+                            output: ShardOutput {
+                                input: assignment.task.input,
+                                backend,
+                                binary_sha256: runner,
+                                stop: StopReason::Eos,
+                                truncated: false,
+                                prompt_tokens: 100,
+                                generated_tokens: 3,
+                                text: answer(name, assignment.task.id as u32, i),
+                            },
+                        }),
+                    };
+                    let output = output_cache.insert(serde_json::to_vec(&outcome)?.as_slice())?;
+                    let result = SignedResult::sign(
+                        TaskResult {
+                            project,
+                            generation: assignment.generation,
+                            task: assignment.task.id,
+                            attempt: assignment.attempt,
+                            output,
+                        },
+                        worker,
+                    );
+                    coordinator.submit(result, &output_cache)?;
+                }
+            }
+            paths.push(path);
+        }
+        Ok(paths)
+    }
 
     #[test]
     fn preserves_frozen_rows_and_rejects_incompatible_or_changed_prompts() {
@@ -517,66 +978,40 @@ mod tests {
                 },
             })
             .collect();
-        let inputs = prepare_rows(&rows, &preflight).unwrap();
+        let protocol = EvaluationProtocol::v1(ref_bytes(b"synthetic dataset"));
+        let inputs = prepare_rows(&rows, &preflight, &protocol, 96).unwrap();
         assert_eq!(inputs.len(), 96);
         assert_eq!(inputs[95].question, "Question 95?");
         preflight[5].parent.rejection = Some("prompt_exceeds_limit".into());
-        assert!(prepare_rows(&rows, &preflight).is_err());
+        assert!(prepare_rows(&rows, &preflight, &protocol, 96).is_err());
         preflight[5].parent.rejection = None;
         preflight[5].row = 7;
-        assert!(prepare_rows(&rows, &preflight).is_err());
+        assert!(prepare_rows(&rows, &preflight, &protocol, 96).is_err());
     }
     #[test]
     fn stages_six_signed_catalogs_from_synthetic_export_and_rejects_bad_preflight() {
         use serde_json::json;
-        let dir = tempfile::tempdir().unwrap();
-        let key = hydra_protocol::SigningKey::from_bytes(&[40; 32]);
-        let workers: Vec<PublicKey> = (1..=3)
-            .map(|n| (&hydra_protocol::SigningKey::from_bytes(&[n; 32])).into())
-            .collect();
-        let source = Sha256([7; 32]);
-        let exported = crate::dataset::EvaluationExport {
-            dataset: ref_bytes(b"synthetic dataset"),
-            rows: (0..96)
-                .map(|row| crate::dataset::EvaluationRow {
-                    source,
-                    split: "gsm1k-test".into(),
-                    row,
-                    prompt: render_prompt(&format!("Question {row}?")),
-                })
-                .collect(),
-        };
-        let mut encoded = serde_json::to_vec_pretty(&exported).unwrap();
-        encoded.push(b'\n');
-        let parent = dir.path().join("parent");
-        let candidate = dir.path().join("candidate");
-        fs::write(&parent, b"parent bytes").unwrap();
-        fs::write(&candidate, b"candidate bytes").unwrap();
-        let profiles = dir.path().join("profiles");
-        let runner = Sha256([8; 32]);
-        let profiles_json: Vec<_> = workers.iter().enumerate().map(|(i,worker)| json!({"worker":worker,"backend":if i==0 {"arm64_cpu"} else {"x86_64_cpu"},"runner_sha256":runner,"runner_size":20,"threads":2,"gpu_layers":0})).collect();
-        fs::write(&profiles, serde_json::to_vec(&profiles_json).unwrap()).unwrap();
-        let rows: Vec<_> = exported.rows.iter().map(|r| json!({"source_sha256":r.source,"split":r.split,"row":r.row,"parent":{"token_count":100,"rejection":null},"candidate":{"token_count":100,"rejection":null}})).collect();
-        let mut pf = json!({"version":1,"dataset":exported.dataset,"verified_export_sha256":{"sha256":sha(&encoded),"size":encoded.len()},"artifacts":{"runner":{"sha256":runner,"size":20},"parent":{"sha256":sha(b"parent bytes"),"size":12},"candidate":{"sha256":sha(b"candidate bytes"),"size":15}},"runner_version":"version: (build 13171, commit 88405c1)","settings":{"context_tokens":512,"prompt_tokens":320,"generation_tokens":192,"threads":2,"gpu_layers":0,"temperature":0,"top_k":1,"seed":42,"stop_word":"<|im_end|>","stream":false,"add_special":false,"parse_special":true,"parallel":1},"render":"hydra-phase2-chatml-v1","rows":rows});
-        let preflight = dir.path().join("preflight");
-        fs::write(&preflight, serde_json::to_vec(&pf).unwrap()).unwrap();
-        let output = dir.path().join("staged");
-        stage_export(
-            &exported,
-            &key,
-            output.clone(),
-            parent.clone(),
-            candidate.clone(),
-            preflight.clone(),
-            None,
-            profiles.clone(),
-            workers.clone(),
-            1,
-        )
-        .unwrap();
+        let f = develop::tests::Fixture::new();
+        let locked = f.locked();
+        let (record, evidence) = (&locked.record, &locked.evidence);
+        let exported = &f.test_export;
+        let inventory = f
+            .stage_test("staged", b"seed 42 bytes", 5, record, evidence)
+            .unwrap();
+        let output = f.path("staged");
+        assert_eq!(inventory.catalogs.len(), 6);
         let binding: serde_json::Value =
             serde_json::from_slice(&fs::read(output.join("run.json")).unwrap()).unwrap();
         assert!(binding.get("grant").is_none());
+        assert_eq!(binding["version"], 3);
+        assert_eq!(
+            serde_json::to_value(ref_bytes(&fs::read(record).unwrap())).unwrap(),
+            binding["selection"]
+        );
+        assert_eq!(
+            serde_json::to_value(ref_bytes(&fs::read(&f.protocol).unwrap())).unwrap(),
+            binding["protocol"]
+        );
         for (offset, name) in [
             "parent-0",
             "parent-1",
@@ -591,26 +1026,70 @@ mod tests {
             let catalog: SignedProject =
                 serde_json::from_slice(&fs::read(output.join(format!("{name}.json"))).unwrap())
                     .unwrap();
-            catalog.verify((&key).into()).unwrap();
-            assert_eq!(catalog.project.generation, offset as u64 + 1);
+            catalog.verify(f.project).unwrap();
+            assert_eq!(catalog.project.generation, offset as u64 + 5);
             assert_eq!(catalog.project.tasks.len(), 32);
         }
-        pf["rows"][0]["candidate"]["token_count"] = json!(101);
-        fs::write(&preflight, serde_json::to_vec(&pf).unwrap()).unwrap();
-        assert!(
+        // Stage with a changed preflight or protocol.
+        let stage = |name: &str, preflight: &Path, protocol: &Path| {
             stage_export(
-                &exported,
-                &key,
-                dir.path().join("bad"),
-                parent,
-                candidate,
-                preflight,
+                exported,
+                &f.key,
+                &f.manifest,
+                evidence,
+                f.path(name),
+                f.write("parent", b"parent bytes"),
+                f.write("candidate", b"seed 42 bytes"),
+                preflight.to_owned(),
+                protocol.to_owned(),
+                record.clone(),
                 None,
-                profiles,
-                workers,
-                1
+                f.profiles.clone(),
+                f.worker_keys.clone(),
+                5,
             )
-            .is_err()
-        );
+        };
+        let preflight = f.test_preflight("good-preflight", b"seed 42 bytes");
+        let mut pf: serde_json::Value =
+            serde_json::from_slice(&fs::read(&preflight).unwrap()).unwrap();
+        let bad_pf = f.path("bad-preflight");
+        pf["rows"][0]["candidate"]["token_count"] = json!(101);
+        fs::write(&bad_pf, serde_json::to_vec(&pf).unwrap()).unwrap();
+        assert!(stage("bad", &bad_pf, &f.protocol).is_err());
+        // Preflight settings must equal the signed protocol.
+        pf["rows"][0]["candidate"]["token_count"] = json!(100);
+        pf["settings"]["generation_tokens"] = json!(191);
+        fs::write(&bad_pf, serde_json::to_vec(&pf).unwrap()).unwrap();
+        let err = stage("bad-settings", &bad_pf, &f.protocol).err().unwrap();
+        assert!(err.to_string().contains("signed protocol"), "{err}");
+        // A protocol signed by another key is rejected.
+        let other = hydra_protocol::SigningKey::from_bytes(&[41; 32]);
+        let foreign = write_protocol(f.dir.path(), "foreign", exported.dataset, &other);
+        assert!(stage("bad-signer", &preflight, &foreign).is_err());
+        // A protocol for another dataset is rejected.
+        let elsewhere = write_protocol(f.dir.path(), "elsewhere", ref_bytes(b"other"), &f.key);
+        let err = stage("bad-dataset", &preflight, &elsewhere).err().unwrap();
+        assert!(err.to_string().contains("different dataset"), "{err}");
+        // A changed body fails even with the original signature.
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&f.protocol).unwrap()).unwrap();
+        document["protocol"]["reporting"]["bootstrap_resamples"] = json!(1);
+        let tampered = f.path("tampered");
+        fs::write(&tampered, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(stage("bad-body", &preflight, &tampered).is_err());
+    }
+    #[test]
+    fn protocol_signing_is_deterministic_and_verifies() {
+        let key = hydra_protocol::SigningKey::from_bytes(&[40; 32]);
+        let exported = crate::dataset::EvaluationExport {
+            dataset: ref_bytes(b"synthetic dataset"),
+            rows: vec![],
+        };
+        let first = sign_protocol(&exported, &key).unwrap();
+        assert_eq!(first, sign_protocol(&exported, &key).unwrap());
+        let project = PublicKey::from(&key);
+        let protocol = load_protocol(&first, project, exported.dataset).unwrap();
+        assert_eq!(protocol, EvaluationProtocol::v1(exported.dataset));
+        assert!(load_protocol(&first, project, ref_bytes(b"x")).is_err());
     }
 }

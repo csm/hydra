@@ -13,6 +13,7 @@
 
 pub mod authority;
 pub mod dataset;
+pub mod evaluation;
 pub mod inference;
 pub mod training;
 pub mod work;
@@ -33,6 +34,8 @@ pub enum ProtocolError {
     InvalidCatalog(&'static str),
     #[error("invalid training: {0}")]
     InvalidTraining(&'static str),
+    #[error("invalid evaluation protocol: {0}")]
+    InvalidEvaluation(&'static str),
     #[error("invalid authority: {0}")]
     InvalidAuthority(&'static str),
     #[error("project signer does not match trusted project key")]

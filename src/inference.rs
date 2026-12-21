@@ -34,7 +34,7 @@ pub(crate) enum Command {
     /// Stage or report a Phase 4 evaluation.
     Evaluation {
         #[command(subcommand)]
-        command: evaluation::Command,
+        command: Box<evaluation::Command>,
     },
     /// Verify and pre-stage the pinned GGUF, then print its inference recipe.
     StageModel { cache: PathBuf, model: PathBuf },
@@ -170,10 +170,7 @@ fn initialize_evaluation(
     catalog: &str,
 ) -> Result<()> {
     ensure!(
-        matches!(
-            catalog,
-            "parent-0" | "parent-1" | "parent-2" | "candidate-0" | "candidate-1" | "candidate-2"
-        ),
+        evaluation::CATALOG_NAMES.contains(&catalog),
         "invalid staged catalog name"
     );
     let signed: SignedProject = read_json(&stage.join(format!("{catalog}.json")))?;

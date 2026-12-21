@@ -15,6 +15,10 @@ import urllib.error
 import urllib.request
 
 SOURCE = 'bf7b848f2badbdcb138d6fbc1f246a1902337ce4c00cc079e4f35baf8ed10764'
+TRAIN_SOURCE = '17f347dc51477c50d4efb83959dbb7c56297aba886e5544ee2aaed3024813465'
+# Export source hash, source split, source row count, and exported row count.
+SPLITS = {'evaluation': (SOURCE, 'gsm1k-test', 1205, 96),
+          'development': (TRAIN_SOURCE, 'gsm8k-train', 7473, 64)}
 PREFIX = ('<|im_start|>system\nSolve the math problem. Show the key calculations briefly. '
           'On a new line, write FINAL: followed by only the number, with no units or punctuation.\n'
           'Example response:\n3 + 2 = 5\nFINAL: 5<|im_end|>\n<|im_start|>user\n')
@@ -67,7 +71,8 @@ def runner_version(server):
     return version
 
 
-def read_export(path):
+def read_export(path, split='evaluation'):
+    source, split_name, source_rows, count = SPLITS[split]
     with Path(path).open('rb') as f:
         raw = f.read(2 * 1024 * 1024 + 1)
     require(len(raw) <= 2 * 1024 * 1024, 'export too large')
@@ -79,14 +84,14 @@ def read_export(path):
             and isinstance(dataset['digest'], str) and len(dataset['digest']) == 64
             and all(c in '0123456789abcdef' for c in dataset['digest']), 'invalid dataset reference')
     rows = data['rows']
-    require(isinstance(rows, list) and len(rows) == 96, 'export must contain 96 rows')
+    require(isinstance(rows, list) and len(rows) == count, f'export must contain {count} rows')
     seen = set()
     for row in rows:
         require(isinstance(row, dict) and set(row) == {'source_sha256', 'split', 'row', 'prompt'},
                 'unexpected row fields')
         n, prompt = row['row'], row['prompt']
-        require(row['source_sha256'] == SOURCE and row['split'] == 'gsm1k-test'
-                and type(n) is int and 0 <= n < 1205 and n not in seen, 'invalid row identity')
+        require(row['source_sha256'] == source and row['split'] == split_name
+                and type(n) is int and 0 <= n < source_rows and n not in seen, 'invalid row identity')
         require(isinstance(prompt, str) and len(prompt.encode()) <= 65536
                 and prompt.startswith(PREFIX) and prompt.endswith(SUFFIX), 'invalid fixed render')
         question = prompt[len(PREFIX):-len(SUFFIX)]
@@ -163,12 +168,31 @@ def tokenize_model(server, model, rows, settings):
                 proc.wait()
 
 
+def model_paths(a):
+    """Return the GGUFs for the report's fixed `parent` and `candidate` slots.
+
+    A development report puts the seed 42 model in `parent` and the seed 43 model in `candidate`.
+    """
+    if a.split == 'development':
+        require(a.seed_42 and a.seed_43 and not a.parent and not a.candidate,
+                'development needs --seed-42 and --seed-43 only')
+        return a.seed_42, a.seed_43
+    require(a.parent and a.candidate and not a.seed_42 and not a.seed_43,
+            'evaluation needs --parent and --candidate only')
+    return a.parent, a.candidate
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--export', required=True, type=Path)
     p.add_argument('--server', required=True, type=Path)
-    p.add_argument('--parent', required=True, type=Path)
-    p.add_argument('--candidate', required=True, type=Path)
+    p.add_argument('--split', choices=sorted(SPLITS), default='evaluation',
+                   help='evaluation: 96 GSM1k rows, --parent and --candidate; '
+                        'development: 64 GSM8K train rows, --seed-42 and --seed-43')
+    p.add_argument('--parent', type=Path)
+    p.add_argument('--candidate', type=Path)
+    p.add_argument('--seed-42', type=Path, help='development: GGUF of the seed 42 candidate')
+    p.add_argument('--seed-43', type=Path, help='development: GGUF of the seed 43 candidate')
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--context-tokens', type=int, default=512)
     p.add_argument('--prompt-tokens', type=int, default=320)
@@ -180,20 +204,22 @@ def main():
             and 1 <= a.generation_tokens <= a.context_tokens
             and a.prompt_tokens + a.generation_tokens <= a.context_tokens and 1 <= a.threads <= 64
             and 0 <= a.gpu_layers <= 256, 'settings outside bounds')
-    data, export_ref = read_export(a.export)
+    first, second = model_paths(a)
+    data, export_ref = read_export(a.export, a.split)
     settings = {'context_tokens': a.context_tokens, 'prompt_tokens': a.prompt_tokens,
                 'generation_tokens': a.generation_tokens, 'threads': a.threads,
                 'gpu_layers': a.gpu_layers, 'temperature': 0, 'top_k': 1, 'seed': 42,
                 'stop_word': '<|im_end|>', 'stream': False,
                 'add_special': False, 'parse_special': True, 'parallel': 1}
-    refs = {k: file_ref(v) for k, v in [('runner', a.server), ('parent', a.parent), ('candidate', a.candidate)]}
+    refs = {k: file_ref(v) for k, v in [('runner', a.server), ('parent', first), ('candidate', second)]}
     require(all(x['size'] > 0 for x in refs.values()), 'empty binary or model')
     version = runner_version(a.server)
     counts = {k: tokenize_model(a.server, path, data['rows'], settings)
-              for k, path in [('parent', a.parent), ('candidate', a.candidate)]}
-    require(refs == {k: file_ref(v) for k, v in [('runner', a.server), ('parent', a.parent), ('candidate', a.candidate)]},
+              for k, path in [('parent', first), ('candidate', second)]}
+    require(refs == {k: file_ref(v) for k, v in [('runner', a.server), ('parent', first), ('candidate', second)]},
             'runner or model changed during preflight')
-    report = {'version': 1, 'dataset': data['dataset'], 'verified_export_sha256': export_ref,
+    report = {'version': 1} | ({'split': 'development'} if a.split == 'development' else {}) | {
+              'dataset': data['dataset'], 'verified_export_sha256': export_ref,
               'artifacts': refs, 'runner_version': version, 'settings': settings, 'render': 'hydra-phase2-chatml-v1', 'rows': []}
     for i, row in enumerate(data['rows']):
         report['rows'].append({k: row[k] for k in ('source_sha256', 'split', 'row')} |

@@ -1,6 +1,35 @@
 # Hydra handoff
 
-Updated December 17, 2026.
+Updated December 21, 2026.
+
+## Phase 4 L4 pilot runner qualification · December 21, 2026
+
+The full 512-step `pilot.py` workload passed on two separate EC2 `g6.2xlarge` instances in `us-west-2b` (`i-021185b55936ef686`, then `i-0e340861380685acb`; the 8-vCPU G quota allows one at a time). Each host ran AMD EPYC 7R13 with an NVIDIA L4 (compute capability 8.9) and driver `620.70.10`. Each used Ubuntu 24.04 kernel `7.0.0-1021-aws` from AMI `ami-05120fb74a62b9654` (Deep Learning Base OSS Nvidia Driver GPU AMI 20261215). The software was CPython 3.12.16, PyTorch `2.7.1+cu128` with CUDA 12.8, Transformers 4.53.3, and PEFT 0.16.0. Inputs were the 16 sealed training shards, with BLAKE3 digests checked against `target/phase4-dataset-final.5xvCSlRE/manifest.json`. Preflight, training, and validation ran as an unprivileged user in a network namespace with only loopback. Each step had a timeout, `nproc` and `nofile` limits, and the runner's own allocator cap, file-size limit, and alarm.
+
+| Host | Seed | Runner wall | Peak CUDA reserved | Peak RSS | Adapter weights SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| A | 42 | 140.7 s | 8.961 GiB | 10.95 GiB | `0f1554bb10e8179c85fd8c17347142390b727d33d59af5d8bf8a87f0b7b11620` |
+| A | 43 | 144.1 s | 9.074 GiB | 10.95 GiB | `d03721afd660a9bafeafce9884a23e9f29d99f42c78c0db0684a7f786c781ea3` |
+| B | 42 | 131.7 s | 8.961 GiB | 10.95 GiB | `e267f2061da82d966b15b38133d6c7ecb51fc6092af520c8f2492f18196e2730` |
+| B | 43 | 136.1 s | 9.074 GiB | 10.95 GiB | `75eeeceb8de8e5010b6c3829a242a8a60d5ee2835734f2043a5a949da7276364` |
+
+- **Counts.** Every run trained 512 steps over 126,089 tokens and wrote 96 adapter tensors. `nvidia-smi` peaked at 9,534 MiB used. The verifier checked task bytes, task SHA-256, adapter file digests, and counts.
+- **Validation.** Host B validated its own exported adapters and host A's with `--validate-adapter`. All four loaded against the pinned parent and gave smoke top token 34, the same as training.
+- **Cross-host numerics.** The same seed did not give byte-identical weights on the two hosts. Every tensor differed. Seed 42 had maximum absolute difference 2.68e-6, RMSE 7.37e-8 and relative L2 5.62e-6. Seed 43 had 2.79e-5, 7.62e-8 and 5.85e-6. The earlier two-step smoke was byte-identical across L4 hosts. The pilot rerun check must compare numerically, not by digest.
+- **Runner fix.** The first host-A attempt failed before training. `pilot.py` passed an unindexed `cuda` device to `torch.cuda.set_per_process_memory_fraction`, which PyTorch 2.7.1 rejects. The runner now passes the current device index. This changes the embedded runner digest to `9ebe6a6b…`. No training catalog had been published. The workspace tests passed again: 117 all-feature and 35 no-default-feature.
+- **Validation input.** `--validate-adapter` accepts only the exported two-file form. Raw training output also contains PEFT's `README.md` and is refused. The first host-A run hit this, so host B validated both hosts' adapters.
+- **Proposed bounds.** These are not yet frozen in `pilot-recipe.json`. Keep 512 steps, 131,072 tokens, and the 10 GiB CUDA cap, which leaves 0.93 GiB above the measured peak. Keep 64 MiB output. Set the operator memory limit to at least 14 GiB RSS. The 3,600 s wall limit is 25 times the measured runtime. Shortening it would change the recipe digest, so it needs an owner decision.
+- **Teardown.** The run script's wait loop gave up while instances were still `shutting-down`, and the first attempt for host B hit `VcpuLimitExceeded` for that reason. Teardown was finished by hand. AWS confirmed all three instances terminated and their root volumes and SSH security groups deleted. A final query found no remaining instances, volumes, or groups from these runs. Evidence is under `target/phase4-l4-qual-a.OHwON1` (failed attempt), `target/phase4-l4-qual-a2.xIovqh`, and `target/phase4-l4-qual-b2.SWkHph`.
+
+## Phase 4 evaluation protocol and development selection · December 20, 2026
+
+Hydra can sign the fixed v1 evaluation protocol before training and score both seeds on the 64 development rows. The protocol binds the sealed dataset. It records the selection rule, rendering, token limits, generation settings, scoring rules, and reporting criteria. `stage` checks every preflight setting against the protocol. The report takes its bootstrap and claim criteria from the protocol. [Development selection runbook](phase-4.md#score-development-rows-and-select-the-candidate)
+
+- **Development selection.** `hydra dataset export-development` exports the 64 development prompts without targets. `preflight.py --split development` checks both seed GGUFs. `develop stage` signs four 32-row catalogs. `develop select` verifies the signed votes and prints a canonical selection record. The record scores all 64 rows per seed. Ties go to the lower seed. Missing evidence produces no record.
+- **Locked test comparison.** The test `stage` and `report` require the development stage, its four coordinators, and its dataset cache. Each re-runs selection and requires the stored record byte for byte. The candidate must be the selected GGUF. Test generations must follow the development generations. The test run binding is version 3, and the report schema is version 3.
+- **Limits.** The selection record is unsigned. A holder of the project key who also rewrites the development evidence can still produce a consistent set. Nothing yet binds each seed GGUF to its committed adapter and conversion record. Transfer bytes, retry history, and the 12-row single-host reference remain pending in the report.
+
+The M3 Max Mac (macOS 26.5.2 arm64) ran Hydra 0.1.0 from `8396d3c` plus this work with Rust 1.97.1. `cargo test --workspace --all-features --locked --offline` passed 117 tests. `cargo test -p hydra --no-default-features --locked --offline` passed 35. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings`, `git diff --check`, Python compilation, and five preflight tests passed. The synthetic development fixture makes the `hydra` unit suite take about four minutes in a debug build. No network or GPU trial ran.
 
 ## Phase 4 training and model-bound evaluation · December 17, 2026
 
@@ -107,8 +136,9 @@ The M3 Max Mac passed `cargo fmt --all --check`, `cargo test --workspace --all-f
 
 ## Next work
 
-1. **Qualify and run the Phase 4 pilot.** Measure the full 512-step recipe on two independent L4 hosts and freeze its resource bounds. Record the signed evaluation protocol before training. Exercise adapter transfer and recovery with live training. Score both adapters on development rows, select the candidate, and rerun preflight against the final GGUF pair. Finish transfer and retry accounting and the 12-row single-host reference for the final report. [Implementation order](phase-4.md#implementation-order-and-exit-checks)
-2. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
+1. **Run the Phase 4 pilot.** Decide whether to keep the 3,600 s wall budget, then freeze the recipe and the operator limits above. Sign the evaluation protocol with `hydra inference evaluation protocol sign` and record its digest before training. Exercise adapter transfer and recovery with live training. Convert both adapters, run development selection, and rerun preflight against the final GGUF pair. [Implementation order](phase-4.md#implementation-order-and-exit-checks)
+2. **Close the remaining report evidence.** Bind each seed GGUF to its committed adapter and conversion record in the development stage. Add transfer and retry accounting and the 12-row single-host reference to the report.
+3. Before any binary, container, or crates.io release, generate per-binary license texts and notices. [Distribution and notices](distribution.md)
 
 ## Phase 3 sign-off · December 14, 2026
 

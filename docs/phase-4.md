@@ -66,7 +66,7 @@ Use the existing signed output reference to bind a bounded result descriptor wit
 
 ### Stage and run the training catalog
 
-Qualify the [pilot runner](../spikes/phase4-compatibility/README.md#pilot-runner-qualification-pending) on both L4 hosts first. Prepare the pinned parent and lockfile environment locally on each host, then enroll a different worker key for each seed. Set up an operator-owned launcher at an absolute path that enters the worker's resource and loopback-only network sandbox, then uses `exec` to run the locked Python with the received arguments. Mount the verified parent read-only in that sandbox. The training process runs as an unprivileged user. The Iroh worker stays outside the sandbox to transfer packages.
+Qualify the [pilot runner](../spikes/phase4-compatibility/README.md#pilot-runner) on both L4 hosts first. Both hosts passed on December 21, 2026. Prepare the pinned parent and lockfile environment locally on each host, then enroll a different worker key for each seed. Set up an operator-owned launcher at an absolute path that enters the worker's resource and loopback-only network sandbox, then uses `exec` to run the locked Python with the received arguments. Mount the verified parent read-only in that sandbox. The training process runs as an unprivileged user. The Iroh worker stays outside the sandbox to transfer packages.
 
 ```sh
 umask 077
@@ -78,6 +78,32 @@ hydra init "$coordinator" "$project_key" "$catalog"
 The dataset cache is the artifact cache from dataset preparation or reproduction. Staging packages only its 16 training shards. The catalog signs the designated worker and seed, and the task input binds the sealed dataset file, exact runner bundle, recipe, parent manifest, device requirement, and ordered shard references. Use the ordinary `hydra work` or `hydra work-remote` command with `--training-python "$launcher" --training-parent "$parent_dir"`. Hydra runs CUDA preflight before requesting a training lease. A live retry reuses its attempt ID, and a replacement after expiry consumes one of the two attempts for that seed. `hydra status` shows the recorded attempt IDs. The 4,200-second lease leaves time for the 3,600-second runner limit and transfers.
 
 The signed result references one package containing the descriptor, PEFT configuration, and Safetensors weights. The active coordinator and standby verify the component digests, configuration, tensor layout and weights. Export a committed adapter with `hydra training export "$coordinator" "$project_key" 42 "$adapter_directory"`. Retain the JSON evidence printed on stdout and use the approved runner's isolated `--validate-adapter` command to verify the exported adapter against the parent before conversion and development scoring.
+
+### Score development rows and select the candidate
+
+Convert and quantize both merged candidates to Q4_K_M. Sign the [evaluation protocol](#stage-serve-and-reconstruct-the-evaluation) first. Set `$dataset_cache` to the dataset coordinator's artifact cache or a reproduced cache. Seal writes only the evaluation shards to the private cache. Export the 64 development prompts from `$dataset_cache`. The export has the same shape as the evaluation export and no targets. Run the [offline preflight](../scripts/phase4-eval/README.md) with `--split development`. It puts the seed 42 model in the report's `parent` slot and the seed 43 model in its `candidate` slot, and it writes `"split": "development"`.
+
+```sh
+hydra dataset export-development "$project_key" "$manifest" "$dataset_cache" > "$dev_export"
+python3 scripts/phase4-eval/preflight.py --split development --export "$dev_export" \
+  --server "$llama_server" --seed-42 "$seed_42_gguf" --seed-43 "$seed_43_gguf" \
+  --output "$dev_preflight" --context-tokens 512 --prompt-tokens 320 --generation-tokens 192
+```
+
+Stage four catalogs: `seed-42-0`, `seed-42-1`, `seed-43-0`, and `seed-43-1`. Each holds 32 rows and uses generations `$dev_first` through `$dev_first + 3`. Staging checks the protocol, the preflight and the profiles exactly as the test stage does. It writes `run.json` with `"kind": "development"`. No test report or selection can read that binding, and no development command can read a test binding. Initialize and serve the catalogs in order. Finish pending result replay before you advance the generation.
+
+```sh
+hydra inference evaluation develop stage "$project_key_file" "$manifest" "$dataset_cache" "$dev_stage" \
+  --protocol "$protocol" --seed-42 "$seed_42_gguf" --seed-43 "$seed_43_gguf" \
+  --preflight "$dev_preflight" --profiles "$profiles" --workers "$workers_csv" --generation "$dev_first"
+hydra inference evaluation develop init "$dev_stage" "$project_key" "$seed_42_0" seed-42-0
+hydra inference evaluation develop select "$dev_stage" "$project_key" "$manifest" "$dataset_cache" \
+  --coordinators "$seed_42_0" "$seed_42_1" "$seed_43_0" "$seed_43_1" > "$selection"
+```
+
+Selection verifies the dataset, protocol, run binding, catalogs, coordinator snapshots and signed votes as the test report does. It scores each seed with all 64 rows as the denominator. It reports correct, consensus, unresolved and terminally failed rows and keeps every row outcome. It picks the seed with the most correct rows and breaks ties by the lower seed. Missing evidence is an error, and the command prints no selection. The record is canonical JSON, and a second operator can regenerate it byte for byte from the retained evidence. Keep the record and the coordinator directories with the attempt history. The record contains answer labels, so keep it private.
+
+The test stage and report require the record and re-derive it from this evidence, as the evaluation section shows. Keep the four development coordinators and `$dev_stage` with the test evidence. The candidate must be the selected model. Test generations must follow the last development generation.
 
 ## Distributed evaluation and report
 
@@ -93,10 +119,23 @@ Account for each assigned row as correct or incorrect consensus, unresolved afte
 
 Use the [offline preflight](../scripts/phase4-eval/README.md) on the two final GGUFs and retain its report. The execution recipe takes the measured token IDs directly into completion with a 512-token context, a 320-token prompt limit, and a 192-token completion budget. Prepare a JSON array of enrolled profiles with `worker`, `backend`, `runner_sha256`, `runner_size`, `threads`, and `gpu_layers` fields. Use `metal`, `arm64_cpu`, or `x86_64_cpu` for the backend and include at least two profiles. Use worker keys for machines under the project owner's control. Include `--grant` only when there is a record to retain with the run.
 
+Sign the evaluation protocol before training. The protocol is fixed at version 1 and binds to the sealed dataset. It records the selection rule, rendering, token limits, generation settings, scoring rules, and reporting criteria. The command prints the same bytes for the same inputs. Verify the document before you stage a run.
+
+```sh
+hydra inference evaluation protocol sign "$project_key_file" "$manifest" "$private_cache" > "$protocol"
+hydra inference evaluation protocol verify "$project_key" "$protocol" "$manifest" "$private_cache"
+```
+
+Stage requires `--protocol`. It checks the signature, the dataset binding, and every preflight setting against the protocol. It stores the protocol in the stage cache and binds its reference in `run.json`. The report takes its bootstrap settings and criteria from the signed protocol.
+
+Stage also requires `--selection` with the record from `develop select` and the retained development evidence. The evidence is `--development-stage`, `--development-coordinators` with the four development coordinators in catalog order, and `--development-cache`. The development cache holds the development shards. Use the dataset coordinator's artifact cache or a reproduced cache. It can differ from `$private_cache`, which holds the evaluation shards and labels. Stage runs `develop select` over that evidence and requires its bytes to equal the record exactly. A record that is consistent but not derived from the evidence fails. Stage then checks that the record matches the protocol and dataset and follows the protocol rule. It requires the candidate GGUF to have the selected model's SHA-256 and the first test generation to exceed the last development generation. It stores the record in the stage cache and binds its reference in `run.json` version 3. The report accepts only version 3 runs, takes the same development evidence, re-derives the record and repeats these checks. It records the selection reference.
+
 ```sh
 hydra inference evaluation stage "$project_key_file" "$manifest" "$private_cache" "$stage" \
   --parent "$parent_gguf" --candidate "$candidate_gguf" --preflight "$preflight" \
-  --profiles "$profiles" --workers "$workers_csv" --generation "$first"
+  --protocol "$protocol" --selection "$selection" --profiles "$profiles" --workers "$workers_csv" \
+  --generation "$first" --development-stage "$dev_stage" --development-cache "$dataset_cache" \
+  --development-coordinators "$seed_42_0" "$seed_42_1" "$seed_43_0" "$seed_43_1"
 hydra inference evaluation init "$stage" "$project_key" "$parent_0" parent-0
 ```
 
@@ -105,10 +144,11 @@ Stage requires all 96 prompts to pass on both models and rejects any difference 
 ```sh
 hydra inference evaluation report "$stage" "$project_key" "$manifest" "$private_cache" \
   --coordinators "$parent_0" "$parent_1" "$parent_2" "$candidate_0" "$candidate_1" "$candidate_2" \
-  > "$report"
+  --development-stage "$dev_stage" --development-cache "$dataset_cache" \
+  --development-coordinators "$seed_42_0" "$seed_42_1" "$seed_43_0" "$seed_43_1" > "$report"
 ```
 
-The report verifies the sealed dataset, preflight, catalogs, coordinator snapshots, and signed votes. It records paired scores and bootstrap bounds, profile timings and failures, and initial assignment differences. The current report marks transfer, retry, and single-host reference evidence as pending and withholds a measured-improvement claim. Keep this report private because it includes answer labels.
+The report verifies the sealed dataset, protocol, selection, preflight, catalogs, coordinator snapshots, and signed votes. It records the protocol and selection references, paired scores, and bootstrap bounds, profile timings and failures, and initial assignment differences. The current report marks transfer, retry, and single-host reference evidence as pending and withholds a measured-improvement claim. Keep this report private because it includes answer labels.
 
 ## Implementation order and exit checks
 
