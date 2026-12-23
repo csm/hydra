@@ -75,11 +75,23 @@ hydra training stage "$coordinator" "$project_key_file" "$manifest" "$dataset_ca
 hydra init "$coordinator" "$project_key" "$catalog"
 ```
 
-The dataset cache is the artifact cache from dataset preparation or reproduction. Staging packages only its 16 training shards. The catalog signs the designated worker and seed, and the task input binds the sealed dataset file, exact runner bundle, recipe, parent manifest, device requirement, and ordered shard references. Use the ordinary `hydra work` or `hydra work-remote` command with `--training-python "$launcher" --training-parent "$parent_dir"`. Hydra runs CUDA preflight before requesting a training lease. A live retry reuses its attempt ID, and a replacement after expiry consumes one of the two attempts for that seed. `hydra status` shows the recorded attempt IDs. The 4,200-second lease leaves time for the 3,600-second runner limit and transfers.
+The dataset cache is the artifact cache from dataset preparation or reproduction. Staging packages only its 16 training shards. The catalog signs the designated worker and seed, and the task input binds the sealed dataset file, exact runner bundle, recipe, parent manifest, device requirement, and ordered shard references. Use the ordinary `hydra work` or `hydra work-remote` command with `--training-python "$launcher" --training-parent "$parent_dir"`. Hydra runs CUDA preflight before requesting a training lease. A live retry reuses its attempt ID, and a replacement after expiry consumes one of the two attempts for that seed. `hydra status` shows the recorded attempt IDs. Each attempt has a 600-second runner limit within a 4,200-second lease that also covers transfers and recovery. The operator sandbox must allow at least 14 GiB RSS. The live pilot used a 16 GiB cgroup memory cap.
 
 The signed result references one package containing the descriptor, PEFT configuration, and Safetensors weights. The active coordinator and standby verify the component digests, configuration, tensor layout and weights. Export a committed adapter with `hydra training export "$coordinator" "$project_key" 42 "$adapter_directory"`. Retain the JSON evidence printed on stdout and use the approved runner's isolated `--validate-adapter` command to verify the exported adapter against the parent before conversion and development scoring.
 
 ### Score development rows and select the candidate
+
+Merge each exported adapter into the pinned parent using the locked training environment on CPU. The merge reloads the parent in fp32, checks all 48 target weights and the smoke logits, and writes `merged/` and a `training.json` with the adapter component SHA-256 digests and the merged inventory. The command reads the exported adapter directory, whose only entries are `adapter_config.json` and `adapter_model.safetensors`.
+
+```sh
+unset PYTHONHOME PYTHONPATH
+"$training_python" spikes/phase4-compatibility/train.py \
+  --parent "$parent_dir" --adapter "$seed_42_adapter" --out "$seed_42_merge" --device cpu
+"$training_python" spikes/phase4-compatibility/train.py \
+  --parent "$parent_dir" --adapter "$seed_43_adapter" --out "$seed_43_merge" --device cpu
+```
+
+Run `convert.py` with `--merged` pointing at each new `merged/` directory. It defaults `--training-evidence` to the sibling `training.json` and verifies `merged_files` against the directory before converting.
 
 Convert and quantize both merged candidates to Q4_K_M. Sign the [evaluation protocol](#stage-serve-and-reconstruct-the-evaluation) first. Set `$dataset_cache` to the dataset coordinator's artifact cache or a reproduced cache. Seal writes only the evaluation shards to the private cache. Export the 64 development prompts from `$dataset_cache`. The export has the same shape as the evaluation export and no targets. Run the [offline preflight](../scripts/phase4-eval/README.md) with `--split development`. It puts the seed 42 model in the report's `parent` slot and the seed 43 model in its `candidate` slot, and it writes `"split": "development"`.
 

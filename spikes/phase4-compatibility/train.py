@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Train, validate, and merge a bounded offline LoRA compatibility fixture."""
+"""Train, validate, and merge a bounded offline LoRA compatibility fixture.
+
+With --adapter, merge an exported two-file adapter into the pinned parent
+without further training.
+"""
 
 import argparse
 import hashlib
@@ -23,7 +27,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import torch
 from peft import LoraConfig, PeftModel, TaskType, get_peft_model
 from safetensors.torch import load_file
-from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, set_seed
 
 import stage
 
@@ -161,12 +165,164 @@ def validate_adapter(adapter, model_config, require_readme=True):
     return tensors
 
 
+def merge_parent(parent, adapter, tensors, tokenizer, out):
+    """Reload the parent in fp32, check the merge, and save the merged model.
+
+    Verifies every merged q_proj/v_proj weight against the parent tensor plus
+    the saved low-rank update, then requires adapter and merged smoke logits
+    to agree on the final top token within absolute and RMS limits. Copies
+    the pinned tokenizer files into the merged directory. Returns the smoke
+    evidence and the number of checked layers.
+    """
+    base = AutoModelForCausalLM.from_pretrained(
+        str(parent),
+        local_files_only=True,
+        trust_remote_code=False,
+        use_safetensors=True,
+        torch_dtype=torch.float32,
+        low_cpu_mem_usage=True,
+    )
+    num_layers = base.config.num_hidden_layers
+    peft = PeftModel.from_pretrained(
+        base, str(adapter), is_trainable=False, local_files_only=True
+    )
+    peft.eval()
+    smoke_ids = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "What is 2 plus 2?"}],
+        tokenize=True,
+        add_generation_prompt=True,
+        return_tensors="pt",
+    )
+    with torch.no_grad():
+        before = peft(input_ids=smoke_ids).logits
+    if not torch.isfinite(before).all().item():
+        raise ValueError("non-finite adapter smoke logits")
+    checks = {}
+    for layer in range(base.config.num_hidden_layers):
+        for name in ("q_proj", "v_proj"):
+            module = getattr(base.model.layers[layer].self_attn, name)
+            key = f"base_model.model.model.layers.{layer}.self_attn.{name}.lora_"
+            checks[(layer, name)] = module.get_base_layer().weight.detach().clone() + (
+                tensors[key + "B.weight"] @ tensors[key + "A.weight"]
+            ) * (ALPHA / RANK)
+    merged = peft.merge_and_unload(safe_merge=True)
+    for (layer, name), expected in checks.items():
+        actual = getattr(merged.model.layers[layer].self_attn, name).weight
+        if not torch.isfinite(actual).all().item() or not torch.allclose(
+            actual, expected, rtol=1e-5, atol=1e-6
+        ):
+            raise ValueError(f"merged weights mismatch at layer {layer} {name}")
+    merged.eval()
+    with torch.no_grad():
+        after = merged(input_ids=smoke_ids).logits
+    difference = (before - after).abs()
+    max_difference = difference.max().item()
+    rmse = difference.square().mean().sqrt().item()
+    adapter_top = before[:, -1, :].argmax(dim=-1).tolist()
+    merged_top = after[:, -1, :].argmax(dim=-1).tolist()
+    if (
+        not torch.isfinite(after).all().item()
+        or max_difference > 1e-3
+        or rmse > 1e-4
+        or adapter_top != merged_top
+    ):
+        raise ValueError(
+            f"adapter and merged smoke logits differ: max={max_difference}, rmse={rmse}, "
+            f"top={adapter_top}/{merged_top}"
+        )
+    merged.config.use_cache = True
+    merged_dir = out / "merged"
+    merged.save_pretrained(str(merged_dir), safe_serialization=True)
+    for name in sorted(stage.TOKENIZER_FILES):
+        shutil.copyfile(parent / name, merged_dir / name)
+    return {
+        "max_absolute_difference": max_difference,
+        "rmse": rmse,
+        "adapter_final_top_token": adapter_top,
+        "merged_final_top_token": merged_top,
+        "max_absolute_tolerance": 1e-3,
+        "rmse_tolerance": 1e-4,
+    }, num_layers
+
+
+def merge_exported(parent, adapter, out, pins, manifest_digest):
+    """Merge an exported two-file adapter into the pinned parent.
+
+    No training runs. The source adapter directory is only read; its
+    component SHA-256 digests are recorded before the merge and re-checked
+    afterwards, and the merged inventory is bound into training.json so
+    convert.py can verify it against the merged directory.
+    """
+    start = time.perf_counter()
+    torch.set_num_threads(4)
+    config = AutoConfig.from_pretrained(
+        str(parent), local_files_only=True, trust_remote_code=False
+    )
+    if config.model_type != "llama":
+        raise ValueError("expected SmolLM2 Llama architecture")
+    tensors = validate_adapter(adapter, config, require_readme=False)
+    if not any(
+        torch.count_nonzero(tensors[k]).item() for k in tensors if k.endswith("lora_B.weight")
+    ):
+        raise ValueError("adapter has no learned update")
+    exported_config = json.loads((adapter / "adapter_config.json").read_text())
+    if exported_config.get("base_model_name_or_path") != pins["model"]:
+        raise ValueError("exported adapter base model mismatch")
+    adapter_files = hashes(adapter)
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(parent), local_files_only=True, trust_remote_code=False
+    )
+    out.mkdir(parents=True, exist_ok=False)
+    out = out.resolve(strict=True)
+    (smoke, checked_layers), merge_seconds = timed(
+        torch.device("cpu"), merge_parent, parent, adapter, tensors, tokenizer, out
+    )
+    if hashes(adapter) != adapter_files:
+        raise ValueError("source adapter changed during merge")
+    evidence = {
+        "mode": "merge-exported-adapter",
+        "parent": str(parent),
+        "adapter_source": str(adapter),
+        "adapter_source_unchanged": True,
+        "parent_manifest_sha256": manifest_digest,
+        "adapter_files": adapter_files,
+        "merged_files": hashes(out / "merged"),
+        "adapter_tensor_count": len(tensors),
+        "lora": {"rank": RANK, "alpha": ALPHA, "targets": ["q_proj", "v_proj"]},
+        "merge_smoke_logits": smoke,
+        "merge_checked_layers": checked_layers,
+        "merge_checked_targets_per_layer": ["q_proj", "v_proj"],
+        "timings_seconds": {
+            "reload_verify_merge_save": merge_seconds,
+            "total": time.perf_counter() - start,
+        },
+        "device": "cpu",
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "cuda_runtime": torch.version.cuda,
+        "packages": {
+            p: importlib.metadata.version(p)
+            for p in ("torch", "transformers", "peft", "accelerate", "safetensors")
+        },
+        "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        * (1 if platform.system() == "Darwin" else 1024),
+        "cpu_threads": 4,
+    }
+    (out / "training.json").write_text(json.dumps(evidence, indent=2, allow_nan=False) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--parent", type=Path, required=True, help="verified local parent directory"
     )
     parser.add_argument("--out", type=Path, required=True, help="new output directory")
+    parser.add_argument(
+        "--adapter",
+        type=Path,
+        help="exported two-file adapter directory to merge on CPU without training; "
+        "--device is ignored",
+    )
     parser.add_argument(
         "--device", choices=("cuda", "cpu"), default="cuda", help="cpu is a slow smoke option"
     )
@@ -177,9 +333,23 @@ def main():
     out = args.out.resolve(strict=False)
     if not parent.is_dir() or parent == out or parent in out.parents:
         raise ValueError("parent must be a directory and output must be outside it")
+    adapter = None
+    if args.adapter is not None:
+        if args.adapter.is_symlink():
+            raise ValueError("adapter must not be a symlink")
+        adapter = args.adapter.resolve(strict=True)
+        if not adapter.is_dir():
+            raise ValueError("adapter must be a directory")
+        if adapter == parent or parent in adapter.parents or adapter in parent.parents:
+            raise ValueError("adapter must be outside the parent directory")
+        if adapter == out or adapter in out.parents or out in adapter.parents:
+            raise ValueError("output must be outside the adapter directory")
     pins = stage.pins()
     stage.verify(parent, pins)
     manifest_digest = hashlib.sha256(stage.MANIFEST.read_bytes()).hexdigest()
+    if adapter is not None:
+        merge_exported(parent, adapter, out, pins, manifest_digest)
+        return
     args.out.mkdir(parents=True, exist_ok=False)
     out = args.out.resolve(strict=True)
     device = torch.device(args.device)
@@ -253,84 +423,15 @@ def main():
         torch.count_nonzero(tensors[k]).item() for k in tensors if k.endswith("lora_B.weight")
     ):
         raise ValueError("adapter has no learned update")
-    layers = model.config.num_hidden_layers
     del optimizer, model
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
     # Reload independently on CPU in fp32 and verify every merged target against
     # its original parent tensor plus the saved low-rank update.
-    def merge():
-        base = AutoModelForCausalLM.from_pretrained(
-            str(parent),
-            local_files_only=True,
-            trust_remote_code=False,
-            use_safetensors=True,
-            torch_dtype=torch.float32,
-            low_cpu_mem_usage=True,
-        )
-        peft = PeftModel.from_pretrained(
-            base, str(adapter), is_trainable=False, local_files_only=True
-        )
-        peft.eval()
-        smoke_ids = tokenizer.apply_chat_template(
-            [{"role": "user", "content": "What is 2 plus 2?"}],
-            tokenize=True,
-            add_generation_prompt=True,
-            return_tensors="pt",
-        )
-        with torch.no_grad():
-            before = peft(input_ids=smoke_ids).logits
-        if not torch.isfinite(before).all().item():
-            raise ValueError("non-finite adapter smoke logits")
-        checks = {}
-        for layer in range(base.config.num_hidden_layers):
-            for name in ("q_proj", "v_proj"):
-                module = getattr(base.model.layers[layer].self_attn, name)
-                key = f"base_model.model.model.layers.{layer}.self_attn.{name}.lora_"
-                checks[(layer, name)] = module.get_base_layer().weight.detach().clone() + (
-                    tensors[key + "B.weight"] @ tensors[key + "A.weight"]
-                ) * (ALPHA / RANK)
-        merged = peft.merge_and_unload(safe_merge=True)
-        for (layer, name), expected in checks.items():
-            actual = getattr(merged.model.layers[layer].self_attn, name).weight
-            if not torch.isfinite(actual).all().item() or not torch.allclose(
-                actual, expected, rtol=1e-5, atol=1e-6
-            ):
-                raise ValueError(f"merged weights mismatch at layer {layer} {name}")
-        merged.eval()
-        with torch.no_grad():
-            after = merged(input_ids=smoke_ids).logits
-        difference = (before - after).abs()
-        max_difference = difference.max().item()
-        rmse = difference.square().mean().sqrt().item()
-        adapter_top = before[:, -1, :].argmax(dim=-1).tolist()
-        merged_top = after[:, -1, :].argmax(dim=-1).tolist()
-        if (
-            not torch.isfinite(after).all().item()
-            or max_difference > 1e-3
-            or rmse > 1e-4
-            or adapter_top != merged_top
-        ):
-            raise ValueError(
-                f"adapter and merged smoke logits differ: max={max_difference}, rmse={rmse}, "
-                f"top={adapter_top}/{merged_top}"
-            )
-        merged.config.use_cache = True
-        merged_dir = out / "merged"
-        merged.save_pretrained(str(merged_dir), safe_serialization=True)
-        for name in sorted(stage.TOKENIZER_FILES):
-            shutil.copyfile(parent / name, merged_dir / name)
-        return {
-            "max_absolute_difference": max_difference,
-            "rmse": rmse,
-            "adapter_final_top_token": adapter_top,
-            "merged_final_top_token": merged_top,
-            "max_absolute_tolerance": 1e-3,
-            "rmse_tolerance": 1e-4,
-        }
-
-    smoke, merge_seconds = timed(torch.device("cpu"), merge)
+    (smoke, checked_layers), merge_seconds = timed(
+        torch.device("cpu"), merge_parent, parent, adapter, tensors, tokenizer, out
+    )
     driver = None
     if device.type == "cuda":
         try:
@@ -374,7 +475,7 @@ def main():
         },
         "adapter_tensor_count": len(tensors),
         "merge_smoke_logits": smoke,
-        "merge_checked_layers": layers,
+        "merge_checked_layers": checked_layers,
         "merge_checked_targets_per_layer": ["q_proj", "v_proj"],
         "loss_scope": "full chat sequence, next-token shifted",
         "examples": EXAMPLES,

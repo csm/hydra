@@ -62,7 +62,7 @@ timeout -k 30s 30m "$run/conversion/bin/python" "$spike/convert.py" \
 
 ## Pilot runner
 
-`pilot.py` contains the provisional 512-step recipe. It uses the qualified
+The frozen 512-step recipe uses the qualified
 smoke's fp32 LoRA rank 4, alpha 8, q/v targets, AdamW at 0.0002 with no weight
 decay, and batch size one. It trains one pass over all 512 training rows.
 SHA-256 of the eight-byte big-endian seed followed by the
@@ -73,8 +73,11 @@ The 512 retained dataset rows measured 143–544 tokens (median 233.5, p95 374,
 p99 473), totaling 126,089, using the pinned tokenizer.json with SHA-256
 `9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c`.
 Seeds are 42 and 43. Attempt IDs are positive 64-bit integers. Budgets are
-512 steps, 131,072 tokens, 3,600 seconds, 10 GiB CUDA reserved memory and
-64 MiB output. On December 21, 2026, two EC2 L4 hosts ran the full workload
+512 steps, 131,072 tokens, 600 seconds, 10 GiB CUDA reserved memory and
+64 MiB output. The 4,200-second lease covers transfers and recovery as well
+as training. The operator memory limit must allow at least 14 GiB RSS. The
+live pilot used a 16 GiB cgroup memory cap. On December 21, 2026, two EC2 L4
+hosts ran the full workload
 for both seeds in 132–144 s each, with 8.96–9.07 GiB peak CUDA reserved memory
 and 10.95 GiB peak RSS. The runner SHA-256 was
 `9ebe6a6bc4e747276c4cafa6a337cbfff23552c6594253f90641cb4623dc5248`.
