@@ -400,6 +400,12 @@ fn read_split(
         Split::Training => anyhow::bail!("training rows are not exported"),
     };
     ensure!(selection.len() == count, "invalid {split:?} selection size");
+    if split == Split::Evaluation {
+        ensure!(
+            evidence.reference == selection[..12],
+            "invalid signed reference subset"
+        );
+    }
     let mut rows = BTreeMap::new();
     for shard in manifest.shards.into_iter().filter(|s| s.split == split) {
         ensure!(

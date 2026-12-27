@@ -36,6 +36,19 @@ pub(crate) enum Command {
         coordinator: PathBuf,
         catalog: String,
     },
+    /// Run the pinned parent and candidate on the single-host reference rows.
+    Reference {
+        stage: PathBuf,
+        project: PublicKey,
+        manifest: PathBuf,
+        private_cache: PathBuf,
+        #[arg(long, required = true, num_args = 6)]
+        coordinators: Vec<PathBuf>,
+        #[command(flatten)]
+        development: develop::DevEvidence,
+        #[command(flatten)]
+        executor: super::executor::ExecutorOptions,
+    },
     /// Build a canonical paired report from six completed coordinators.
     Report {
         stage: PathBuf,
@@ -46,6 +59,8 @@ pub(crate) enum Command {
         coordinators: Vec<PathBuf>,
         #[command(flatten)]
         development: develop::DevEvidence,
+        #[command(flatten)]
+        evidence: ReportEvidence,
     },
     /// Stage six signed catalogs without serving or activating them.
     Stage {
@@ -78,6 +93,16 @@ pub(crate) enum Command {
         #[arg(long)]
         generation: u64,
     },
+}
+
+#[derive(clap::Args, Default)]
+pub(crate) struct ReportEvidence {
+    /// Manifest of retained relay counter snapshots.
+    #[arg(long)]
+    pub(super) transfer_evidence: Option<PathBuf>,
+    /// Retained observations from `evaluation reference`.
+    #[arg(long)]
+    pub(super) reference_evidence: Option<PathBuf>,
 }
 
 #[derive(clap::Subcommand)]
@@ -548,12 +573,18 @@ fn stage_run(
 ) -> Result<Inventory> {
     let StageTarget {
         key,
-        output_dir,
+        output_dir: destination,
         models,
         workers,
         generation,
     } = target;
-    fs::create_dir(&output_dir)?;
+    ensure!(!destination.try_exists()?, "stage directory already exists");
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::tempdir_in(parent)?;
+    let output_dir = staging.path();
     let cache = Cache::open(output_dir.join("artifacts"))?;
     let models = [
         pin_model(&cache, &models[0], &staged.pf.artifacts.parent)?,
@@ -622,6 +653,11 @@ fn stage_run(
         &output_dir.join("inventory.json"),
         &serde_json::to_vec_pretty(&inventory)?,
     )?;
+    fs::create_dir(&destination)?;
+    if let Err(error) = fs::rename(output_dir, &destination) {
+        let _ = fs::remove_dir(&destination);
+        return Err(error).context("publish evaluation stage");
+    }
     Ok(inventory)
 }
 
@@ -677,7 +713,15 @@ fn stage_export(
     )?;
     // The record must equal the one derived from the development evidence, not merely be
     // internally consistent.
-    development.ensure_derives(key.into(), manifest, &selection_bytes)?;
+    if let Some(matched_parent) =
+        development.ensure_derives(key.into(), manifest, &selection_bytes)?
+    {
+        let parent = &staged.pf.artifacts.parent;
+        ensure!(
+            matched_parent == (parent.sha256, parent.size),
+            "test parent differs from the matched development conversion"
+        );
+    }
     stage_run(
         &staged,
         StageTarget {
@@ -715,6 +759,23 @@ impl Command {
                 coordinator,
                 catalog,
             } => super::initialize_evaluation(&stage, project, &coordinator, &catalog),
+            Self::Reference {
+                stage,
+                project,
+                manifest,
+                private_cache,
+                coordinators,
+                development,
+                executor,
+            } => report::reference::run(
+                stage,
+                project,
+                manifest,
+                private_cache,
+                coordinators,
+                &development,
+                executor,
+            ),
             Self::Report {
                 stage,
                 project,
@@ -722,13 +783,15 @@ impl Command {
                 private_cache,
                 coordinators,
                 development,
-            } => report::run(
+                evidence,
+            } => report::run_with_evidence(
                 stage,
                 project,
                 manifest,
                 private_cache,
                 coordinators,
                 &development,
+                &evidence,
             ),
             Self::Protocol { command } => command.run(),
             Self::Develop { command } => command.run(),
@@ -1050,6 +1113,36 @@ mod tests {
             )
         };
         let preflight = f.test_preflight("good-preflight", b"seed 42 bytes");
+        let staged = validate_staging(
+            Kind::Test,
+            exported,
+            f.project,
+            &f.protocol,
+            &preflight,
+            None,
+            &f.profiles,
+            &f.worker_keys,
+        )
+        .unwrap();
+        let failed_output = f.path("failed-binding");
+        let error = stage_run(
+            &staged,
+            StageTarget {
+                key: &f.key,
+                output_dir: failed_output.clone(),
+                models: [
+                    f.write("failed-parent", b"parent bytes"),
+                    f.write("failed-candidate", b"seed 42 bytes"),
+                ],
+                workers: &f.worker_keys,
+                generation: 5,
+            },
+            |_, _, _| anyhow::bail!("test binding rejected"),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("test binding rejected"));
+        assert!(!failed_output.exists());
         let mut pf: serde_json::Value =
             serde_json::from_slice(&fs::read(&preflight).unwrap()).unwrap();
         let bad_pf = f.path("bad-preflight");

@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::{TempDir, tempfile_in};
 
 use super::{
-    BUNDLE, PARENT, RECIPE, RUNNER, adapter, check_capability, cuda_requirement, limits,
-    read_input, reference, sha256, split_parts, verify_budget,
+    BUNDLE, BundlePolicy, PARENT, RECIPE, RUNNER, adapter, check_capability, cuda_requirement,
+    limits, read_input, reference, sha256, split_parts, verify_budget,
 };
 
 #[derive(Args, Default)]
@@ -154,7 +154,7 @@ impl Executor {
     }
 
     pub(crate) fn execute(&self, cache: &Cache, assignment: &Assignment) -> Result<ArtifactRef> {
-        let (binding, package) = read_input(cache, &assignment.task)?;
+        let (binding, package) = read_input(cache, &assignment.task, BundlePolicy::Current)?;
         check_capability(&binding, &self.cuda)?;
         let (_, payload) = training::decode_input_package(&package)?;
         let parts = split_parts(payload, &binding.shards)?;

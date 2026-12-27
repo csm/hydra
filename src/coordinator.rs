@@ -32,6 +32,7 @@ use crate::inference::{
     LEASE_SECONDS, MAX_OUTCOME_BYTES, MAX_SHARD_INPUT_BYTES, Observation, decode_outcome,
     decode_shard,
 };
+use crate::training::BundlePolicy;
 use replicas::{ReplicaSet, ShardStatus, rotating_workers};
 
 #[cfg(feature = "network")]
@@ -158,7 +159,11 @@ impl Coordinator {
                 coordinator.cache.copy_verified(task.input, &mut bytes)?;
                 decode_shard(task, &bytes)?;
             } else if matches!(task.recipe, Recipe::TrainingV1 { .. }) {
-                coordinator.verify_training_input(task, &mut training_binding)?;
+                coordinator.verify_training_input(
+                    task,
+                    &mut training_binding,
+                    BundlePolicy::Current,
+                )?;
             } else {
                 coordinator
                     .cache
@@ -312,7 +317,8 @@ impl Coordinator {
         });
         let training_ready = match (training, cuda) {
             (Some(task), Some(cuda)) => {
-                let (binding, _) = crate::training::read_input(&self.cache, task)?;
+                let (binding, _) =
+                    crate::training::read_input(&self.cache, task, BundlePolicy::Current)?;
                 crate::training::check_capability(&binding, &cuda)?;
                 true
             }
@@ -496,7 +502,7 @@ impl Coordinator {
 
     fn commit_legacy(&self, state: &mut State, result: SignedResult) -> Result<()> {
         let (_, task) = state.lookup_task(result_ref(&result))?;
-        self.verify_recipe_output(task, &result)?;
+        self.verify_recipe_output(task, &result, BundlePolicy::Current)?;
         state.leases.remove(&result.result.task);
         state.accepted.insert(result.result.task, result);
         self.save(state, false)
@@ -583,7 +589,7 @@ impl Coordinator {
         root: &Path,
         project: PublicKey,
         expected: &SignedProject,
-    ) -> Result<Vec<(SignedResult, Observation)>> {
+    ) -> Result<(Vec<(SignedResult, Observation)>, u64)> {
         ensure!(
             root.join("artifacts").is_dir(),
             "coordinator artifact cache is missing"
@@ -610,7 +616,8 @@ impl Coordinator {
             "model-bound evaluation catalog is incomplete"
         );
         coordinator.verify_snapshot(&state)?;
-        coordinator.observations_locked(&state)
+        // The attempt counter comes from the same snapshot as the results.
+        Ok((coordinator.observations_locked(&state)?, state.last_attempt))
     }
 
     pub(crate) fn training_result(
@@ -625,7 +632,7 @@ impl Coordinator {
         let coordinator = Self::at(root, project)?;
         let _lock = coordinator.lock()?;
         let mut state = coordinator.recovery_state()?;
-        coordinator.verify_snapshot(&state)?;
+        coordinator.verify_snapshot_with_bundle(&state, true, BundlePolicy::IncludeFrozenPilot)?;
         let result = state
             .accepted
             .remove(&id)
@@ -692,7 +699,11 @@ impl Coordinator {
         );
         let coordinator = Self::at(root, trusted_project)?;
         let _lock = coordinator.lock()?;
-        coordinator.verify_snapshot(&coordinator.recovery_state()?)
+        coordinator.verify_snapshot_with_bundle(
+            &coordinator.recovery_state()?,
+            true,
+            BundlePolicy::IncludeFrozenPilot,
+        )
     }
 
     fn recovery_state(&self) -> Result<State> {
@@ -708,6 +719,15 @@ impl Coordinator {
     }
 
     fn verify_snapshot_with_inputs(&self, state: &State, verify_inputs: bool) -> Result<()> {
+        self.verify_snapshot_with_bundle(state, verify_inputs, BundlePolicy::Current)
+    }
+
+    fn verify_snapshot_with_bundle(
+        &self,
+        state: &State,
+        verify_inputs: bool,
+        policy: BundlePolicy,
+    ) -> Result<()> {
         state.verify_shape()?;
         let mut models = Vec::new();
         let mut training_binding = None;
@@ -737,7 +757,7 @@ impl Coordinator {
                     state.verify_replica_leases(index, task, false)?;
                 }
             } else if verify_inputs && matches!(task.recipe, Recipe::TrainingV1 { .. }) {
-                self.verify_training_input(task, &mut training_binding)?;
+                self.verify_training_input(task, &mut training_binding, policy)?;
             } else if verify_inputs {
                 self.cache
                     .verify(task.input)
@@ -782,7 +802,7 @@ impl Coordinator {
                 signed.result.attempt > 0 && signed.result.attempt <= state.last_attempt,
                 "invalid accepted attempt for task {task_id}"
             );
-            self.verify_recipe_output(task, signed)
+            self.verify_recipe_output(task, signed, policy)
                 .with_context(|| format!("verify recipe output for task {task_id}"))?;
             self.cache
                 .verify(signed.result.output)
@@ -797,8 +817,9 @@ impl Coordinator {
         &self,
         task: &Task,
         previous: &mut Option<hydra_protocol::training::TrainingBinding>,
+        policy: BundlePolicy,
     ) -> Result<()> {
-        let (mut binding, _) = crate::training::read_input(&self.cache, task)?;
+        let (mut binding, _) = crate::training::read_input(&self.cache, task, policy)?;
         binding.seed = hydra_protocol::training::SEEDS[0];
         if let Some(previous) = previous {
             ensure!(
@@ -823,10 +844,15 @@ impl Coordinator {
         Ok(())
     }
 
-    fn verify_recipe_output(&self, task: &Task, signed: &SignedResult) -> Result<()> {
+    fn verify_recipe_output(
+        &self,
+        task: &Task,
+        signed: &SignedResult,
+        policy: BundlePolicy,
+    ) -> Result<()> {
         let output = signed.result.output;
         if matches!(task.recipe, Recipe::TrainingV1 { .. }) {
-            return crate::training::verify_output(&self.cache, task, signed);
+            return crate::training::verify_output(&self.cache, task, signed, policy);
         }
         if matches!(task.recipe, Recipe::DatasetPreprocessV1) {
             ensure!(

@@ -3,6 +3,8 @@
 //! The two seeded candidates run on the 64 development rows through the same pinned pipeline as
 //! the test comparison. The selection record carries the scores. The test stage and the test
 //! report accept only a record that names their candidate.
+pub(super) mod lineage;
+
 use super::{
     Inventory, Kind, Model, StageTarget, ensure_workers, report, stage_run, validate_staging,
 };
@@ -36,6 +38,13 @@ pub(crate) enum Command {
         seed_42: PathBuf,
         #[arg(long)]
         seed_43: PathBuf,
+        /// Coordinator containing both committed training results.
+        #[arg(long)]
+        training_coordinator: PathBuf,
+        #[arg(long, required = true, num_args = 2)]
+        merge_records: Vec<PathBuf>,
+        #[arg(long, required = true, num_args = 2)]
+        conversion_records: Vec<PathBuf>,
         /// Preflight report made with `--split development`.
         #[arg(long)]
         preflight: PathBuf,
@@ -46,6 +55,21 @@ pub(crate) enum Command {
         workers: Vec<PublicKey>,
         #[arg(long)]
         generation: u64,
+    },
+    /// Verify retained training and conversion evidence against a completed development run.
+    VerifyLineage {
+        stage: PathBuf,
+        project: PublicKey,
+        manifest: PathBuf,
+        cache: PathBuf,
+        #[arg(long, required = true, num_args = 4)]
+        coordinators: Vec<PathBuf>,
+        #[arg(long)]
+        training_coordinator: PathBuf,
+        #[arg(long, required = true, num_args = 2)]
+        merge_records: Vec<PathBuf>,
+        #[arg(long, required = true, num_args = 2)]
+        conversion_records: Vec<PathBuf>,
     },
     /// Print the canonical selection record from four completed coordinators.
     Select {
@@ -81,6 +105,9 @@ impl Command {
                 protocol,
                 seed_42,
                 seed_43,
+                training_coordinator,
+                merge_records,
+                conversion_records,
                 preflight,
                 profiles,
                 workers,
@@ -94,9 +121,80 @@ impl Command {
                     &Cache::open(cache)?,
                 )?;
                 crate::print_json(&stage_develop(
-                    &exported, &key, output_dir, seed_42, seed_43, preflight, protocol, profiles,
-                    workers, generation,
+                    &exported,
+                    &key,
+                    output_dir,
+                    seed_42,
+                    seed_43,
+                    preflight,
+                    protocol,
+                    profiles,
+                    workers,
+                    generation,
+                    Some((&training_coordinator, &merge_records, &conversion_records)),
                 )?)
+            }
+            Self::VerifyLineage {
+                stage,
+                project,
+                manifest,
+                cache,
+                coordinators,
+                training_coordinator,
+                merge_records,
+                conversion_records,
+            } => {
+                let verified = report::verify_run(
+                    Kind::Development,
+                    &stage,
+                    project,
+                    &manifest,
+                    &cache,
+                    &coordinators,
+                    None,
+                )?;
+                ensure!(
+                    merge_records.len() == 2 && conversion_records.len() == 2,
+                    "two records required in seed order"
+                );
+                ensure!(
+                    stage.join("artifacts").is_dir(),
+                    "development stage cache is missing"
+                );
+                let stage_cache = Cache::open(stage.join("artifacts"))?;
+                for model in verified.models {
+                    stage_cache.open_pinned(model.artifact, model.sha256)?;
+                }
+                ensure!(
+                    verified.run.size > 0 && verified.run.size <= 1024 * 1024,
+                    "run artifact outside bounds"
+                );
+                let mut bytes = Vec::new();
+                stage_cache.copy_verified(verified.run, &mut bytes)?;
+                let binding: Binding = serde_json::from_slice(&bytes)?;
+                let lineage = lineage::verify(
+                    &training_coordinator,
+                    project,
+                    binding.dataset,
+                    verified.models,
+                    [merge_records[0].as_path(), merge_records[1].as_path()],
+                    [
+                        conversion_records[0].as_path(),
+                        conversion_records[1].as_path(),
+                    ],
+                )?;
+                binding.verified_lineage(&stage_cache)?;
+                if let Some(reference) = binding.lineage {
+                    let mut stored = Vec::new();
+                    stage_cache.copy_verified(reference, &mut stored)?;
+                    ensure!(
+                        stored == serde_json::to_vec(&lineage)?,
+                        "signed lineage differs from retained evidence"
+                    );
+                }
+                crate::print_json(
+                    &serde_json::json!({"development_run": verified.run, "lineage": lineage}),
+                )
             }
             Self::Select {
                 stage,
@@ -134,7 +232,7 @@ impl DevEvidence {
         project: PublicKey,
         manifest: &std::path::Path,
         record: &[u8],
-    ) -> Result<()> {
+    ) -> Result<Option<(Sha256, u64)>> {
         let derived = select(
             self.development_stage.clone(),
             project,
@@ -146,7 +244,17 @@ impl DevEvidence {
             derived.canonical()? == record,
             "selection record differs from the record derived from the development evidence"
         );
-        Ok(())
+        ensure!(
+            derived.run.size > 0 && derived.run.size <= 1024 * 1024,
+            "development run outside bounds"
+        );
+        let cache = Cache::open(self.development_stage.join("artifacts"))?;
+        let mut bytes = Vec::new();
+        cache.copy_verified(derived.run, &mut bytes)?;
+        let binding: Binding = serde_json::from_slice(&bytes)?;
+        Ok(binding
+            .verified_lineage(&cache)?
+            .map(|lineage| lineage.parent()))
     }
 }
 
@@ -169,9 +277,35 @@ pub(super) struct Binding {
     pub seed_43: Model,
     pub preflight: ArtifactRef,
     pub profiles: ArtifactRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<ArtifactRef>,
     pub first_generation: u64,
     pub workers: Vec<PublicKey>,
     pub rows: Vec<u64>,
+}
+
+impl Binding {
+    pub(super) fn verified_lineage(&self, cache: &Cache) -> Result<Option<lineage::Lineage>> {
+        match (self.version, self.lineage) {
+            (1, None) => Ok(None),
+            (2, Some(reference)) => {
+                ensure!(
+                    reference.size > 0 && reference.size <= 1024 * 1024,
+                    "lineage artifact outside bounds"
+                );
+                let mut bytes = Vec::new();
+                cache.copy_verified(reference, &mut bytes)?;
+                let lineage: lineage::Lineage = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    serde_json::to_vec(&lineage)? == bytes,
+                    "noncanonical lineage artifact"
+                );
+                lineage.validate(self.dataset, [self.seed_42, self.seed_43])?;
+                Ok(Some(lineage))
+            }
+            _ => anyhow::bail!("unsupported development binding version or lineage"),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,6 +320,7 @@ fn stage_develop(
     profiles: PathBuf,
     workers: Vec<PublicKey>,
     generation: u64,
+    evidence: Option<(&std::path::Path, &[PathBuf], &[PathBuf])>,
 ) -> Result<Inventory> {
     let staged = validate_staging(
         Kind::Development,
@@ -206,16 +341,35 @@ fn stage_develop(
             workers: &workers,
             generation,
         },
-        |_, refs, [seed_42, seed_43]| {
+        |cache, refs, [seed_42, seed_43]| {
+            let lineage = if let Some((coordinator, merge, conversion)) = evidence {
+                ensure!(
+                    merge.len() == 2 && conversion.len() == 2,
+                    "two merge and conversion records required in seed order"
+                );
+                let verified = lineage::verify(
+                    coordinator,
+                    key.into(),
+                    exported.dataset,
+                    [seed_42, seed_43],
+                    [merge[0].as_path(), merge[1].as_path()],
+                    [conversion[0].as_path(), conversion[1].as_path()],
+                )?;
+                let bytes = serde_json::to_vec(&verified)?;
+                Some(cache.insert(bytes.as_slice())?)
+            } else {
+                None
+            };
             Ok(serde_json::to_vec(&Binding {
                 kind: BindingKind::Development,
-                version: 1,
+                version: if lineage.is_some() { 2 } else { 1 },
                 dataset: exported.dataset,
                 protocol: refs.protocol,
                 seed_42,
                 seed_43,
                 preflight: refs.preflight,
                 profiles: refs.profiles,
+                lineage,
                 first_generation: generation,
                 workers: workers.clone(),
                 rows: staged.inputs.iter().map(|r| u64::from(r.row)).collect(),
@@ -596,6 +750,7 @@ pub(super) mod tests {
                 self.profiles.clone(),
                 self.worker_keys.clone(),
                 1,
+                None,
             )
         }
 

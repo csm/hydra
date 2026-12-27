@@ -315,30 +315,7 @@ pub(crate) fn decode_outcome(task: &Task, worker: PublicKey, bytes: &[u8]) -> Re
         "inference output exceeds size limit"
     );
     let outcome: Outcome = serde_json::from_slice(bytes).context("decode inference outcome")?;
-    match (&task.recipe, &outcome) {
-        (Recipe::ModelBoundEvalV1(recipe), Outcome::Evaluated { execution, outcome }) => {
-            ensure!(
-                execution.model == recipe.model
-                    && execution.run == recipe.run
-                    && (1..=64).contains(&execution.threads)
-                    && execution.gpu_layers <= 256
-                    && execution.binary_size > 0
-                    && execution.elapsed_ms <= 610_000
-                    && (execution.backend == BackendProfile::Metal || execution.gpu_layers == 0),
-                "execution evidence differs from the model-bound recipe"
-            );
-            outcome.verify_input(task.input, prompt_limit(&task.recipe))?;
-            if let Outcome::Completed { output } = outcome.as_ref() {
-                ensure!(
-                    output.backend == execution.backend
-                        && output.binary_sha256 == execution.binary_sha256,
-                    "completion differs from the execution profile"
-                );
-            }
-        }
-        (Recipe::ModelBoundEvalV1(_), _) => anyhow::bail!("missing model-bound execution evidence"),
-        _ => outcome.verify_input(task.input, prompt_limit(&task.recipe))?,
-    }
+    outcome.verify_task(task)?;
     Ok(Observation {
         row: task.id.try_into()?,
         worker,
@@ -397,6 +374,35 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
+    fn verify_task(&self, task: &Task) -> Result<()> {
+        let limit = prompt_limit(&task.recipe);
+        let Recipe::ModelBoundEvalV1(recipe) = &task.recipe else {
+            return self.verify_input(task.input, limit);
+        };
+        let Self::Evaluated { execution, outcome } = self else {
+            anyhow::bail!("missing model-bound execution evidence");
+        };
+        ensure!(
+            execution.model == recipe.model
+                && execution.run == recipe.run
+                && (1..=64).contains(&execution.threads)
+                && execution.gpu_layers <= 256
+                && execution.binary_size > 0
+                && execution.elapsed_ms <= 610_000
+                && (execution.backend == BackendProfile::Metal || execution.gpu_layers == 0),
+            "execution evidence differs from the model-bound recipe"
+        );
+        outcome.verify_input(task.input, limit)?;
+        if let Self::Completed { output } = outcome.as_ref() {
+            ensure!(
+                output.backend == execution.backend
+                    && output.binary_sha256 == execution.binary_sha256,
+                "completion differs from the execution profile"
+            );
+        }
+        Ok(())
+    }
+
     fn verify_input(&self, input: ArtifactRef, limit: u32) -> Result<()> {
         match self {
             Self::Completed { output } => ensure!(

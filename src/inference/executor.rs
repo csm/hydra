@@ -48,7 +48,7 @@ impl From<Backend> for BackendProfile {
     }
 }
 
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 pub(crate) struct ExecutorOptions {
     /// Local executable from the pinned llama.cpp release.
     #[arg(long)]
@@ -160,6 +160,21 @@ pub(crate) struct PreparedExecutor {
 }
 
 impl PreparedExecutor {
+    pub(crate) fn matches_profile(
+        &self,
+        backend: BackendProfile,
+        sha256: Sha256,
+        size: u64,
+        threads: u32,
+        gpu_layers: u32,
+    ) -> bool {
+        self.backend == backend
+            && self.binary_sha256 == sha256
+            && self.verified_executable.size == size
+            && i64::from(self.threads) == i64::from(threads)
+            && i64::from(self.gpu_layers) == i64::from(gpu_layers)
+    }
+
     pub(crate) fn finish(self, cache: &Cache) -> Result<Executor> {
         let (artifact, sha256) = self.model;
         let started = Instant::now();

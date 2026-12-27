@@ -102,11 +102,14 @@ python3 scripts/phase4-eval/preflight.py --split development --export "$dev_expo
   --output "$dev_preflight" --context-tokens 512 --prompt-tokens 320 --generation-tokens 192
 ```
 
-Stage four catalogs: `seed-42-0`, `seed-42-1`, `seed-43-0`, and `seed-43-1`. Each holds 32 rows and uses generations `$dev_first` through `$dev_first + 3`. Staging checks the protocol, the preflight and the profiles exactly as the test stage does. It writes `run.json` with `"kind": "development"`. No test report or selection can read that binding, and no development command can read a test binding. Initialize and serve the catalogs in order. Finish pending result replay before you advance the generation.
+Stage four catalogs: `seed-42-0`, `seed-42-1`, `seed-43-0`, and `seed-43-1`. Each holds 32 rows and uses generations `$dev_first` through `$dev_first + 3`. Staging checks the protocol, preflight, and profiles. It verifies both committed adapters against the training coordinator, then checks the merge and conversion records against each adapter, the pinned parent, and the staged GGUFs. Pass both sets of records in seed order. The v2 development run binds the resulting lineage in all four signed catalogs. Initialize and serve the catalogs in order. Finish pending result replay before you advance the generation.
 
 ```sh
 hydra inference evaluation develop stage "$project_key_file" "$manifest" "$dataset_cache" "$dev_stage" \
   --protocol "$protocol" --seed-42 "$seed_42_gguf" --seed-43 "$seed_43_gguf" \
+  --training-coordinator "$training_coordinator" \
+  --merge-records "$seed_42_merge/training.json" "$seed_43_merge/training.json" \
+  --conversion-records "$seed_42_conversion/evidence.json" "$seed_43_conversion/evidence.json" \
   --preflight "$dev_preflight" --profiles "$profiles" --workers "$workers_csv" --generation "$dev_first"
 hydra inference evaluation develop init "$dev_stage" "$project_key" "$seed_42_0" seed-42-0
 hydra inference evaluation develop select "$dev_stage" "$project_key" "$manifest" "$dataset_cache" \
@@ -116,6 +119,16 @@ hydra inference evaluation develop select "$dev_stage" "$project_key" "$manifest
 Selection verifies the dataset, protocol, run binding, catalogs, coordinator snapshots and signed votes as the test report does. It scores each seed with all 64 rows as the denominator. It reports correct, consensus, unresolved and terminally failed rows and keeps every row outcome. It picks the seed with the most correct rows and breaks ties by the lower seed. Missing evidence is an error, and the command prints no selection. The record is canonical JSON, and a second operator can regenerate it byte for byte from the retained evidence. Keep the record and the coordinator directories with the attempt history. The record contains answer labels, so keep it private.
 
 The test stage and report require the record and re-derive it from this evidence, as the evaluation section shows. Keep the four development coordinators and `$dev_stage` with the test evidence. The candidate must be the selected model. Test generations must follow the last development generation.
+
+Retain the training coordinator and the original records to reproduce the lineage from the committed adapters. `verify-lineage` also supports a completed v1 stage and produces a retrospective record keyed by its signed run reference. The v1 catalogs predate the lineage binding.
+
+```sh
+hydra inference evaluation develop verify-lineage "$dev_stage" "$project_key" "$manifest" "$dataset_cache" \
+  --coordinators "$seed_42_0" "$seed_42_1" "$seed_43_0" "$seed_43_1" \
+  --training-coordinator "$training_coordinator" \
+  --merge-records "$seed_42_merge/training.json" "$seed_43_merge/training.json" \
+  --conversion-records "$seed_42_conversion/evidence.json" "$seed_43_conversion/evidence.json" > "$lineage"
+```
 
 ## Distributed evaluation and report
 
@@ -140,7 +153,7 @@ hydra inference evaluation protocol verify "$project_key" "$protocol" "$manifest
 
 Stage requires `--protocol`. It checks the signature, the dataset binding, and every preflight setting against the protocol. It stores the protocol in the stage cache and binds its reference in `run.json`. The report takes its bootstrap settings and criteria from the signed protocol.
 
-Stage also requires `--selection` with the record from `develop select` and the retained development evidence. The evidence is `--development-stage`, `--development-coordinators` with the four development coordinators in catalog order, and `--development-cache`. The development cache holds the development shards. Use the dataset coordinator's artifact cache or a reproduced cache. It can differ from `$private_cache`, which holds the evaluation shards and labels. Stage runs `develop select` over that evidence and requires its bytes to equal the record exactly. A record that is consistent but not derived from the evidence fails. Stage then checks that the record matches the protocol and dataset and follows the protocol rule. It requires the candidate GGUF to have the selected model's SHA-256 and the first test generation to exceed the last development generation. It stores the record in the stage cache and binds its reference in `run.json` version 3. The report accepts only version 3 runs, takes the same development evidence, re-derives the record and repeats these checks. It records the selection reference.
+Stage also requires `--selection` with the record from `develop select` and the retained development evidence. The evidence is `--development-stage`, `--development-coordinators` with the four development coordinators in catalog order, and `--development-cache`. The development cache holds the development shards. Use the dataset coordinator's artifact cache or a reproduced cache. It can differ from `$private_cache`, which holds the evaluation shards and labels. Stage runs `develop select` over that evidence and requires its bytes to equal the record exactly. Stage then checks that the record matches the protocol and dataset and follows the protocol rule. The candidate GGUF must have the selected model's SHA-256 and the first test generation must exceed the last development generation. With a v2 development run, the untouched parent GGUF must match its lineage. Stage stores the selection in the stage cache and binds its reference in the v3 test run. The report re-derives the selection from the same development evidence and repeats these checks.
 
 ```sh
 hydra inference evaluation stage "$project_key_file" "$manifest" "$private_cache" "$stage" \
@@ -153,14 +166,29 @@ hydra inference evaluation init "$stage" "$project_key" "$parent_0" parent-0
 
 Stage requires all 96 prompts to pass on both models and rejects any difference in paired token counts. The six signed catalogs use the same worker order. Each signs the run reference, model digests, and task inputs for its generation. Initialize and serve `parent-0` through `parent-2`, then `candidate-0` through `candidate-2`, in generation order. The worker signs its observed model, runner, backend, execution settings, and elapsed time with each outcome. Keep the stage inventory and coordinator directories for reconstruction.
 
+After the run, use an approved profile to collect a local observation for each model on the same 12 sealed reference rows. Pick one backend, runner, and set of thread and offload settings from the signed profiles. The reference command uses the same executor as the workers. Its output is private, operator-collected evidence. The report verifies its run, model, task, profile, and preflight bindings and compares valid votes and failures by profile on those rows.
+
+```sh
+umask 077
+hydra inference evaluation reference "$stage" "$project_key" "$manifest" "$private_cache" \
+  --coordinators "$parent_0" "$parent_1" "$parent_2" "$candidate_0" "$candidate_1" "$candidate_2" \
+  --development-stage "$dev_stage" --development-cache "$dataset_cache" \
+  --development-coordinators "$seed_42_0" "$seed_42_1" "$seed_43_0" "$seed_43_1" \
+  --llama-server "$llama_server" --llama-server-sha256 "$runner_sha256" \
+  --backend "$backend" --threads "$threads" --gpu-layers "$gpu_layers" > "$reference_evidence"
+```
+
+For transfer accounting, capture the same relay process's Prometheus metrics immediately before and after each catalog. Retain the samples and a version 1 JSON manifest with the `run` reference from the inventory and a `catalogs` array. Each entry has a `catalog` reference and two samples named `before` and `after`. Each sample has `file`, a path relative to the manifest, and `artifact`, its BLAKE3 `digest` and byte `size`. Use `relayserver_bytes_sent_total` and `relayserver_bytes_recv_total`. The deltas cover the sampled relay traffic. Local access and model provisioning outside those windows require separate measurements.
+
 ```sh
 hydra inference evaluation report "$stage" "$project_key" "$manifest" "$private_cache" \
   --coordinators "$parent_0" "$parent_1" "$parent_2" "$candidate_0" "$candidate_1" "$candidate_2" \
   --development-stage "$dev_stage" --development-cache "$dataset_cache" \
-  --development-coordinators "$seed_42_0" "$seed_42_1" "$seed_43_0" "$seed_43_1" > "$report"
+  --development-coordinators "$seed_42_0" "$seed_42_1" "$seed_43_0" "$seed_43_1" \
+  --transfer-evidence "$transfer_manifest" --reference-evidence "$reference_evidence" > "$report"
 ```
 
-The report verifies the sealed dataset, protocol, selection, preflight, catalogs, coordinator snapshots, and signed votes. It records the protocol and selection references, paired scores, and bootstrap bounds, profile timings and failures, and initial assignment differences. The current report marks transfer, retry, and single-host reference evidence as pending and withholds a measured-improvement claim. Keep this report private because it includes answer labels.
+The v4 report verifies the sealed dataset, protocol, selection, preflight, catalogs, coordinator snapshots, and signed votes. It records the protocol and selection references, paired scores, bootstrap bounds, profile timings and failures, and initial assignment differences. The attempt counter identifies leases allocated without an accepted result and counts tiebreaks and accepted execution failures separately. Same-attempt replays and reconnects require their own telemetry. Transfer and reference evidence are optional inputs. The report marks gaps in the retained measurements. Keep the report private because it includes answer labels.
 
 ## Implementation order and exit checks
 

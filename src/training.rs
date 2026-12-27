@@ -48,6 +48,15 @@ const BUNDLE: &[(&str, &[u8])] = &[
     ),
 ];
 const SHARD_COUNT: usize = 16;
+// The signed pilot predates the exported-adapter merge support in train.py.
+const FROZEN_PILOT_BUNDLE: &str =
+    "2589cea539f3458e179c294438cbaf71cba1c46d5e01b2c836ad79d1dd0119b6";
+
+#[derive(Clone, Copy)]
+pub(crate) enum BundlePolicy {
+    Current,
+    IncludeFrozenPilot,
+}
 
 #[derive(Deserialize)]
 struct Limits {
@@ -166,8 +175,13 @@ impl Command {
                 let (task, result) = Coordinator::training_result(&coordinator, project_key, task)?;
                 let cache = Cache::open(coordinator.join("artifacts"))?;
                 let package = read_artifact(&cache, result.result.output, MAX_OUTPUT_BYTES)?;
-                let (descriptor, config, weights) =
-                    validate_output(&cache, &task, &result, &package)?;
+                let (descriptor, config, weights) = validate_output(
+                    &cache,
+                    &task,
+                    &result,
+                    &package,
+                    BundlePolicy::IncludeFrozenPilot,
+                )?;
                 let parent = output
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
@@ -209,7 +223,7 @@ fn reference(bytes: &[u8]) -> ArtifactRef {
     }
 }
 
-fn read_artifact(cache: &Cache, artifact: ArtifactRef, max: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_artifact(cache: &Cache, artifact: ArtifactRef, max: u64) -> Result<Vec<u8>> {
     ensure!(
         (1..=max).contains(&artifact.size),
         "invalid training artifact size"
@@ -219,7 +233,11 @@ fn read_artifact(cache: &Cache, artifact: ArtifactRef, max: u64) -> Result<Vec<u
     Ok(bytes)
 }
 
-pub(crate) fn read_input(cache: &Cache, task: &Task) -> Result<(TrainingBinding, Vec<u8>)> {
+pub(crate) fn read_input(
+    cache: &Cache,
+    task: &Task,
+    policy: BundlePolicy,
+) -> Result<(TrainingBinding, Vec<u8>)> {
     let package = read_artifact(cache, task.input, training::MAX_INPUT_PACKAGE_BYTES)?;
     let (metadata, payload) = decode_input_package(&package)?;
     let binding: TrainingBinding = serde_json::from_slice(metadata)?;
@@ -228,11 +246,14 @@ pub(crate) fn read_input(cache: &Cache, task: &Task) -> Result<(TrainingBinding,
         .recipe
         .training_assignment()
         .context("task is not a training assignment")?;
+    let bundle_allowed = binding.runner_bundle_sha256 == bundle_pin()
+        || (matches!(policy, BundlePolicy::IncludeFrozenPilot)
+            && binding.runner_bundle_sha256 == FROZEN_PILOT_BUNDLE.parse()?);
     ensure!(
         binding.seed == seed
             && binding.recipe == reference(RECIPE)
             && binding.parent_manifest_sha256 == sha256(PARENT)
-            && binding.runner_bundle_sha256 == bundle_pin()
+            && bundle_allowed
             && binding.shards.len() == SHARD_COUNT
             && binding.cuda == cuda_requirement()?,
         "training binding does not match the approved pilot recipe"
@@ -273,19 +294,25 @@ pub(crate) fn check_capability(binding: &TrainingBinding, reported: &CudaCapabil
     Ok(())
 }
 
-pub(crate) fn verify_output(cache: &Cache, task: &Task, result: &SignedResult) -> Result<()> {
+pub(crate) fn verify_output(
+    cache: &Cache,
+    task: &Task,
+    result: &SignedResult,
+    policy: BundlePolicy,
+) -> Result<()> {
     let package = read_artifact(cache, result.result.output, MAX_OUTPUT_BYTES)?;
-    validate_output(cache, task, result, &package)?;
+    validate_output(cache, task, result, &package, policy)?;
     Ok(())
 }
 
-fn validate_output<'a>(
+pub(crate) fn validate_output<'a>(
     cache: &Cache,
     task: &Task,
     result: &SignedResult,
     package: &'a [u8],
+    policy: BundlePolicy,
 ) -> Result<(TrainingResultDescriptor, &'a [u8], &'a [u8])> {
-    let (binding, _) = read_input(cache, task)?;
+    let (binding, _) = read_input(cache, task, policy)?;
     let (metadata, parts) = decode_output_package(package)?;
     let descriptor: TrainingResultDescriptor = serde_json::from_slice(metadata)?;
     let (worker, _) = task
@@ -343,5 +370,47 @@ pub(crate) fn test_binding(
         shards,
         seed,
         cuda: cuda_requirement().unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_bundle_is_accepted_only_as_retained_evidence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::open(dir.path())?;
+        let shards: Vec<&[u8]> = (0..SHARD_COUNT)
+            .map(|i| &b"abcdefghijklmnop"[i..=i])
+            .collect();
+        let mut binding = test_binding(
+            42,
+            shards.iter().map(|part| reference(part)).collect(),
+            reference(b"dataset"),
+        );
+        let build_task = |binding: &TrainingBinding| -> Result<Task> {
+            let package = encode_input_package(&serde_json::to_vec(binding)?, &shards)?;
+            Ok(Task {
+                id: binding.seed,
+                input: cache.insert(package.as_slice())?,
+                recipe: Recipe::TrainingV1 {
+                    worker: PublicKey([1; 32]),
+                    seed: binding.seed,
+                },
+            })
+        };
+
+        let current = build_task(&binding)?;
+        read_input(&cache, &current, BundlePolicy::Current)?;
+        binding.runner_bundle_sha256 = FROZEN_PILOT_BUNDLE.parse()?;
+        let frozen = build_task(&binding)?;
+        assert!(read_input(&cache, &frozen, BundlePolicy::Current).is_err());
+        read_input(&cache, &frozen, BundlePolicy::IncludeFrozenPilot)?;
+
+        binding.runner_bundle_sha256 = sha256(b"unapproved bundle");
+        let unknown = build_task(&binding)?;
+        assert!(read_input(&cache, &unknown, BundlePolicy::IncludeFrozenPilot).is_err());
+        Ok(())
     }
 }

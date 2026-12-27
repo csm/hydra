@@ -1,4 +1,7 @@
 //! Deterministic paired evaluation report. Evidence is verified before scoring.
+mod accounting;
+pub(super) mod reference;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -27,6 +30,9 @@ pub(super) struct PairedReport {
     pub parent_unresolved: usize,
     pub candidate_unresolved: usize,
     pub profile_metrics: BTreeMap<String, ProfileMetrics>,
+    pub attempt_accounting: accounting::AttemptAccounting,
+    pub transfer_accounting: accounting::TransferAccounting,
+    pub single_host_reference: Option<reference::ReferenceSummary>,
     pub unavailable_metrics: Vec<&'static str>,
     pub report_complete: bool,
     pub statistical_improvement_criterion_met: bool,
@@ -230,21 +236,23 @@ fn artifact(cache: &hydra_artifacts::Cache, reference: ArtifactRef, limit: u64) 
     Ok(data)
 }
 
-pub(super) fn run(
+pub(super) fn run_with_evidence(
     stage: PathBuf,
     project: PublicKey,
     manifest: PathBuf,
     private_cache: PathBuf,
     coordinators: Vec<PathBuf>,
     development: &super::develop::DevEvidence,
+    evidence: &super::ReportEvidence,
 ) -> Result<()> {
-    crate::print_json(&build(
+    crate::print_json(&build_with_evidence(
         stage,
         project,
         manifest,
         private_cache,
         coordinators,
         development,
+        evidence,
     )?)
 }
 
@@ -262,6 +270,7 @@ pub(super) struct Verified {
     pub selection: Option<ArtifactRef>,
     profiles: Vec<Profile>,
     profile_metrics: BTreeMap<String, ProfileMetrics>,
+    attempt_evidence: Vec<accounting::CatalogEvidence>,
     by_model: [BTreeMap<u32, Vec<Evidence>>; 2],
 }
 
@@ -312,12 +321,11 @@ pub(super) fn verify_run(
             let selection = binding.selection;
             (Common::from(binding), Some(selection))
         }
-        Kind::Development => (
-            Common::from(serde_json::from_slice::<super::develop::Binding>(
-                &binding_bytes,
-            )?),
-            None,
-        ),
+        Kind::Development => {
+            let binding: super::develop::Binding = serde_json::from_slice(&binding_bytes)?;
+            binding.verified_lineage(&cache)?;
+            (Common::from(binding), None)
+        }
     };
     let private = hydra_artifacts::Cache::open(private_cache)?;
     let (exported, labels) = match kind {
@@ -403,9 +411,15 @@ pub(super) fn verify_run(
     if let Some(selection) = selection {
         // The test comparison must follow a development selection that chose this candidate.
         let record = artifact(&cache, selection, 1024 * 1024)?;
-        development
+        let matched_parent = development
             .context("test runs need the development evidence")?
             .ensure_derives(project, manifest, &record)?;
+        if let Some(matched_parent) = matched_parent {
+            ensure!(
+                matched_parent == (first.sha256, first.artifact.size),
+                "test parent differs from the matched development conversion"
+            );
+        }
         super::develop::verify_locked(
             &record,
             &protocol,
@@ -433,6 +447,7 @@ pub(super) fn verify_run(
     let models = [first, second];
     let mut by_model: [BTreeMap<u32, Vec<Evidence>>; 2] = [BTreeMap::new(), BTreeMap::new()];
     let mut catalogs = Vec::new();
+    let mut attempt_evidence = Vec::new();
     let mut profile_metrics: BTreeMap<String, ProfileMetrics> = BTreeMap::new();
     for (i, (entry, directory)) in inventory.catalogs.iter().zip(coordinators).enumerate() {
         let model_index = i / shards;
@@ -483,8 +498,10 @@ pub(super) fn verify_run(
                 _ => anyhow::bail!("unexpected catalog recipe"),
             }
         }
-        for (signed, observation) in Coordinator::model_bound_results(directory, project, &catalog)?
-        {
+        let (results, last_attempt) =
+            Coordinator::model_bound_results(directory, project, &catalog)?;
+        let mut votes = Vec::with_capacity(results.len());
+        for (signed, observation) in results {
             ensure!(
                 signed.result.generation == expected_generation
                     && signed.result.task == u64::from(observation.row)
@@ -529,6 +546,12 @@ pub(super) fn verify_run(
                 Outcome::ExecutionFailed => {}
                 Outcome::Evaluated { .. } => anyhow::bail!("nested execution outcome"),
             }
+            votes.push(accounting::Vote {
+                row: observation.row,
+                worker: observation.worker,
+                attempt: signed.result.attempt,
+                execution_failed: matches!(outcome, Outcome::ExecutionFailed),
+            });
             let key = format!("{}:{}", name, observation.worker);
             let metric = profile_metrics
                 .entry(key)
@@ -559,6 +582,13 @@ pub(super) fn verify_run(
                 });
         }
         catalogs.push(entry.catalog);
+        attempt_evidence.push(accounting::CatalogEvidence {
+            model: name,
+            generation: expected_generation,
+            catalog: entry.catalog,
+            last_attempt,
+            votes,
+        });
     }
     Ok(Verified {
         run: inventory.run,
@@ -572,10 +602,13 @@ pub(super) fn verify_run(
         selection,
         profiles,
         profile_metrics,
+        attempt_evidence,
         by_model,
     })
 }
 
+/// A report from the signed evidence alone.
+#[cfg(test)]
 pub(super) fn build(
     stage: PathBuf,
     project: PublicKey,
@@ -583,6 +616,26 @@ pub(super) fn build(
     private_cache: PathBuf,
     coordinators: Vec<PathBuf>,
     development: &super::develop::DevEvidence,
+) -> Result<PairedReport> {
+    build_with_evidence(
+        stage,
+        project,
+        manifest,
+        private_cache,
+        coordinators,
+        development,
+        &super::ReportEvidence::default(),
+    )
+}
+
+pub(super) fn build_with_evidence(
+    stage: PathBuf,
+    project: PublicKey,
+    manifest: PathBuf,
+    private_cache: PathBuf,
+    coordinators: Vec<PathBuf>,
+    development: &super::develop::DevEvidence,
+    evidence: &super::ReportEvidence,
 ) -> Result<PairedReport> {
     ensure!(
         coordinators.len() == 6,
@@ -653,8 +706,31 @@ pub(super) fn build(
         .iter()
         .filter(|row| row.parent.consensus && row.candidate.consensus)
         .count();
+    let attempt_accounting = accounting::attempts(&v.attempt_evidence)?;
+    let transfer_accounting = accounting::transfer(
+        evidence.transfer_evidence.as_deref(),
+        v.run,
+        &v.attempt_evidence,
+    )?;
+    let single_host_reference = evidence
+        .reference_evidence
+        .as_deref()
+        .map(|path| reference::summarize(path, &stage, &v, &rows))
+        .transpose()?;
+    // Snapshots keep no replay or reconnect history, and relay counters name no worker.
+    let mut unavailable_metrics = vec!["retry_history", "transfer_bytes_by_profile"];
+    if transfer_accounting.status != "recorded" {
+        unavailable_metrics.push("transfer_bytes");
+    }
+    if single_host_reference.is_none() {
+        unavailable_metrics.push("single_host_reference");
+    }
+    let report_complete = unavailable_metrics.is_empty();
+    let statistical_improvement_criterion_met = paired_consensus
+        >= v.protocol.reporting.min_paired_consensus_rows as usize
+        && interval.lower_numerator > 0;
     let report = PairedReport {
-        version: 3,
+        version: 4,
         run: v.run,
         protocol: v.protocol_ref,
         selection: v.selection.context("test run has no selection")?,
@@ -682,12 +758,13 @@ pub(super) fn build(
             .filter(|r| r.candidate.status == "unresolved")
             .count(),
         profile_metrics: v.profile_metrics,
-        unavailable_metrics: vec!["transfer_bytes", "retry_history", "single_host_reference"],
-        report_complete: false,
-        statistical_improvement_criterion_met: paired_consensus
-            >= v.protocol.reporting.min_paired_consensus_rows as usize
-            && interval.lower_numerator > 0,
-        measured_improvement: false,
+        attempt_accounting,
+        transfer_accounting,
+        single_host_reference,
+        unavailable_metrics,
+        report_complete,
+        statistical_improvement_criterion_met,
+        measured_improvement: report_complete && statistical_improvement_criterion_met,
         bootstrap: interval,
         rows,
     };
@@ -804,6 +881,17 @@ mod tests {
             (96, 96, 96, 96)
         );
         assert!(!report.report_complete);
+        let attempts = &report.attempt_accounting.total;
+        assert_eq!(
+            (
+                attempts.allocated_attempts,
+                attempts.accepted_results,
+                attempts.allocated_without_accepted_result,
+                attempts.tiebreak_rows
+            ),
+            (384, 384, 0, 0)
+        );
+        assert_eq!(report.transfer_accounting.status, "pending");
         assert_eq!(
             report.protocol,
             super::super::ref_bytes(&fs::read(&f.protocol)?)
