@@ -6,6 +6,42 @@ The evidence that these entries list under `target/` was deleted in a storage cl
 
 On January 1, 2027, a rewrite of `main` removed an unrelated 3D-print file from five commits. Nothing else in those commits changed. The evidence and the entries here keep the commit IDs from the time of each run. Commit `e31a2d7` is now `af67c33`, and `66f7398` is now `431db1d`.
 
+## Per-binary license notices · January 1, 2027
+
+`scripts/cross-build build` now writes a third-party notices file and a license inventory beside each binary. The build fails if it cannot account for a package, a license, or a toolchain version. This round made no release.
+
+**Coverage.** The binaries are `hydra` (network feature), `iroh-relay` 1.7.0, and `iroh-dns-server` 1.5.0, for static x86-64 and arm64 Linux.
+
+| Arch | `hydra` | `iroh-relay` | `iroh-dns-server` | Runtime components |
+| --- | --- | --- | --- | --- |
+| amd64 | 263 packages | 281 | 284 | 13 |
+| arm64 | 262 packages | 280 | 282 | 14 |
+
+The package counts include build dependencies, and the four Hydra crates in `hydra`. The build compares each list with the packages that Cargo reports it compiled.
+
+**Licenses.** No package needs a license outside the permissive allowlist. 19 supplements cover crate versions that ship without a license file or without a text that matches their license. Each text was compared with its pinned upstream commit.
+
+**Runtime code.** Link maps of all six binaries show code that Cargo does not list: the Rust standard library and its crates, compiler-builtins, musl 1.2.4, LLVM libunwind, and, on arm64, LLVM compiler-rt. musl and libunwind come from zig 0.11.0, and not from the Rust toolchain.
+
+**New tools.** `scripts/notices`, `scripts/notices_runtime.py`, `infra/notices/`, and `infra/notices-runtime/`. [Cross-build](cross-build.md#third-party-notices)
+
+**Checks.** All ran on the maintainer Mac (macOS 26.5.2, arm64) with rustc 1.97.1, cargo-zigbuild 0.24.1, and zig 0.11.0.
+
+- `python3 scripts/notices-test.py` (12 tests) and `python3 scripts/cross-build-test.py` (26 tests) passed.
+- `./scripts/cross-build build --arch all` ran twice offline. All 12 notices and inventory files were byte-identical.
+- `./scripts/cross-build check` passed for arm64, and for amd64 under emulation, in `python:3.13-slim` containers with no network.
+- A separate audit with its own scripts found no missing package, missing text, or hash mismatch in the six outputs. It compared 15 sampled crates with their registry sources, and all 35 texts matched.
+
+### Gaps and deviations
+
+- `enum-assoc` publishes no license file, so its notice uses the SPDX MIT text with its blank copyright line. It is a build-time macro and is not linked. Five crates from `rustls-cert-utils` in `iroh-relay` use the license that upstream added after their release.
+- The link-map analysis is manual. A dependency change can add an object from zig `libcompiler_rt.a`, and the build would not detect it.
+- `push` with notices was tested with mocks only, and not against an EC2 host.
+- Builds used a warm Cargo cache. `build --online` was not run.
+- No Rust code changed, so this round did not run the Cargo workspace tests.
+
+The retained evidence table for this round stays in the [handoff](handoff.md#retained-evidence).
+
 ## Phase 4 pilot rerun · January 1, 2027
 
 The December pilot evidence was under `target/` and a storage cleanup deleted it. A search of the Mac and the NUC found no copy. The December report and lineage cannot be regenerated, so this round ran a new pilot from the same pins with a new project key. [AGENTS.md](../AGENTS.md) now forbids evidence in `target/`.

@@ -167,6 +167,8 @@ The [Phase 3 design](docs/phase-3.md) specifies the durability rule, coordinator
 
 The [Phase 4 plan](docs/phase-4.md) specifies the dataset pipeline, independent fine-tuning runs, and distributed evaluation for the first versioned candidate model.
 
+The [Phase 5 plan](docs/phase-5.md) specifies the first DiLoCo experiment, the round lifecycle, and the measurements against a conventional baseline.
+
 ### First concrete experiment
 
 Run three or four nodes on separate machines, including at least one non-CUDA system if available. Publish a project manifest, distribute a small quantized language model, split a public prompt dataset into independent tasks, and collect results into a versioned artifact. Disconnect workers during execution, duplicate submissions and interrupt transfers. Test recovery of the scheduling authority separately once failover exists.

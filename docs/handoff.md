@@ -4,48 +4,35 @@ Updated January 1, 2027.
 
 ## Next stages
 
-1. **Phase 5: collaborative training.** Run a small-model local-SGD/DiLoCo experiment and measure convergence, bandwidth, and useful throughput against a conventional baseline. [Roadmap](../DESIGN.md#development-roadmap)
+1. **Phase 5: collaborative training.** Pin the TinyStories files and the ~10M-parameter model, prove one local DiLoCo round, then add the versioned round protocol on loopback. Spend no GPU budget until that loopback protocol works. The exit criterion is to measure convergence, bandwidth, and useful throughput against a conventional baseline. [Phase 5 plan](phase-5.md) · [Roadmap](../DESIGN.md#development-roadmap)
 2. **Phase 6: open network.** Harden workers, add federated discovery and project governance, so independent operators can host projects and contribute under documented trust and resource policies. [Roadmap](../DESIGN.md#development-roadmap)
 3. **Phase 7: research.** Elastic model parallelism, sharded inference, and modular models, with measurable benefits under realistic network and churn conditions. [Roadmap](../DESIGN.md#development-roadmap)
 
 Before a binary release, the project owner must decide the open points in [Distribution and notices](distribution.md#open-points-before-a-release).
 
-## Per-binary license notices · January 1, 2027
+## Phase 5 plan · January 1, 2027
 
-`scripts/cross-build build` now writes a third-party notices file and a license inventory beside each binary. The build fails if it cannot account for a package, a license, or a toolchain version. This round made no release.
+This round opened Phase 5. It wrote the [Phase 5 plan](phase-5.md) and linked it from [DESIGN.md](../DESIGN.md#development-roadmap). The project owner then confirmed the first-experiment choices. No training, corpus download, or network experiment ran. No protocol or runner code changed.
 
-**Coverage.** The binaries are `hydra` (network feature), `iroh-relay` 1.7.0, and `iroh-dns-server` 1.5.0, for static x86-64 and arm64 Linux.
+**Confirmed experiment.** Train a randomly initialized model of about 10 million parameters from scratch with DiLoCo. Do not average the Phase 4 LoRA adapters. Those adapters start from different seeds, so they do not share an initialization. Full-parameter SmolLM2-1.7B is out of scope for this first run: the parent Safetensors file is 3,422,777,952 bytes, the Phase 4 training output cap is 8,421,380 bytes, and the default coordinator output limit is 128 MiB. The corpus is TinyStories at Hugging Face revision `f54c09fd23315a6f9c86f9dc80f725de7d8f9c64` under CDLA-Sharing-1.0. SHA-256 pins for `TinyStories-train.txt` and `TinyStories-valid.txt` are not yet recorded.
 
-| Arch | `hydra` | `iroh-relay` | `iroh-dns-server` | Runtime components |
-| --- | --- | --- | --- | --- |
-| `~/hydra-evidence/git-before-3mf-removal-20270101/` (private) | Git bundle of `main` before the history rewrite, and `commit-map.txt` with the old and new commit IDs. It has the removed 3D-print file, so do not publish it | None | Checks of Phase 4 evidence that names commit `e31a2d7` | No |
-| amd64 | 263 packages | 281 | 284 | 13 |
-| arm64 | 262 packages | 280 | 282 | 14 |
+**Round rule.** The coordinator owns the global weights, outer momentum, round number, and membership. Each round is a new catalog generation. Workers submit a local checkpoint; the coordinator computes the pseudo-gradient. The first pilot resets inner AdamW state each round, waits for every enrolled worker, and rejects a stale base. Checkpoints stream through the artifact cache. They do not travel in the 16 MiB replication RPC.
 
-The package counts include build dependencies, and the four Hydra crates in `hydra`. The build compares each list with the packages that Cargo reports it compiled.
+**Hosts and spend.** Prove the protocol on two loopback processes first. Spend no GPU budget until that loopback protocol works. The Oregon G/VT quota currently fits one `g6.2xlarge` at a time, and `scripts/ec2-test` refuses a second running g6. The measured pilot then uses two simultaneous L4 hosts after a quota increase.
 
-**Licenses.** No package needs a license outside the permissive allowlist. 19 supplements cover crate versions that ship without a license file or without a text that matches their license. Each text was compared with its pinned upstream commit.
+**Exit.** Phase 5 has a measurement-only exit. Report convergence, bandwidth, and useful throughput even if DiLoCo is worse than the baseline.
 
-**Runtime code.** Link maps of all six binaries show code that Cargo does not list: the Rust standard library and its crates, compiler-builtins, musl 1.2.4, LLVM libunwind, and, on arm64, LLVM compiler-rt. musl and libunwind come from zig 0.11.0, and not from the Rust toolchain.
-
-**New tools.** `scripts/notices`, `scripts/notices_runtime.py`, `infra/notices/`, and `infra/notices-runtime/`. [Cross-build](cross-build.md#third-party-notices)
-
-**Checks.** All ran on the maintainer Mac (macOS 26.5.2, arm64) with rustc 1.97.1, cargo-zigbuild 0.24.1, and zig 0.11.0.
-
-- `python3 scripts/notices-test.py` (12 tests) and `python3 scripts/cross-build-test.py` (26 tests) passed.
-- `./scripts/cross-build build --arch all` ran twice offline. All 12 notices and inventory files were byte-identical.
-- `./scripts/cross-build check` passed for arm64, and for amd64 under emulation, in `python:3.13-slim` containers with no network.
-- A separate audit with its own scripts found no missing package, missing text, or hash mismatch in the six outputs. It compared 15 sampled crates with their registry sources, and all 35 texts matched.
+**Checks.** All ran on the maintainer Mac (macOS 26.5.2, arm64). `git diff --check` passed. Local Markdown links in `docs/phase-5.md`, `docs/handoff.md`, and `DESIGN.md` resolved. No Rust code changed, so this round did not run the Cargo workspace tests.
 
 ### Gaps and deviations
 
-- `enum-assoc` publishes no license file, so its notice uses the SPDX MIT text with its blank copyright line. It is a build-time macro and is not linked. Five crates from `rustls-cert-utils` in `iroh-relay` use the license that upstream added after their release.
-- The link-map analysis is manual. A dependency change can add an object from zig `libcompiler_rt.a`, and the build would not detect it.
-- `push` with notices was tested with mocks only, and not against an EC2 host.
-- Builds used a warm Cargo cache. `build --online` was not run.
-- No Rust code changed, so this round did not run the Cargo workspace tests.
+- TinyStories file hashes, the exact ~10M architecture pin, and a compatibility smoke are still missing.
+- Simultaneous two-L4 training is not available under the current quota. The measured pilot needs a quota increase, and no GPU spend is authorized until the loopback protocol works.
+- The L4 host lifetime and spend cap for the measured pilot are unset.
 
 ### Retained evidence
+
+This round created no new evidence directory.
 
 | Directory | Contents | Second copy | Needed by | Safe to delete |
 | --- | --- | --- | --- | --- |
