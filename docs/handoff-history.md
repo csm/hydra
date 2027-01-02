@@ -2,6 +2,8 @@
 
 See the [current handoff](handoff.md) for project status and next steps. Entries here record the results and follow-up plans at the time of each run.
 
+The evidence that these entries list under `target/` was deleted in a storage cleanup before January 1, 2027. No copy was found. The digests remain as a record, but nobody can verify them again. The [January 1, 2027 pilot](handoff.md) replaces the December pilot.
+
 ## Phase 4 report evidence · December 27, 2026
 
 New development stages sign a v2 run binding that covers both committed adapters, the merge and conversion records, the two GGUFs, and the matched parent. Training export and offline recovery recognize the exact frozen pilot bundle digest from December 21. Training initialization, claims, execution, submissions, and replication still require the current bundle. The original v1 development catalogs support a retrospective lineage check through `hydra inference evaluation develop verify-lineage`. [Development run guide](phase-4.md#score-development-rows-and-select-the-candidate)

@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Serve a staged Phase 4 run one catalog at a time and keep transfer evidence.
+
+See README.md in this directory. Output is evidence: nothing is deleted or overwritten.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+CATALOGS = {
+    "development": ["seed-42-0", "seed-42-1", "seed-43-0", "seed-43-1"],
+    "test": ["parent-0", "parent-1", "parent-2", "candidate-0", "candidate-1", "candidate-2"],
+}
+INIT = {
+    "development": ["inference", "evaluation", "develop", "init"],
+    "test": ["inference", "evaluation", "init"],
+}
+TASKS = 32
+SENT, RECEIVED = "relayserver_bytes_sent_total", "relayserver_bytes_recv_total"
+START = "process_start_time_seconds"
+POLL = float(os.environ.get("HYDRA_EVAL_POLL_SECONDS", "2"))
+COMMAND_SECONDS = 120
+GRACE_SECONDS = 5
+
+
+class Failure(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def strict(value, fields, where, optional=()):
+    require(isinstance(value, dict), f"{where} must be an object")
+    unknown = sorted(set(value) - set(fields) - set(optional))
+    missing = sorted(set(fields) - set(value))
+    require(not unknown, f"{where}: unknown fields {unknown}")
+    require(not missing, f"{where}: missing fields {missing}")
+
+
+def text(value, where):
+    require(isinstance(value, str) and value, f"{where} must be a non-empty string")
+
+
+def load_config(path):
+    config = json.loads(Path(path).read_text())
+    strings = ["hydra", "kind", "stage", "project_key", "coordinators", "coordinator_key",
+               "metrics_url", "output"]
+    strict(config, strings + ["transport", "catalog_timeout_seconds", "workers"], "config")
+    for name in strings:
+        text(config[name], name)
+    require(config["kind"] in CATALOGS, "kind must be development or test")
+    transport = config["transport"]
+    strict(transport, ["relay_url", "lookup_url", "ca", "path_policy"], "transport")
+    for name, value in transport.items():
+        text(value, f"transport.{name}")
+    require(transport["path_policy"] in ("relay-only", "any"), "path_policy must be relay-only or any")
+    limit = config["catalog_timeout_seconds"]
+    require(type(limit) in (int, float) and limit > 0, "catalog_timeout_seconds must be positive")
+    workers = config["workers"]
+    require(isinstance(workers, list) and len(workers) == 3, "workers must list exactly three")
+    for worker in workers:
+        strict(worker, ["name", "public_key", "start", "state", "has_model"], "worker", ["stop"])
+        text(worker["name"], "worker.name")
+        text(worker["public_key"], "worker.public_key")
+        require(worker["name"].replace("-", "").replace("_", "").isalnum()
+                and worker["name"] != "coordinator",
+                "worker.name must use letters, digits, - and _, and must not be 'coordinator'")
+        for key in ("start", "state", "has_model", "stop"):
+            argv = worker.get(key)
+            if key == "stop" and argv is None:
+                continue
+            require(isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv),
+                    f"worker {worker['name']}: {key} must be a non-empty list of strings")
+    for field in ("name", "public_key"):
+        require(len({w[field] for w in workers}) == 3, f"worker {field} values must differ")
+    return config
+
+
+def substitute(argv, values):
+    result = []
+    for element in argv:
+        for name, value in values.items():
+            element = element.replace("{" + name + "}", str(value))
+        result.append(element)
+    return result
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def log(message):
+    print(f"{now()} {message}", file=sys.stderr, flush=True)
+
+
+def create(path, data):
+    """Publish a complete file at `path`, or fail if the name exists."""
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".new-")
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
+
+
+def create_json(path, value):
+    create(path, (json.dumps(value, indent=2) + "\n").encode())
+
+
+def command(argv, what, timeout=COMMAND_SECONDS):
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=timeout, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Failure(f"{what}: {type(error).__name__}") from None
+    require(done.returncode == 0, f"{what} exited {done.returncode}: "
+            f"{done.stderr.decode(errors='replace').strip()[-1000:]}")
+    return done.stdout
+
+
+def counters(sample):
+    """Every counter in a Prometheus sample, plus the process start time if exported."""
+    names, values = set(), {}
+    for line in sample.decode().splitlines():
+        fields = line.split()
+        if line.startswith("# TYPE ") and fields[3:] == ["counter"]:
+            names.add(fields[2])
+        elif fields and not line.startswith("#"):
+            series, _, value = line.rpartition(" ")
+            base = series.split("{")[0]
+            if base == START or base.endswith("_total") or base in names:
+                values[series] = float(value)
+    return values
+
+
+def restarted(earlier, later):
+    old, new = counters(earlier), counters(later)
+    if START in old and old[START] != new.get(START):
+        return f"{START} changed"
+    for series, value in old.items():
+        if series != START and new.get(series, -1) < value:
+            return f"{series} went backwards"
+    return None
+
+
+def scrape(url):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=10) as response:
+            sample = response.read(4 * 1024 * 1024 + 1)
+    except OSError as error:
+        raise Failure(f"read relay metrics: {error}") from None
+    require(len(sample) <= 4 * 1024 * 1024, "relay metrics are too large")
+    lines = [line.split() for line in sample.decode().splitlines()]
+    for name in (SENT, RECEIVED):
+        matches = [f for f in lines if f and f[0] == name]
+        require(len(matches) == 1 and len(matches[0]) == 2 and matches[0][1].isdigit(),
+                f"relay metrics need exactly one integer {name}")
+    return sample
+
+
+class Processes:
+    """Everything started for one catalog attempt."""
+
+    def __init__(self, directory, attempt):
+        self.directory, self.attempt, self.running = directory, attempt, []
+
+    def start(self, name, argv, stop=None):
+        paths = [self.directory / f"{name}.{self.attempt}.{s}" for s in ("stdout", "stderr")]
+        with open(paths[0], "xb") as out, open(paths[1], "xb") as err:
+            try:
+                child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out,
+                                         stderr=err, start_new_session=True)
+            except OSError as error:
+                raise Failure(f"start {name}: {error}") from None
+        self.running.append((name, child, stop))
+        return paths[0]
+
+    def check(self):
+        for name, child, _ in self.running:
+            require(child.poll() is None, f"{name} exited early with status {child.returncode}; "
+                    f"see {self.directory}/{name}.{self.attempt}.stderr")
+
+    def stop(self, coordinator=True):
+        """Stop workers, and the coordinator if asked. Returns what could not be stopped."""
+        problems = []
+        chosen = [e for e in self.running if coordinator or e[0] != "coordinator"]
+        for entry in reversed(chosen):
+            name, child, stop = entry
+            if stop:
+                try:
+                    command(stop, f"stop {name}", timeout=60)
+                except Failure as error:
+                    problems.append(str(error))
+            # The whole session, so a worker's llama-server cannot outlive it.
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(child.pid, number)
+                except (ProcessLookupError, PermissionError):
+                    break
+                try:
+                    child.wait(timeout=GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    continue
+                if number != signal.SIGINT:
+                    break
+            child.wait()
+            self.running.remove(entry)
+        return problems
+
+
+class Run:
+    def __init__(self, config):
+        self.config = config
+        self.names = CATALOGS[config["kind"]]
+        self.stage = Path(config["stage"])
+        self.output = Path(config["output"])
+        self.coordinators = Path(config["coordinators"])
+        self.hydra = config["hydra"]
+        self.key = config["project_key"]
+
+    def catalog(self, name):
+        project = json.loads((self.stage / f"{name}.json").read_text())["project"]
+        digest = project["tasks"][0]["recipe"]["ModelBoundEvalV1"]["model"]["digest"]
+        require(isinstance(digest, str) and len(digest) == 64
+                and all(c in "0123456789abcdef" for c in digest), f"{name}: unexpected digest form")
+        require(len(project["tasks"]) == TASKS, f"{name}: catalog does not hold {TASKS} tasks")
+        require(sorted(project["workers"]) == sorted(w["public_key"] for w in self.config["workers"]),
+                f"{name}: configured worker keys differ from the signed catalog")
+        return project["generation"], digest
+
+    def terminal(self, directory, generation, timeout=COMMAND_SECONDS):
+        """The accepted signers once every shard is terminal, else None.
+
+        A shard is terminal when the coordinator has stored a decision for it:
+        consensus, or unresolved after the third vote (src/coordinator/replicas.rs)."""
+        status = json.loads(command([self.hydra, "status", str(directory), self.key],
+                                    "hydra status", timeout))
+        require(status["generation"] == generation and len(status["tasks"]) == TASKS,
+                f"{directory} does not hold this catalog")
+        decisions = [task["inference"]["decision"] for task in status["tasks"]]
+        done = sum(d == "unresolved" or (isinstance(d, dict) and "consensus" in d)
+                   for d in decisions)
+        if done < TASKS:
+            return None
+        return {replica["accepted"]["signer"] for task in status["tasks"]
+                for replica in task["inference"]["replicas"] if replica["accepted"]}
+
+    def pending(self, worker, values, signers, timeout):
+        output = command(substitute(worker["state"], values), f"state of {worker['name']}", timeout)
+        if not output.strip():
+            # No outbox file is normal only for a worker that never had a result accepted.
+            require(worker["public_key"] not in signers,
+                    f"state of {worker['name']} is empty but it signed results; check the path")
+            return False
+        state = json.loads(output)
+        require(state["generation"] == values["generation"] and state["worker"] == worker["public_key"],
+                f"state of {worker['name']} is for another worker or generation")
+        return state["pending"] is not None
+
+    def serve(self, name):
+        generation, digest = self.catalog(name)
+        directory = self.coordinators / name
+        evidence = self.output / name
+        if (evidence / "complete.json").exists():
+            require((directory / "state.json").exists()
+                    and self.terminal(directory, generation) is not None,
+                    f"{name}: marked complete but its coordinator is not")
+            log(f"{name}: already complete, skipped")
+            return
+        evidence.mkdir(exist_ok=True)
+        if not (directory / "state.json").exists():
+            require(not (evidence / "before.prom").exists(),
+                    f"{name}: a sample exists but the coordinator directory is gone")
+            command([self.hydra, *INIT[self.config["kind"]], str(self.stage), self.key,
+                     str(directory), name], f"initialize {name}", timeout=1800)
+        values = {"catalog": name, "generation": generation, "digest": digest}
+        for worker in self.config["workers"]:
+            command(substitute(worker["has_model"], values),
+                    f"model {digest} missing in the cache of {worker['name']}")
+        attempt = 1
+        while (evidence / f"attempt-{attempt}.json").exists() or \
+                (evidence / f"coordinator.{attempt}.stdout").exists():
+            attempt += 1
+        started, clock = now(), time.monotonic()
+        processes = Processes(evidence, attempt)
+        last = [None]  # Latest relay sample seen by this attempt.
+        outcome = "failed"
+        try:
+            self.attempt(name, directory, evidence, processes, values, last)
+            outcome = "completed"
+        finally:
+            previous = {s: signal.signal(s, signal.SIG_IGN) for s in SIGNALS}
+            problems = processes.stop()
+            create_json(evidence / f"attempt-{attempt}.json", {
+                "started_utc": started, "ended_utc": now(), "outcome": outcome,
+                "seconds": round(time.monotonic() - clock, 3), "stop_problems": problems})
+            if outcome != "completed" and last[0]:
+                create(evidence / f"interrupted-{attempt}.prom", last[0])
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+            for problem in problems:
+                log(f"WARNING {problem}")
+        require(not problems, f"{name}: a stop command failed; check that host")
+        command([self.hydra, "verify-recovery", str(directory), self.key],
+                f"verify-recovery {name}", timeout=1800)
+        attempts = [json.loads((evidence / f"attempt-{n}.json").read_text())
+                    for n in range(1, attempt + 1) if (evidence / f"attempt-{n}.json").exists()]
+        create_json(evidence / "complete.json", {
+            "generation": generation, "started_utc": attempts[0]["started_utc"],
+            "ended_utc": attempts[-1]["ended_utc"],
+            "served_seconds": round(sum(a["seconds"] for a in attempts), 3),
+            "attempts": len(attempts)})
+        log(f"{name}: complete")
+
+    def observe(self, evidence, last):
+        """Sample the relay and invalidate the window if its process changed."""
+        sample = scrape(self.config["metrics_url"])
+        reason = last[0] and restarted(last[0], sample)
+        marker = evidence / "invalid-window.json"
+        if reason and not marker.exists():
+            create_json(marker, {"utc": now(), "reason": f"relay restarted: {reason}"})
+            log(f"{evidence.name}: transfer window invalid, {reason}")
+        last[0] = sample
+        return sample
+
+    def attempt(self, name, directory, evidence, processes, values, last):
+        deadline = time.monotonic() + self.config["catalog_timeout_seconds"]
+
+        def remaining():
+            left = deadline - time.monotonic()
+            require(left > 0, f"{name}: time limit reached")
+            return left
+
+        def wait():
+            processes.check()
+            time.sleep(min(POLL, remaining()))
+
+        def bounded():
+            # A short floor, so that an expired limit is reported as itself and not as a hung command.
+            return max(5, min(remaining(), COMMAND_SECONDS))
+
+        # Compare against the newest earlier sample, so a restart between attempts is seen.
+        interrupted = sorted(evidence.glob("interrupted-*.prom"),
+                             key=lambda p: int(p.stem.split("-")[1]))
+        for path in [evidence / "before.prom", *interrupted]:
+            if path.exists():
+                last[0] = path.read_bytes()
+        sample = self.observe(evidence, last)
+        if not (evidence / "before.prom").exists():
+            create(evidence / "before.prom", sample)
+
+        transport = self.config["transport"]
+        stdout = processes.start("coordinator", [
+            self.hydra, "serve-coordinator", str(directory), self.key,
+            self.config["coordinator_key"], "--relay-url", transport["relay_url"],
+            "--lookup-url", transport["lookup_url"], "--ca", transport["ca"],
+            "--path-policy", transport["path_policy"]])
+        while True:
+            try:
+                printed = stdout.read_text().lstrip()
+                values["publisher"] = json.JSONDecoder().raw_decode(printed)[0]["endpoint_id"]
+                break
+            except ValueError:
+                wait()
+        for worker in self.config["workers"]:
+            stop = worker.get("stop")
+            processes.start(worker["name"], substitute(worker["start"], values),
+                            stop and substitute(stop, values))
+        log(f"{name}: serving generation {values['generation']}")
+        while (signers := self.terminal(directory, values["generation"], bounded())) is None:
+            self.observe(evidence, last)
+            wait()
+        while any(self.pending(w, values, signers, bounded())
+                  for w in self.config["workers"]):
+            wait()
+        processes.check()
+        problems = processes.stop(coordinator=False)
+        require(not problems, "; ".join(problems))
+        sample = self.observe(evidence, last)
+        if not (evidence / "after.prom").exists():
+            create(evidence / "after.prom", sample)
+
+    def artifact(self, path):
+        """BLAKE3 digest and size, computed by `hydra cache-add`."""
+        return json.loads(command([self.hydra, "cache-add", str(self.output / "sample-cache"),
+                                   str(path)], f"digest {path}"))
+
+    def manifest(self):
+        target = self.output / "transfer.json"
+        if target.exists() or not all((self.output / n / "complete.json").exists() for n in self.names):
+            return
+        inventory = json.loads((self.stage / "inventory.json").read_text())
+        listed = [entry["catalog"] for entry in inventory["catalogs"]]
+        entries, previous = [], (0, 0)
+        for name in self.names:
+            evidence = self.output / name
+            catalog = self.artifact(self.stage / f"{name}.json")
+            require(catalog in listed, f"{name}: catalog is not in the stage inventory")
+            if (evidence / "invalid-window.json").exists():
+                log(f"{name}: left out of transfer.json, its window is invalid")
+                continue
+            pair = {}
+            for side in ("before", "after"):
+                values = counters((evidence / f"{side}.prom").read_bytes())
+                pair[side] = (values[SENT], values[RECEIVED])
+            # The report refuses a manifest whose counters decrease in catalog order.
+            ordered = [previous, pair["before"], pair["after"]]
+            if any(b[i] < a[i] for a, b in zip(ordered, ordered[1:]) for i in (0, 1)):
+                log(f"{name}: left out of transfer.json, relay counters went backwards")
+                continue
+            previous = pair["after"]
+            entries.append({"catalog": catalog, **{side: {
+                "file": f"{name}/{side}.prom",
+                "artifact": self.artifact(evidence / f"{side}.prom")} for side in pair}})
+        create_json(target, {"version": 1, "run": inventory["run"], "catalogs": entries})
+        log(f"wrote {target} with {len(entries)} of {len(self.names)} catalogs")
+
+    def run(self, only):
+        unknown = sorted(set(only or []) - set(self.names))
+        require(not unknown, f"unknown catalog names for this kind: {unknown}")
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.coordinators.mkdir(parents=True, exist_ok=True)
+        with open(self.output / ".lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Failure("another run-catalogs holds this output directory") from None
+            for index, name in enumerate(self.names):
+                if only and name not in only:
+                    continue
+                for earlier in self.names[:index]:
+                    require((self.output / earlier / "complete.json").exists(),
+                            f"refusing {name}: {earlier} is not complete")
+                self.serve(name)
+            self.manifest()
+
+
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def interrupt(number, _frame):
+    raise KeyboardInterrupt(signal.Signals(number).name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--only", nargs="+", metavar="NAME")
+    arguments = parser.parse_args()
+    os.umask(0o077)
+    for number in SIGNALS:
+        signal.signal(number, interrupt)
+    try:
+        Run(load_config(arguments.config)).run(arguments.only)
+    except KeyboardInterrupt as error:
+        log(f"interrupted by {error}")
+        return 130
+    except (Failure, OSError, ValueError, KeyError, IndexError, TypeError) as error:
+        log(f"FAILED {type(error).__name__}: {error}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

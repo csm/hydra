@@ -328,6 +328,12 @@ fn verify_manifest(path: &Path, project_key: PublicKey) -> Result<(Envelope, Art
     Ok((envelope, reference(&bytes)))
 }
 
+/// The file reference and tokenizer pin of a verified sealed dataset.
+pub(crate) fn tokenizer_pin(path: &Path, project_key: PublicKey) -> Result<(ArtifactRef, Sha256)> {
+    let (envelope, reference) = verify_manifest(path, project_key)?;
+    Ok((reference, envelope.manifest.tokenizer_sha256))
+}
+
 pub(crate) fn training_shards(
     path: &Path,
     project_key: PublicKey,
@@ -884,7 +890,7 @@ pub(crate) fn synthetic_evaluation_fixture(
         evidence,
         intake_sha256: Sha256([0; 32]),
         recipe: RECIPE,
-        tokenizer_sha256: Sha256([0; 32]),
+        tokenizer_sha256: recipe::TOKENIZER_SHA256.parse()?,
         rows_per_shard: SHARD_ROWS,
         max_shard_bytes: recipe::MAX_SHARD_BYTES,
         max_record_bytes: recipe::MAX_RECORD_BYTES,

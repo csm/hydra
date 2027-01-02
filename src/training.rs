@@ -1,4 +1,5 @@
 pub(crate) mod adapter;
+mod compare;
 mod executor;
 
 pub(crate) use executor::{Executor, ExecutorOptions};
@@ -28,7 +29,7 @@ pub(crate) const MAX_ATTEMPTS: usize = training::MAX_ATTEMPTS as usize;
 pub(crate) const MAX_OUTPUT_BYTES: u64 = training::MAX_OUTPUT_PACKAGE_BYTES;
 
 const RECIPE: &[u8] = include_bytes!("../spikes/phase4-compatibility/pilot-recipe.json");
-const PARENT: &[u8] = include_bytes!("../spikes/phase4-compatibility/parent.json");
+pub(crate) const PARENT: &[u8] = include_bytes!("../spikes/phase4-compatibility/parent.json");
 const RUNNER: &[u8] = include_bytes!("../spikes/phase4-compatibility/pilot.py");
 const BUNDLE: &[(&str, &[u8])] = &[
     ("pilot.py", RUNNER),
@@ -103,6 +104,13 @@ pub(crate) enum Command {
         task: u64,
         /// New directory for the adapter files.
         output: PathBuf,
+    },
+    /// Compare two exported adapter directories and print canonical difference metrics.
+    Compare {
+        /// First exported adapter directory (reference for relative L2).
+        a: PathBuf,
+        /// Second exported adapter directory.
+        b: PathBuf,
     },
 }
 
@@ -196,6 +204,7 @@ impl Command {
                 }
                 print_json(&serde_json::json!({ "result": result, "descriptor": descriptor }))
             }
+            Self::Compare { a, b } => compare::run(&a, &b),
         }
     }
 }

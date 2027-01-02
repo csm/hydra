@@ -625,6 +625,16 @@ impl Coordinator {
         project: PublicKey,
         id: u64,
     ) -> Result<(Task, SignedResult)> {
+        let (task, result, _) = Self::training_history(root, project, id)?;
+        Ok((task, result))
+    }
+
+    /// The committed training result with every attempt ID leased for its task.
+    pub(crate) fn training_history(
+        root: &Path,
+        project: PublicKey,
+        id: u64,
+    ) -> Result<(Task, SignedResult, Vec<u64>)> {
         ensure!(
             root.join("artifacts").is_dir(),
             "coordinator artifact cache is missing"
@@ -642,7 +652,9 @@ impl Coordinator {
             task.recipe.training_assignment().is_some(),
             "task has no training recipe"
         );
-        Ok((task.clone(), result))
+        let task = task.clone();
+        let attempts = state.training_attempts.remove(&id).unwrap_or_default();
+        Ok((task, result, attempts))
     }
 
     fn observations_locked(&self, state: &State) -> Result<Vec<(SignedResult, Observation)>> {

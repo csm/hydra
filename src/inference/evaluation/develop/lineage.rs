@@ -13,23 +13,23 @@ use super::super::{Model, bounded, sha};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SeedLineage {
-    seed: u64,
-    training_input: ArtifactRef,
-    training_output: ArtifactRef,
-    merge_record_sha256: Sha256,
-    conversion_record_sha256: Sha256,
-    model_sha256: Sha256,
-    parent_sha256: Sha256,
-    parent_size: u64,
+pub(in crate::inference::evaluation) struct SeedLineage {
+    pub(in crate::inference::evaluation) seed: u64,
+    pub(in crate::inference::evaluation) training_input: ArtifactRef,
+    pub(in crate::inference::evaluation) training_output: ArtifactRef,
+    pub(in crate::inference::evaluation) merge_record_sha256: Sha256,
+    pub(in crate::inference::evaluation) conversion_record_sha256: Sha256,
+    pub(in crate::inference::evaluation) model_sha256: Sha256,
+    pub(in crate::inference::evaluation) parent_sha256: Sha256,
+    pub(in crate::inference::evaluation) parent_size: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::inference::evaluation) struct Lineage {
     version: u32,
-    dataset: ArtifactRef,
-    seeds: [SeedLineage; 2],
+    pub(in crate::inference::evaluation) dataset: ArtifactRef,
+    pub(in crate::inference::evaluation) seeds: [SeedLineage; 2],
 }
 
 impl Lineage {

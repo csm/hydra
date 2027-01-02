@@ -1,0 +1,520 @@
+#!/bin/bash
+set -euo pipefail
+
+# Idempotent EC2 L4 host preparation script for Hydra Phase 4 training.
+# Must be run with sudo on Ubuntu 24.04 x86-64.
+#
+# Expected upload directory layout:
+#   <bundle>/
+#     SHA256SUMS
+#     hydra
+#     launcher
+#     apparmor-hydra-phase4-launcher
+#     spikes/phase4-compatibility/{pilot.py,pilot-recipe.json,parent.json,stage.py,train.py,uv.lock,...}
+#
+# SHA256SUMS must cover every file listed above.
+
+readonly UV_VERSION="0.13.10"
+readonly UV_ARCHIVE_NAME="uv-x86_64-unknown-linux-gnu.tar.gz"
+readonly UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ARCHIVE_NAME}"
+readonly UV_ARCHIVE_SHA256="bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+
+readonly EXPECTED_PYTHON="3.12.16"
+readonly EXPECTED_TORCH="2.7.1+cu128"
+readonly EXPECTED_TRANSFORMERS="4.53.3"
+readonly EXPECTED_PEFT="0.16.0"
+readonly EXPECTED_ACCELERATE="1.8.1"
+readonly EXPECTED_SAFETENSORS="0.5.3"
+
+readonly SERVICE_USER="hydra-train"
+readonly SERVICE_UNIT="hydra-train-worker.service"
+readonly HYDRA_BIN="/usr/local/bin/hydra"
+readonly UV_BIN="/usr/local/bin/uv"
+readonly LAUNCHER_DIR="/usr/local/libexec/hydra-phase4"
+readonly LAUNCHER_PATH="${LAUNCHER_DIR}/launcher"
+readonly ETC_DIR="/etc/hydra-phase4"
+readonly LAUNCHER_CONF="${ETC_DIR}/launcher.conf"
+readonly HOST_CONF="${ETC_DIR}/host.conf"
+readonly UV_STAMP="${ETC_DIR}/uv.sha256"
+readonly APPARMOR_DST="/etc/apparmor.d/hydra-phase4-launcher"
+
+readonly DEFAULT_MIN_FREE_GIB_FRESH=30
+readonly DEFAULT_MIN_FREE_GIB_EXISTING=2
+readonly DEFAULT_TIMEOUT_SECONDS=600
+readonly DEFAULT_KILL_AFTER_SECONDS=3
+readonly DEFAULT_NPROC_LIMIT=512
+readonly DEFAULT_NOFILE_LIMIT=4096
+
+REQUIRED_FILES=(
+    "hydra"
+    "launcher"
+    "apparmor-hydra-phase4-launcher"
+    "spikes/phase4-compatibility/pilot.py"
+    "spikes/phase4-compatibility/pilot-recipe.json"
+    "spikes/phase4-compatibility/parent.json"
+    "spikes/phase4-compatibility/stage.py"
+    "spikes/phase4-compatibility/train.py"
+    "spikes/phase4-compatibility/uv.lock"
+)
+
+CLEANUP_DIRS=()
+cleanup() {
+    local d
+    for d in "${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}"; do
+        [[ -n "$d" ]] && rm -rf "$d"
+    done
+}
+trap cleanup EXIT
+
+die() {
+    printf 'setup: %s\n' "$1" >&2
+    exit 1
+}
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: sudo scripts/phase4-l4/setup --bundle <dir> --scratch <dir> [options]
+
+Options:
+  --bundle <dir>        Uploaded directory containing SHA256SUMS, hydra,
+                        launcher, and spikes/phase4-compatibility/.
+  --scratch <dir>       Pre-mounted NVMe scratch directory (e.g., /opt/dlami/nvme).
+  --min-free-gib <n>    Override minimum free space check in GiB.
+  --skip-apparmor       Do not install or load the AppArmor profile.
+  --help                Show this help.
+EOF
+    exit 2
+}
+
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+check_sha256_manifest() {
+    local bundle="$1"
+    local manifest="${bundle}/SHA256SUMS"
+    [[ -f "$manifest" && ! -L "$manifest" ]] || die "missing regular file: $manifest"
+
+    local line hash path
+    local seen_paths=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" ]] && continue
+        # Accept standard "sha256  path" or "sha256 *path".
+        [[ "$line" =~ ^([0-9a-f]{64})[[:space:]][[:space:]*](.+)$ ]] || die "malformed SHA256SUMS line: $line"
+        hash="${BASH_REMATCH[1]}"
+        path="${BASH_REMATCH[2]}"
+        [[ "$path" != /* ]] || die "absolute path forbidden in SHA256SUMS: $path"
+        [[ "$path" != ".." && "$path" != ../* && "$path" != */.. && "$path" != */../* ]] || die "parent traversal forbidden in SHA256SUMS: $path"
+        [[ "$path" != *$'\r'* ]] || die "CR character forbidden in SHA256SUMS: $path"
+        path="${path#./}"
+        [[ -f "${bundle}/${path}" && ! -L "${bundle}/${path}" ]] || die "missing or symlinked file listed in SHA256SUMS: $path"
+        seen_paths+="${path}"$'\n'
+    done < "$manifest"
+
+    local req
+    for req in "${REQUIRED_FILES[@]}"; do
+        printf '%s' "$seen_paths" | grep -Fxq "$req" || die "SHA256SUMS does not cover required file: $req"
+    done
+
+    (cd "$bundle" && sha256sum -c --strict SHA256SUMS >/dev/null) || die "SHA256SUMS verification failed"
+    printf 'Verified SHA256SUMS in %s\n' "$bundle"
+}
+
+free_gib() {
+    local dir="$1"
+    local avail_kb
+    avail_kb="$(df -Pk "$dir" | awk 'NR==2 {print $4}')"
+    [[ "$avail_kb" =~ ^[0-9]+$ ]] || die "could not determine free space on $dir"
+    echo $(( avail_kb / 1048576 ))
+}
+
+make_tree_readonly_world_readable() {
+    local dir="$1"
+    chown -R root:root "$dir"
+    # Use find so symlinks are never dereferenced or modified.
+    # Set executable files before non-executable files so -perm /111 is still intact.
+    find "$dir" -type d -exec chmod 0555 {} +
+    find "$dir" -type f -perm /111 -exec chmod 0555 {} +
+    find "$dir" -type f ! -perm /111 -exec chmod 0444 {} +
+}
+
+make_parent_readonly_world_readable() {
+    local dir="$1"
+    chown -R root:root "$dir"
+    chmod 0555 "$dir"
+    find "$dir" -mindepth 1 -maxdepth 1 -type f -exec chmod 0444 {} +
+}
+
+verify_training_env() {
+    local env_dir="$1"
+    local py="${env_dir}/bin/python"
+    [[ -x "$py" ]] || return 1
+    PYTHONNOUSERSITE=1 "$py" - "$EXPECTED_PYTHON" "$EXPECTED_TORCH" "$EXPECTED_TRANSFORMERS" "$EXPECTED_PEFT" "$EXPECTED_ACCELERATE" "$EXPECTED_SAFETENSORS" <<'PY' >/dev/null 2>&1
+import importlib.metadata
+import platform
+import sys
+
+exp_py, exp_torch, exp_tf, exp_peft, exp_acc, exp_st = sys.argv[1:7]
+if platform.python_version() != exp_py:
+    sys.exit(1)
+expected = {
+    "torch": exp_torch,
+    "transformers": exp_tf,
+    "peft": exp_peft,
+    "accelerate": exp_acc,
+    "safetensors": exp_st,
+}
+actual = {name: importlib.metadata.version(name) for name in expected}
+if actual != expected:
+    sys.exit(1)
+PY
+}
+
+install_uv() {
+    local current_bin_hash=""
+    if [[ -x "$UV_BIN" && -f "$UV_STAMP" ]]; then
+        current_bin_hash="$(sha256sum "$UV_BIN" | awk '{print $1}')"
+        local recorded_archive="" recorded_bin=""
+        recorded_archive="$(awk -F= '$1=="archive_sha256"{print $2}' "$UV_STAMP")"
+        recorded_bin="$(awk -F= '$1=="binary_sha256"{print $2}' "$UV_STAMP")"
+        if [[ "$recorded_archive" == "$UV_ARCHIVE_SHA256" && "$recorded_bin" == "$current_bin_hash" ]]; then
+            local ver
+            ver="$("$UV_BIN" --version 2>/dev/null || true)"
+            if [[ "$ver" == "uv ${UV_VERSION}"* ]]; then
+                printf 'uv %s already installed and verified\n' "$UV_VERSION"
+                return 0
+            fi
+        fi
+    fi
+
+    local tmp
+    tmp="$(mktemp -d)"
+    CLEANUP_DIRS+=("$tmp")
+    printf 'Downloading uv %s...\n' "$UV_VERSION"
+    curl -fsSL --retry 3 -o "${tmp}/${UV_ARCHIVE_NAME}" "$UV_URL"
+    printf '%s  %s\n' "$UV_ARCHIVE_SHA256" "${tmp}/${UV_ARCHIVE_NAME}" | sha256sum -c --strict - >/dev/null \
+        || die "uv archive SHA-256 verification failed"
+    tar -xzf "${tmp}/${UV_ARCHIVE_NAME}" -C "$tmp"
+    local extracted
+    extracted="$(find "$tmp" -maxdepth 3 -type f -name uv | head -n 1)"
+    [[ -n "$extracted" && -f "$extracted" ]] || die "uv binary not found in archive"
+    install -o root -g root -m 0755 "$extracted" "$UV_BIN"
+    local bin_hash
+    bin_hash="$(sha256sum "$UV_BIN" | awk '{print $1}')"
+    {
+        printf 'version=%s\n' "$UV_VERSION"
+        printf 'archive_sha256=%s\n' "$UV_ARCHIVE_SHA256"
+        printf 'binary_sha256=%s\n' "$bin_hash"
+    } > "${UV_STAMP}.tmp"
+    install -o root -g root -m 0644 "${UV_STAMP}.tmp" "$UV_STAMP"
+    rm -f "${UV_STAMP}.tmp"
+    rm -rf "$tmp"
+    printf 'Installed uv %s (binary sha256 %s)\n' "$UV_VERSION" "$bin_hash"
+}
+
+ensure_service_user() {
+    local home_dir="$1"
+    if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+        useradd --system --user-group --no-create-home --home-dir "$home_dir" --shell /usr/sbin/nologin "$SERVICE_USER"
+        printf 'Created system user %s\n' "$SERVICE_USER"
+    fi
+    local grp
+    for grp in video render; do
+        if getent group "$grp" >/dev/null 2>&1; then
+            usermod -aG "$grp" "$SERVICE_USER"
+        fi
+    done
+}
+
+install_apparmor_profile() {
+    local bundle="$1"
+    local skip="$2"
+    if [[ "$skip" -eq 1 ]]; then
+        printf 'Skipping AppArmor profile installation (--skip-apparmor)\n'
+        return 0
+    fi
+    local restrict="absent"
+    if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+        restrict="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+    fi
+    local aa_enabled="N"
+    if [[ -r /sys/module/apparmor/parameters/enabled ]]; then
+        aa_enabled="$(cat /sys/module/apparmor/parameters/enabled)"
+    fi
+    if [[ "$aa_enabled" != "Y" ]]; then
+        printf 'AppArmor not enabled; skipping profile installation\n'
+        return 0
+    fi
+    if ! command -v apparmor_parser >/dev/null 2>&1; then
+        if [[ "$restrict" == "1" ]]; then
+            die "kernel.apparmor_restrict_unprivileged_userns=1 but apparmor_parser is missing"
+        fi
+        printf 'apparmor_parser not installed; skipping profile installation\n'
+        return 0
+    fi
+    local src="${bundle}/apparmor-hydra-phase4-launcher"
+    install -d -o root -g root -m 0755 /etc/apparmor.d
+    install -o root -g root -m 0644 "$src" "$APPARMOR_DST"
+    apparmor_parser -r "$APPARMOR_DST"
+    printf 'Installed and loaded AppArmor profile %s (restrict_unprivileged_userns=%s)\n' "$APPARMOR_DST" "$restrict"
+}
+
+write_host_log() {
+    local log_path="$1"
+    local latest_link="$2"
+    local free_before="$3"
+    local free_after="$4"
+    local install_dir="$5"
+    local env_dir="$6"
+    local parent_dir="$7"
+    local spike_dir="$8"
+    {
+        printf '=== Hydra Phase 4 L4 Setup Log ===\n'
+        printf 'timestamp_utc: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'hostname: %s\n' "$(hostname)"
+        printf 'install_dir: %s\n' "$install_dir"
+        printf 'scratch_free_gib_before: %s\n' "$free_before"
+        printf 'scratch_free_gib_after: %s\n' "$free_after"
+        printf '\n--- Kernel ---\n'
+        uname -a
+        printf '\n--- OS Release ---\n'
+        cat /etc/os-release
+        printf '\n--- AppArmor ---\n'
+        if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            printf 'kernel.apparmor_restrict_unprivileged_userns=%s\n' "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+        else
+            printf 'kernel.apparmor_restrict_unprivileged_userns=absent\n'
+        fi
+        if [[ -f "$APPARMOR_DST" ]]; then
+            printf 'profile_installed=%s\n' "$APPARMOR_DST"
+        else
+            printf 'profile_installed=no\n'
+        fi
+        printf '\n--- nvidia-smi ---\n'
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            nvidia-smi 2>&1 || printf 'nvidia-smi exited non-zero\n'
+        else
+            printf 'unavailable (nvidia-smi not found)\n'
+        fi
+        printf '\n--- Tool & Python Versions ---\n'
+        printf 'uv: %s\n' "$("$UV_BIN" --version 2>&1 || printf 'unavailable')"
+        printf 'python: %s\n' "$("${env_dir}/bin/python" --version 2>&1 || printf 'unavailable')"
+        PYTHONNOUSERSITE=1 "${env_dir}/bin/python" - <<'PY' 2>&1 || true
+import importlib.metadata, platform, torch
+print(f"platform={platform.platform()}")
+print(f"python_version={platform.python_version()}")
+print(f"torch_cuda={torch.version.cuda}")
+for name in ("torch", "transformers", "peft", "accelerate", "safetensors"):
+    print(f"pkg.{name}={importlib.metadata.version(name)}")
+PY
+        printf '\n--- File Digests (SHA-256) ---\n'
+        printf 'uv_archive_%s=%s\n' "$UV_VERSION" "$UV_ARCHIVE_SHA256"
+        local f
+        for f in \
+            "$HYDRA_BIN" \
+            "$LAUNCHER_PATH" \
+            "$UV_BIN" \
+            "$LAUNCHER_CONF" \
+            "$HOST_CONF" \
+            "${spike_dir}/pilot.py" \
+            "${spike_dir}/pilot-recipe.json" \
+            "${spike_dir}/parent.json" \
+            "${spike_dir}/stage.py" \
+            "${spike_dir}/train.py" \
+            "${spike_dir}/uv.lock" \
+            "${parent_dir}/config.json" \
+            "${parent_dir}/tokenizer.json" \
+            "${parent_dir}/model.safetensors"; do
+            if [[ -f "$f" ]]; then
+                sha256sum "$f"
+            fi
+        done
+        if [[ -f "$APPARMOR_DST" ]]; then
+            sha256sum "$APPARMOR_DST"
+        fi
+    } > "$log_path"
+    chmod 0644 "$log_path"
+    ln -sfn "$log_path" "$latest_link"
+    printf 'Wrote host log: %s\n' "$log_path"
+}
+
+main() {
+    local bundle=""
+    local scratch=""
+    local min_free_gib=""
+    local skip_apparmor=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --bundle)
+                [[ $# -ge 2 ]] || die "--bundle requires a directory"
+                bundle="$2"
+                shift 2
+                ;;
+            --scratch)
+                [[ $# -ge 2 ]] || die "--scratch requires a directory"
+                scratch="$2"
+                shift 2
+                ;;
+            --min-free-gib)
+                [[ $# -ge 2 ]] || die "--min-free-gib requires a positive integer"
+                min_free_gib="$2"
+                shift 2
+                ;;
+            --skip-apparmor)
+                skip_apparmor=1
+                shift
+                ;;
+            --help|-h)
+                usage
+                ;;
+            *)
+                die "unknown option: $1"
+                ;;
+        esac
+    done
+
+    [[ "$EUID" -eq 0 ]] || die "run with sudo (must be root)"
+    [[ -n "$bundle" && -n "$scratch" ]] || usage
+    [[ "$(uname -s)" == "Linux" ]] || die "Linux is required"
+    [[ "$(uname -m)" == "x86_64" ]] || die "pinned uv digest targets x86_64 Linux (found $(uname -m))"
+    if systemctl is-active --quiet "$SERVICE_UNIT" 2>/dev/null; then
+        die "$SERVICE_UNIT is active; stop it before running setup"
+    fi
+
+    for cmd in sha256sum curl tar install df id useradd usermod getent stat find chmod chown awk grep sed mktemp realpath systemctl systemd-run uname date hostname; do
+        require_cmd "$cmd"
+    done
+
+    bundle="$(realpath -e "$bundle")" || die "bundle directory does not exist: $bundle"
+    scratch="$(realpath -e "$scratch")" || die "scratch directory does not exist: $scratch"
+    [[ -d "$bundle" ]] || die "bundle is not a directory: $bundle"
+    [[ -d "$scratch" ]] || die "scratch is not a directory: $scratch"
+
+    check_sha256_manifest "$bundle"
+
+    local install_dir="${scratch}/hydra-phase4"
+    local env_dir="${install_dir}/env"
+    local python_dir="${install_dir}/python"
+    local parent_dir="${install_dir}/parent"
+    local spike_dir="${install_dir}/spikes/phase4-compatibility"
+    local state_dir="${install_dir}/state"
+    local logs_dir="${install_dir}/logs"
+
+    local required_gib="$DEFAULT_MIN_FREE_GIB_FRESH"
+    if [[ -d "$env_dir" && -d "$parent_dir" ]]; then
+        required_gib="$DEFAULT_MIN_FREE_GIB_EXISTING"
+    fi
+    if [[ -n "$min_free_gib" ]]; then
+        [[ "$min_free_gib" =~ ^[1-9][0-9]*$ ]] || die "--min-free-gib must be a positive integer"
+        required_gib="$min_free_gib"
+    fi
+
+    local free_before
+    free_before="$(free_gib "$scratch")"
+    (( free_before >= required_gib )) \
+        || die "insufficient free space on $scratch: ${free_before} GiB free, need at least ${required_gib} GiB"
+    printf 'Scratch free space check passed: %s GiB free on %s (minimum %s GiB)\n' "$free_before" "$scratch" "$required_gib"
+
+    install -d -o root -g root -m 0755 "$install_dir" "${install_dir}/spikes" "$logs_dir" "$ETC_DIR" "$LAUNCHER_DIR"
+    ensure_service_user "${state_dir}/home"
+
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$state_dir" "${state_dir}/cache" "${state_dir}/home" "${state_dir}/tmp"
+
+    install_uv
+
+    install -o root -g root -m 0755 "${bundle}/hydra" "$HYDRA_BIN"
+    # Mode 0750 root:hydra-train restricts the AppArmor userns profile to hydra-train (and root).
+    install -o root -g "$SERVICE_USER" -m 0750 "${bundle}/launcher" "$LAUNCHER_PATH"
+
+    # Stage spikes/phase4-compatibility cleanly (read-only after install).
+    local spike_tmp="${install_dir}/spikes/.phase4-compatibility.tmp.$$"
+    rm -rf "$spike_tmp"
+    cp -a "${bundle}/spikes/phase4-compatibility" "$spike_tmp"
+    make_tree_readonly_world_readable "$spike_tmp"
+    if [[ -d "$spike_dir" ]]; then
+        local old_spike="${install_dir}/spikes/.phase4-compatibility.old.$$"
+        mv "$spike_dir" "$old_spike"
+        mv "$spike_tmp" "$spike_dir"
+        chmod -R u+w "$old_spike"
+        rm -rf "$old_spike"
+    else
+        mv "$spike_tmp" "$spike_dir"
+    fi
+
+    {
+        printf 'PYTHON_BIN=%s/bin/python\n' "$env_dir"
+        printf 'TIMEOUT_SECONDS=%s\n' "$DEFAULT_TIMEOUT_SECONDS"
+        printf 'KILL_AFTER_SECONDS=%s\n' "$DEFAULT_KILL_AFTER_SECONDS"
+        printf 'NPROC_LIMIT=%s\n' "$DEFAULT_NPROC_LIMIT"
+        printf 'NOFILE_LIMIT=%s\n' "$DEFAULT_NOFILE_LIMIT"
+    } > "${LAUNCHER_CONF}.tmp"
+    install -o root -g root -m 0644 "${LAUNCHER_CONF}.tmp" "$LAUNCHER_CONF"
+    rm -f "${LAUNCHER_CONF}.tmp"
+
+    {
+        printf 'SCRATCH_DIR=%s\n' "$scratch"
+        printf 'INSTALL_DIR=%s\n' "$install_dir"
+        printf 'ENV_DIR=%s\n' "$env_dir"
+        printf 'PYTHON_DIR=%s\n' "$python_dir"
+        printf 'PARENT_DIR=%s\n' "$parent_dir"
+        printf 'SPIKE_DIR=%s\n' "$spike_dir"
+        printf 'STATE_DIR=%s\n' "$state_dir"
+        printf 'CACHE_DIR=%s/cache\n' "$state_dir"
+        printf 'LAUNCHER=%s\n' "$LAUNCHER_PATH"
+        printf 'HYDRA_BIN=%s\n' "$HYDRA_BIN"
+        printf 'SERVICE_USER=%s\n' "$SERVICE_USER"
+        printf 'SERVICE_UNIT=%s\n' "$SERVICE_UNIT"
+    } > "${HOST_CONF}.tmp"
+    install -o root -g root -m 0644 "${HOST_CONF}.tmp" "$HOST_CONF"
+    rm -f "${HOST_CONF}.tmp"
+
+    install_apparmor_profile "$bundle" "$skip_apparmor"
+
+    if [[ -d "$env_dir" ]] && verify_training_env "$env_dir"; then
+        printf 'Locked training environment already verified in %s\n' "$env_dir"
+    else
+        if [[ -e "$env_dir" ]]; then
+            printf 'Existing training env in %s failed verification; rebuilding\n' "$env_dir"
+            chmod -R u+w "$env_dir" 2>/dev/null || true
+            rm -rf "$env_dir"
+        fi
+        if [[ -d "$python_dir" ]]; then
+            chmod -R u+w "$python_dir" 2>/dev/null || true
+        fi
+        install -d -o root -g root -m 0755 "$python_dir"
+        local uv_cache="${install_dir}/.uv-cache.$$"
+        install -d -o root -g root -m 0700 "$uv_cache"
+        # UV_PYTHON_INSTALL_DIR puts CPython 3.12.16 on scratch instead of /root,
+        # which would be unreadable by hydra-train and hidden by ProtectHome=yes.
+        UV_PROJECT_ENVIRONMENT="$env_dir" \
+        UV_PYTHON_INSTALL_DIR="$python_dir" \
+        UV_CACHE_DIR="$uv_cache" \
+            "$UV_BIN" sync --project "$spike_dir" --python "$EXPECTED_PYTHON" --locked --extra training
+        rm -rf "$uv_cache"
+        verify_training_env "$env_dir" || die "installed training environment failed version verification"
+    fi
+    make_tree_readonly_world_readable "$python_dir"
+    make_tree_readonly_world_readable "$env_dir"
+
+    if [[ -d "$parent_dir" ]]; then
+        PYTHONNOUSERSITE=1 "${env_dir}/bin/python" "${spike_dir}/stage.py" verify "$parent_dir" \
+            || die "existing parent directory failed verification: $parent_dir"
+    else
+        PYTHONNOUSERSITE=1 "${env_dir}/bin/python" "${spike_dir}/stage.py" fetch "$parent_dir"
+    fi
+    make_parent_readonly_world_readable "$parent_dir"
+
+    local free_after
+    free_after="$(free_gib "$scratch")"
+    local log_path="${logs_dir}/setup-$(date -u +%Y%m%dT%H%M%SZ).log"
+    write_host_log "$log_path" "${logs_dir}/setup-latest.log" "$free_before" "$free_after" "$install_dir" "$env_dir" "$parent_dir" "$spike_dir"
+
+    printf 'Setup complete.\n'
+    printf '  launcher: %s\n' "$LAUNCHER_PATH"
+    printf '  parent:   %s\n' "$parent_dir"
+    printf '  state:    %s\n' "$state_dir"
+    printf '  log:      %s\n' "$log_path"
+}
+
+main "$@"

@@ -244,17 +244,41 @@ impl DevEvidence {
             derived.canonical()? == record,
             "selection record differs from the record derived from the development evidence"
         );
+        let (_, lineage) = self.load_run(derived.run)?;
+        Ok(lineage.map(|lineage| lineage.parent()))
+    }
+
+    /// The selection derived from this evidence, with the signed lineage of its run.
+    pub(super) fn signed_lineage(
+        &self,
+        project: PublicKey,
+        manifest: &std::path::Path,
+    ) -> Result<(Selection, Binding, lineage::Lineage)> {
+        let selection = select(
+            self.development_stage.clone(),
+            project,
+            manifest.to_owned(),
+            self.development_cache.clone(),
+            self.development_coordinators.clone(),
+        )?;
+        let (binding, lineage) = self.load_run(selection.run)?;
+        let lineage = lineage.context(
+            "development run has no signed lineage (v1); a candidate needs a v2 development run",
+        )?;
+        Ok((selection, binding, lineage))
+    }
+
+    fn load_run(&self, run: ArtifactRef) -> Result<(Binding, Option<lineage::Lineage>)> {
         ensure!(
-            derived.run.size > 0 && derived.run.size <= 1024 * 1024,
+            run.size > 0 && run.size <= 1024 * 1024,
             "development run outside bounds"
         );
         let cache = Cache::open(self.development_stage.join("artifacts"))?;
         let mut bytes = Vec::new();
-        cache.copy_verified(derived.run, &mut bytes)?;
+        cache.copy_verified(run, &mut bytes)?;
         let binding: Binding = serde_json::from_slice(&bytes)?;
-        Ok(binding
-            .verified_lineage(&cache)?
-            .map(|lineage| lineage.parent()))
+        let lineage = binding.verified_lineage(&cache)?;
+        Ok((binding, lineage))
     }
 }
 
@@ -481,12 +505,12 @@ pub(super) struct Selection {
     version: u16,
     dataset: ArtifactRef,
     protocol: ArtifactRef,
-    run: ArtifactRef,
+    pub(super) run: ArtifactRef,
     catalogs: Vec<ArtifactRef>,
     /// The last development catalog generation. Test generations must be higher.
     last_generation: u64,
     seeds: Vec<SeedScore>,
-    selected_seed: u32,
+    pub(super) selected_seed: u32,
     selected_model_sha256: Sha256,
 }
 
@@ -500,7 +524,7 @@ impl Selection {
     }
 
     /// Canonical bytes: pretty JSON with a final LF, the same bytes `select` prints.
-    fn canonical(&self) -> Result<Vec<u8>> {
+    pub(super) fn canonical(&self) -> Result<Vec<u8>> {
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
         Ok(bytes)
@@ -739,6 +763,15 @@ pub(super) mod tests {
         }
 
         pub(crate) fn stage_dev(&self, name: &str, preflight: &Path) -> Result<Inventory> {
+            self.stage_dev_with(name, preflight, None)
+        }
+
+        pub(crate) fn stage_dev_with(
+            &self,
+            name: &str,
+            preflight: &Path,
+            evidence: Option<(&Path, &[PathBuf], &[PathBuf])>,
+        ) -> Result<Inventory> {
             stage_develop(
                 &self.dev_export,
                 &self.key,
@@ -750,14 +783,23 @@ pub(super) mod tests {
                 self.profiles.clone(),
                 self.worker_keys.clone(),
                 1,
-                None,
+                evidence,
             )
         }
 
         /// Stage and serve both seeds. Each seed answers its first `correct` rows correctly,
         /// in selection order. Returns the stage and the four coordinators.
         pub(crate) fn develop(&self, correct: [usize; 2]) -> (PathBuf, Vec<PathBuf>) {
-            self.stage_dev("dev-stage", &self.dev_preflight(Some("development")))
+            self.develop_with(correct, None)
+        }
+
+        pub(crate) fn develop_with(
+            &self,
+            correct: [usize; 2],
+            evidence: Option<(&Path, &[PathBuf], &[PathBuf])>,
+        ) -> (PathBuf, Vec<PathBuf>) {
+            let preflight = self.dev_preflight(Some("development"));
+            self.stage_dev_with("dev-stage", &preflight, evidence)
                 .unwrap();
             let stage = self.path("dev-stage");
             let order: Vec<u32> = self.dev_export.rows.iter().map(|r| r.row as u32).collect();
@@ -814,7 +856,14 @@ pub(super) mod tests {
 
         /// Run development with seed 42 and seed 43 tied, so seed 42 is selected.
         pub(crate) fn locked(&self) -> Locked {
-            let (stage, coordinators) = self.develop([20, 20]);
+            self.locked_with(None)
+        }
+
+        pub(crate) fn locked_with(
+            &self,
+            lineage: Option<(&Path, &[PathBuf], &[PathBuf])>,
+        ) -> Locked {
+            let (stage, coordinators) = self.develop_with([20, 20], lineage);
             let selection = self.select(&stage, &coordinators).unwrap();
             assert_eq!(selection.selected_seed, 42);
             let record = self.write("selection.json", &selection.canonical().unwrap());
@@ -917,6 +966,14 @@ pub(super) mod tests {
 
         /// Stage and serve the six test catalogs for the selected candidate.
         pub(crate) fn test_run(&self, locked: &Locked) -> (PathBuf, Vec<PathBuf>) {
+            self.test_run_answering(locked, &|_, _, _| "FINAL: 1".into())
+        }
+
+        pub(crate) fn test_run_answering(
+            &self,
+            locked: &Locked,
+            answer: &dyn Fn(&str, u32, usize) -> String,
+        ) -> (PathBuf, Vec<PathBuf>) {
             self.stage_test(
                 "test-stage",
                 b"seed 42 bytes",
@@ -941,7 +998,7 @@ pub(super) mod tests {
                 &self.workers,
                 &names,
                 self.runner,
-                &|_, _, _| "FINAL: 1".into(),
+                answer,
             )
             .unwrap();
             (stage, coordinators)

@@ -1,0 +1,374 @@
+#!/bin/bash
+set -euo pipefail
+
+# Manage the Hydra Phase 4 training worker systemd service under hydra-train.
+# Uses systemd-run directly over D-Bus so arguments containing spaces, quotes,
+# or shell metacharacters pass through unchanged with zero shell eval.
+
+HOST_CONF="/etc/hydra-phase4/host.conf"
+
+MEMORY_MAX="16G"
+MEMORY_SWAP_MAX="0"
+TASKS_MAX="1024"
+LIMIT_NOFILE="8192"
+TIMEOUT_STOP_SEC="30s"
+
+die() {
+    printf 'worker: %s\n' "$1" >&2
+    exit 1
+}
+
+usage() {
+    cat >&2 <<'EOF'
+Usage:
+  sudo scripts/phase4-l4/worker keygen
+  sudo scripts/phase4-l4/worker preflight [--cuda-visible-devices <val>]
+  sudo scripts/phase4-l4/worker start <project-key> <publisher-endpoint-id> [options]
+  sudo scripts/phase4-l4/worker status
+  sudo scripts/phase4-l4/worker stop
+
+Start options (transport policy is required; there is no silent default):
+  --path-policy <relay-only|any>           Explicit Iroh path policy (non-loopback).
+  --relay-url <https://...>                Self-hosted Iroh relay URL.
+  --lookup-url <https://.../pkarr>         Self-hosted pkarr lookup URL.
+  --ca <path>                              Additional trusted root CA PEM.
+  --allow-public-services                  Allow n0 public relay/lookup (synthetic only).
+  --loopback                               Localhost-only mode (conflicts with hosted flags).
+  --loopback-peer <socket>                 Publisher socket in loopback mode.
+  --standby-loopback-peer <socket>         Standby socket in loopback mode.
+  --coordinator-loopback-peer <id=socket>  Additional coordinator socket (repeatable).
+  --authority <path>                       Project-signed authority record JSON.
+  --once                                   Process at most one task and exit.
+  --observe-claims                         Emit validated claim observations to stderr.
+  --max-input-bytes <n>                    Maximum input artifact size in bytes.
+  --cuda-visible-devices <val>             Explicit CUDA_VISIBLE_DEVICES for worker/trainer.
+EOF
+    exit 2
+}
+
+load_host_config() {
+    [[ -f "$HOST_CONF" && ! -L "$HOST_CONF" ]] || die "missing host config: $HOST_CONF (run setup first)"
+    local owner mode
+    owner="$(stat -c '%u' "$HOST_CONF")"
+    mode="$(stat -c '%a' "$HOST_CONF")"
+    [[ "$owner" == "0" ]] || die "host config must be owned by root: $HOST_CONF"
+    (( (8#$mode & 0022) == 0 )) || die "host config must not be group/world writable: $HOST_CONF"
+
+    local line key value
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *=* ]] || die "invalid line in $HOST_CONF"
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "$key" in
+            SCRATCH_DIR) SCRATCH_DIR="$value" ;;
+            INSTALL_DIR) INSTALL_DIR="$value" ;;
+            ENV_DIR) ENV_DIR="$value" ;;
+            PYTHON_DIR) PYTHON_DIR="$value" ;;
+            PARENT_DIR) PARENT_DIR="$value" ;;
+            SPIKE_DIR) SPIKE_DIR="$value" ;;
+            STATE_DIR) STATE_DIR="$value" ;;
+            CACHE_DIR) CACHE_DIR="$value" ;;
+            LAUNCHER) LAUNCHER="$value" ;;
+            HYDRA_BIN) HYDRA_BIN="$value" ;;
+            SERVICE_USER) SERVICE_USER="$value" ;;
+            SERVICE_UNIT) SERVICE_UNIT="$value" ;;
+            *) die "unknown key in $HOST_CONF: $key" ;;
+        esac
+    done < "$HOST_CONF"
+
+    local var
+    for var in STATE_DIR CACHE_DIR PARENT_DIR SPIKE_DIR LAUNCHER HYDRA_BIN SERVICE_USER SERVICE_UNIT; do
+        [[ -n "${!var:-}" ]] || die "missing $var in $HOST_CONF"
+    done
+}
+
+build_systemd_props() {
+    local cuda_visible="${1:-}"
+    SYSTEMD_PROPS=(
+        "--property=User=${SERVICE_USER}"
+        "--property=Group=${SERVICE_USER}"
+        "--property=WorkingDirectory=${STATE_DIR}/tmp"
+        "--property=MemoryMax=${MEMORY_MAX}"
+        "--property=MemorySwapMax=${MEMORY_SWAP_MAX}"
+        "--property=TasksMax=${TASKS_MAX}"
+        "--property=LimitNOFILE=${LIMIT_NOFILE}"
+        "--property=NoNewPrivileges=yes"
+        "--property=PrivateTmp=yes"
+        "--property=ProtectSystem=strict"
+        "--property=ProtectHome=yes"
+        "--property=ReadWritePaths=${STATE_DIR}"
+        "--property=ReadOnlyPaths=${PARENT_DIR}"
+        "--property=KillMode=control-group"
+        "--property=KillSignal=SIGTERM"
+        "--property=TimeoutStopSec=${TIMEOUT_STOP_SEC}"
+        "--property=Restart=no"
+        "--setenv=PATH=/usr/local/bin:/usr/bin:/bin"
+        "--setenv=HOME=${STATE_DIR}/home"
+        "--setenv=TMPDIR=${STATE_DIR}/tmp"
+        "--setenv=PYTHONNOUSERSITE=1"
+    )
+    local extra_groups=""
+    local grp
+    for grp in video render; do
+        if getent group "$grp" >/dev/null 2>&1; then
+            extra_groups+="${extra_groups:+ }${grp}"
+        fi
+    done
+    if [[ -n "$extra_groups" ]]; then
+        SYSTEMD_PROPS+=("--property=SupplementaryGroups=${extra_groups}")
+    fi
+    if [[ -n "$cuda_visible" ]]; then
+        SYSTEMD_PROPS+=("--setenv=CUDA_VISIBLE_DEVICES=${cuda_visible}")
+    fi
+}
+
+cmd_keygen() {
+    [[ $# -eq 0 ]] || die "keygen takes no arguments"
+    local key_file="${STATE_DIR}/worker.key"
+    [[ ! -e "$key_file" && ! -L "$key_file" ]] || die "worker key already exists at $key_file (refusing to overwrite)"
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$STATE_DIR"
+    systemd-run --wait --pipe --collect --quiet \
+        --property="User=${SERVICE_USER}" \
+        --property="Group=${SERVICE_USER}" \
+        --property="WorkingDirectory=${STATE_DIR}" \
+        --property="NoNewPrivileges=yes" \
+        --property="PrivateTmp=yes" \
+        --property="ProtectSystem=strict" \
+        --property="ProtectHome=yes" \
+        --property="ReadWritePaths=${STATE_DIR}" \
+        --property="UMask=0077" \
+        -- "$HYDRA_BIN" keygen "$key_file"
+    chmod 0600 "$key_file"
+    chown "${SERVICE_USER}:${SERVICE_USER}" "$key_file"
+}
+
+cmd_preflight() {
+    local cuda_visible=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cuda-visible-devices)
+                [[ $# -ge 2 ]] || die "--cuda-visible-devices requires a value"
+                cuda_visible="$2"
+                shift 2
+                ;;
+            *)
+                die "unknown preflight option: $1"
+                ;;
+        esac
+    done
+    build_systemd_props "$cuda_visible"
+    exec systemd-run --wait --pipe --collect \
+        "${SYSTEMD_PROPS[@]}" \
+        -- "$LAUNCHER" -B "${SPIKE_DIR}/pilot.py" --parent "$PARENT_DIR" --preflight --device cuda
+}
+
+cmd_start() {
+    [[ $# -ge 2 ]] || usage
+    local project_key="$1"
+    local publisher="$2"
+    shift 2
+
+    local path_policy=""
+    local loopback=0
+    local relay_url=""
+    local lookup_url=""
+    local ca_path=""
+    local allow_public=0
+    local loopback_peer=""
+    local standby_loopback_peer=""
+    local coordinator_loopback_peers=()
+    local authority=""
+    local once=0
+    local observe_claims=0
+    local max_input_bytes=""
+    local cuda_visible=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --path-policy)
+                [[ $# -ge 2 ]] || die "--path-policy requires relay-only or any"
+                path_policy="$2"
+                shift 2
+                ;;
+            --relay-url)
+                [[ $# -ge 2 ]] || die "--relay-url requires a URL"
+                relay_url="$2"
+                shift 2
+                ;;
+            --lookup-url)
+                [[ $# -ge 2 ]] || die "--lookup-url requires a URL"
+                lookup_url="$2"
+                shift 2
+                ;;
+            --ca)
+                [[ $# -ge 2 ]] || die "--ca requires a path"
+                ca_path="$2"
+                shift 2
+                ;;
+            --allow-public-services)
+                allow_public=1
+                shift
+                ;;
+            --loopback)
+                loopback=1
+                shift
+                ;;
+            --loopback-peer)
+                [[ $# -ge 2 ]] || die "--loopback-peer requires a socket"
+                loopback_peer="$2"
+                shift 2
+                ;;
+            --standby-loopback-peer)
+                [[ $# -ge 2 ]] || die "--standby-loopback-peer requires a socket"
+                standby_loopback_peer="$2"
+                shift 2
+                ;;
+            --coordinator-loopback-peer)
+                [[ $# -ge 2 ]] || die "--coordinator-loopback-peer requires ENDPOINT=SOCKET"
+                coordinator_loopback_peers+=("$2")
+                shift 2
+                ;;
+            --authority)
+                [[ $# -ge 2 ]] || die "--authority requires a path"
+                authority="$2"
+                shift 2
+                ;;
+            --once)
+                once=1
+                shift
+                ;;
+            --observe-claims)
+                observe_claims=1
+                shift
+                ;;
+            --max-input-bytes)
+                [[ $# -ge 2 ]] || die "--max-input-bytes requires a positive integer"
+                max_input_bytes="$2"
+                shift 2
+                ;;
+            --cuda-visible-devices)
+                [[ $# -ge 2 ]] || die "--cuda-visible-devices requires a value"
+                cuda_visible="$2"
+                shift 2
+                ;;
+            *)
+                die "unknown start option: $1"
+                ;;
+        esac
+    done
+
+    # Enforce explicit transport policy (no silent default).
+    if [[ "$loopback" -eq 1 ]]; then
+        [[ -z "$path_policy" && -z "$relay_url" && -z "$lookup_url" && -z "$ca_path" && "$allow_public" -eq 0 ]] \
+            || die "--loopback conflicts with --path-policy, --relay-url, --lookup-url, --ca, and --allow-public-services"
+    else
+        case "$path_policy" in
+            relay-only|any) ;;
+            "")
+                die "explicit --path-policy <relay-only|any> (or --loopback) is required"
+                ;;
+            *)
+                die "invalid --path-policy: $path_policy (expected relay-only or any)"
+                ;;
+        esac
+        [[ -n "$relay_url" ]] || die "--relay-url is required unless --loopback is set"
+        [[ -n "$lookup_url" ]] || die "--lookup-url is required unless --loopback is set"
+        [[ -z "$loopback_peer" && -z "$standby_loopback_peer" && "${#coordinator_loopback_peers[@]}" -eq 0 ]] \
+            || die "loopback peer flags require --loopback"
+    fi
+
+    if [[ -n "$max_input_bytes" ]]; then
+        [[ "$max_input_bytes" =~ ^[1-9][0-9]*$ ]] || die "--max-input-bytes must be a positive integer"
+    fi
+
+    local key_file="${STATE_DIR}/worker.key"
+    [[ -f "$key_file" && ! -L "$key_file" ]] || die "worker key not found at $key_file (run: sudo $0 keygen)"
+    local key_owner
+    key_owner="$(stat -c '%U' "$key_file")"
+    [[ "$key_owner" == "$SERVICE_USER" ]] || die "worker key must be owned by $SERVICE_USER (found $key_owner)"
+
+    if systemctl is-active --quiet "$SERVICE_UNIT"; then
+        die "$SERVICE_UNIT is already active (stop it first)"
+    fi
+    systemctl reset-failed "$SERVICE_UNIT" 2>/dev/null || true
+
+    local replay_state="${STATE_DIR}/replay-state"
+    local args=(
+        work-remote
+        "$project_key"
+        "$publisher"
+        "$replay_state"
+        "$key_file"
+        "$CACHE_DIR"
+        --training-python "$LAUNCHER"
+        --training-parent "$PARENT_DIR"
+    )
+    if [[ "$loopback" -eq 1 ]]; then
+        args+=(--loopback)
+        [[ -n "$loopback_peer" ]] && args+=(--loopback-peer "$loopback_peer")
+        [[ -n "$standby_loopback_peer" ]] && args+=(--standby-loopback-peer "$standby_loopback_peer")
+        local peer
+        for peer in "${coordinator_loopback_peers[@]+"${coordinator_loopback_peers[@]}"}"; do
+            args+=(--coordinator-loopback-peer "$peer")
+        done
+    else
+        args+=(--path-policy "$path_policy" --relay-url "$relay_url" --lookup-url "$lookup_url")
+        [[ -n "$ca_path" ]] && args+=(--ca "$ca_path")
+        [[ "$allow_public" -eq 1 ]] && args+=(--allow-public-services)
+    fi
+    [[ -n "$authority" ]] && args+=(--authority "$authority")
+    [[ "$once" -eq 1 ]] && args+=(--once)
+    [[ "$observe_claims" -eq 1 ]] && args+=(--observe-claims)
+    [[ -n "$max_input_bytes" ]] && args+=(--max-input-bytes "$max_input_bytes")
+
+    # systemd-run expands $VAR/${VAR} in transient ExecStart= argv by default
+    # (and --expand-environment=no is unavailable before systemd 254). Doubling
+    # '$' preserves literal '$' across systemd 253+ without altering quotes,
+    # spaces, backslashes, newlines, or other metacharacters.
+    local systemd_args=()
+    local arg
+    for arg in "${args[@]}"; do
+        systemd_args+=("${arg//\$/\$\$}")
+    done
+
+    build_systemd_props "$cuda_visible"
+    systemd-run --unit="${SERVICE_UNIT%.service}" \
+        --description="Hydra Phase 4 training worker" \
+        "${SYSTEMD_PROPS[@]}" \
+        -- "$HYDRA_BIN" "${systemd_args[@]}"
+    printf 'Started %s (policy=%s)\n' "$SERVICE_UNIT" "$([[ "$loopback" -eq 1 ]] && printf 'loopback' || printf '%s' "$path_policy")"
+}
+
+cmd_status() {
+    [[ $# -eq 0 ]] || die "status takes no arguments"
+    systemctl status --no-pager "$SERVICE_UNIT"
+}
+
+cmd_stop() {
+    [[ $# -eq 0 ]] || die "stop takes no arguments"
+    systemctl stop "$SERVICE_UNIT"
+    printf 'Stopped %s\n' "$SERVICE_UNIT"
+}
+
+main() {
+    [[ $# -ge 1 ]] || usage
+    local action="$1"
+    shift
+    case "$action" in
+        --help|-h|help)
+            usage
+            ;;
+        keygen|preflight|start|status|stop)
+            [[ "$EUID" -eq 0 ]] || die "run with sudo (must be root)"
+            [[ "$(uname -s)" == "Linux" ]] || die "Linux is required"
+            load_host_config
+            "cmd_${action}" "$@"
+            ;;
+        *)
+            die "unknown action: $action"
+            ;;
+    esac
+}
+
+main "$@"

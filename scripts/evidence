@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Seal, verify, and privately copy Phase 4 evidence directories."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import tempfile
+
+INVENTORY_NAME = "evidence-inventory.json"
+INVENTORY_VERSION = 1
+INVENTORY_MAX_BYTES = 64 * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
+HEX_CHARS = set("0123456789abcdef")
+INVENTORY_FIELDS = {"version", "files"}
+ENTRY_FIELDS = {"path", "size", "sha256"}
+OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def reject_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def validate_sha256(value, label):
+    require(
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in HEX_CHARS for c in value),
+        f"invalid {label} sha256: expected 64 lowercase hex characters",
+    )
+    return value
+
+
+def check_not_ephemeral_location(path, label):
+    """Refuse if path or any ancestor is named 'target' or holds CACHEDIR.TAG."""
+    checked = set()
+    for start in (os.path.abspath(str(path)), os.path.realpath(str(path))):
+        current = start
+        while True:
+            if current in checked:
+                break
+            checked.add(current)
+            if os.path.basename(current) == "target":
+                raise ValueError(
+                    f"{label} is inside or named a 'target' directory: {current}"
+                )
+            tag = os.path.join(current, "CACHEDIR.TAG")
+            if os.path.lexists(tag):
+                raise ValueError(
+                    f"{label} is inside a directory containing CACHEDIR.TAG: {current}"
+                )
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+
+
+def ensure_real_directory(path, label):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise ValueError(f"{label} does not exist: {path}") from None
+    require(not stat.S_ISLNK(st.st_mode), f"{label} must not be a symlink: {path}")
+    require(stat.S_ISDIR(st.st_mode), f"{label} must be a directory: {path}")
+
+
+def is_possible_private_key(st):
+    return (
+        stat.S_ISREG(st.st_mode)
+        and st.st_size == 32
+        and (stat.S_IMODE(st.st_mode) & 0o077) == 0
+    )
+
+
+def describe_mode(mode):
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISFIFO(mode):
+        return "FIFO"
+    if stat.S_ISBLK(mode):
+        return "block device"
+    if stat.S_ISCHR(mode):
+        return "character device"
+    return "non-regular file"
+
+
+def scan_tree(root):
+    """Return sorted list of (rel_posix_path, stat_result) for regular files.
+
+    Refuses symlinks, sockets, FIFOs, devices, and other non-regular files.
+    """
+    files = []
+
+    def walk(abs_dir, rel_prefix):
+        with os.scandir(abs_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            st = os.lstat(entry.path)
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"non-regular file (symlink) refused: {rel}")
+            if stat.S_ISDIR(mode):
+                walk(entry.path, rel)
+            elif stat.S_ISREG(mode):
+                files.append((rel, st))
+            else:
+                kind = describe_mode(mode)
+                raise ValueError(f"non-regular file ({kind}) refused: {rel}")
+
+    walk(str(root), "")
+    files.sort(key=lambda item: item[0])
+    return files
+
+
+def hash_regular_file(path, label):
+    fd = os.open(str(path), OPEN_FLAGS)
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode), f"not a regular file: {label}")
+        digest = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            while True:
+                chunk = f.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                digest.update(chunk)
+        return total, digest.hexdigest(), st
+    finally:
+        os.close(fd)
+
+
+def read_inventory_bytes(dir_path):
+    inv_path = os.path.join(str(dir_path), INVENTORY_NAME)
+    try:
+        lst = os.lstat(inv_path)
+    except FileNotFoundError:
+        raise ValueError(f"missing inventory file: {INVENTORY_NAME}") from None
+    require(
+        not stat.S_ISLNK(lst.st_mode),
+        f"inventory file must not be a symlink: {INVENTORY_NAME}",
+    )
+    require(
+        stat.S_ISREG(lst.st_mode),
+        f"inventory file must be a regular file: {INVENTORY_NAME}",
+    )
+    fd = os.open(inv_path, OPEN_FLAGS)
+    try:
+        fst = os.fstat(fd)
+        require(
+            stat.S_ISREG(fst.st_mode),
+            f"inventory file must be a regular file: {INVENTORY_NAME}",
+        )
+        chunks = []
+        total = 0
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            while True:
+                chunk = f.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                require(
+                    total <= INVENTORY_MAX_BYTES,
+                    f"inventory exceeds maximum size ({INVENTORY_MAX_BYTES} bytes)",
+                )
+                chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def validate_inventory_path(path):
+    require(isinstance(path, str) and bool(path), "invalid empty or non-string path in inventory")
+    require("\x00" not in path, f"invalid NUL byte in inventory path: {path!r}")
+    require("\\" not in path, f"invalid backslash in inventory path: {path}")
+    require(not path.startswith("/"), f"absolute path refused in inventory: {path}")
+    require(not path.endswith("/"), f"trailing slash refused in inventory: {path}")
+    parts = path.split("/")
+    for part in parts:
+        require(part != "", f"empty path segment refused in inventory: {path}")
+        require(part != ".", f"dot path segment refused in inventory: {path}")
+        require(part != "..", f"parent traversal path refused in inventory: {path}")
+    require(
+        path != INVENTORY_NAME,
+        f"inventory must not list itself: {INVENTORY_NAME}",
+    )
+
+
+def parse_inventory(raw):
+    try:
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique_object,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid inventory JSON: {exc}") from None
+
+    require(isinstance(data, dict), "inventory root must be a JSON object")
+    unknown_top = sorted(set(data.keys()) - INVENTORY_FIELDS)
+    require(not unknown_top, f"unknown inventory field: {', '.join(unknown_top)}")
+    missing_top = sorted(INVENTORY_FIELDS - set(data.keys()))
+    require(not missing_top, f"missing inventory field: {', '.join(missing_top)}")
+
+    version = data["version"]
+    require(
+        type(version) is int and version == INVENTORY_VERSION,
+        f"unsupported inventory version: {version!r}",
+    )
+
+    files = data["files"]
+    require(isinstance(files, list), "inventory 'files' must be a list")
+
+    parsed = []
+    seen = set()
+    prev_path = None
+    for idx, entry in enumerate(files):
+        require(
+            isinstance(entry, dict),
+            f"inventory entry {idx} must be a JSON object",
+        )
+        unknown = sorted(set(entry.keys()) - ENTRY_FIELDS)
+        require(
+            not unknown,
+            f"unknown inventory entry field: {', '.join(unknown)}",
+        )
+        missing = sorted(ENTRY_FIELDS - set(entry.keys()))
+        require(
+            not missing,
+            f"missing inventory entry field: {', '.join(missing)}",
+        )
+        path = entry["path"]
+        validate_inventory_path(path)
+        require(path not in seen, f"duplicate path in inventory: {path}")
+        if prev_path is not None and path < prev_path:
+            raise ValueError(f"unsorted path in inventory: {path}")
+        size = entry["size"]
+        require(
+            type(size) is int and size >= 0,
+            f"invalid size for inventory entry {path}: {size!r}",
+        )
+        sha256 = validate_sha256(entry["sha256"], f"entry {path}")
+        seen.add(path)
+        prev_path = path
+        parsed.append({"path": path, "size": size, "sha256": sha256})
+    return parsed
+
+
+def canonical_json_bytes(obj):
+    return (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def fsync_dir(dir_path):
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(dir_path), flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_new_file_atomic(dest_path, content):
+    dir_path = os.path.dirname(str(dest_path)) or "."
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".evidence-inventory-", suffix=".tmp", dir=dir_path
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp_path, str(dest_path))
+        except FileExistsError:
+            raise ValueError(f"inventory already exists: {dest_path}") from None
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+    fsync_dir(dir_path)
+
+
+def cmd_seal(args):
+    dir_path = os.path.abspath(str(args.dir))
+    ensure_real_directory(args.dir, "directory")
+    check_not_ephemeral_location(args.dir, "seal directory")
+
+    inv_path = os.path.join(dir_path, INVENTORY_NAME)
+    require(
+        not os.path.lexists(inv_path),
+        f"inventory already exists: {inv_path}",
+    )
+
+    scanned = scan_tree(dir_path)
+    if not args.include_keys:
+        for rel, st in scanned:
+            if is_possible_private_key(st):
+                raise ValueError(
+                    f"refusing possible private key file (32 bytes, private mode): {rel}; "
+                    "pass --include-keys to allow"
+                )
+
+    entries = []
+    for rel, st in scanned:
+        full = os.path.join(dir_path, rel)
+        size, digest, open_st = hash_regular_file(full, rel)
+        if not args.include_keys and is_possible_private_key(open_st):
+            raise ValueError(
+                f"refusing possible private key file (32 bytes, private mode): {rel}; "
+                "pass --include-keys to allow"
+            )
+        require(
+            size == st.st_size,
+            f"file changed while sealing: {rel}",
+        )
+        entries.append({"path": rel, "sha256": digest, "size": size})
+
+    inventory = {"files": entries, "version": INVENTORY_VERSION}
+    raw = canonical_json_bytes(inventory)
+    write_new_file_atomic(inv_path, raw)
+    print(hashlib.sha256(raw).hexdigest())
+
+
+def verify_directory(dir_path, expected_sha256=None):
+    """Verify dir_path against its inventory. Returns (inv_sha256, entries, actual_map)."""
+    ensure_real_directory(dir_path, "directory")
+    if expected_sha256 is not None:
+        validate_sha256(expected_sha256, "expected inventory")
+
+    raw = read_inventory_bytes(dir_path)
+    inv_sha256 = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and inv_sha256 != expected_sha256:
+        raise ValueError(
+            f"inventory sha256 mismatch: expected {expected_sha256}, got {inv_sha256}"
+        )
+
+    entries = parse_inventory(raw)
+    expected = {entry["path"]: entry for entry in entries}
+
+    scanned = scan_tree(dir_path)
+    actual_map = {}
+    for rel, st in scanned:
+        if rel == INVENTORY_NAME:
+            continue
+        actual_map[rel] = st
+
+    problems = []
+    for entry in entries:
+        rel = entry["path"]
+        if rel not in actual_map:
+            problems.append(f"missing: {rel}")
+            continue
+        full = os.path.join(str(dir_path), rel)
+        actual_size, actual_sha256, open_st = hash_regular_file(full, rel)
+        actual_map[rel] = open_st
+        if actual_size != entry["size"]:
+            problems.append(
+                f"resized: {rel} (expected {entry['size']} bytes, got {actual_size} bytes)"
+            )
+        if actual_sha256 != entry["sha256"]:
+            problems.append(
+                f"changed: {rel} (expected {entry['sha256']}, got {actual_sha256})"
+            )
+
+    for rel in sorted(actual_map.keys()):
+        if rel not in expected:
+            problems.append(f"extra: {rel}")
+
+    if problems:
+        raise ValueError("verification failed:\n" + "\n".join(problems))
+
+    return inv_sha256, entries, actual_map
+
+
+def cmd_verify(args):
+    inv_sha256, _, _ = verify_directory(args.dir, args.inventory_sha256)
+    print(inv_sha256)
+
+
+def copy_file_private(src_path, dst_path, label, allow_keys):
+    src_fd = os.open(str(src_path), OPEN_FLAGS)
+    try:
+        src_st = os.fstat(src_fd)
+        require(stat.S_ISREG(src_st.st_mode), f"source is not a regular file: {label}")
+        if not allow_keys and is_possible_private_key(src_st):
+            raise ValueError(
+                f"refusing possible private key file (32 bytes, private mode): {label}; "
+                "pass --include-keys to allow"
+            )
+        target_mode = stat.S_IMODE(src_st.st_mode) & 0o700
+        dst_fd = os.open(
+            str(dst_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        try:
+            with os.fdopen(src_fd, "rb", closefd=False) as src_f, os.fdopen(
+                dst_fd, "wb", closefd=False
+            ) as dst_f:
+                while True:
+                    chunk = src_f.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    dst_f.write(chunk)
+                dst_f.flush()
+            os.fchmod(dst_fd, target_mode)
+            os.fsync(dst_fd)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+
+
+def cmd_copy(args):
+    src = os.path.abspath(str(args.src))
+    dest = os.path.abspath(str(args.dest))
+
+    require(
+        not os.path.lexists(args.dest) and not os.path.lexists(dest),
+        f"destination already exists: {args.dest}",
+    )
+    check_not_ephemeral_location(args.dest, "copy destination")
+    real_src = os.path.realpath(src)
+    require(
+        os.path.commonpath([real_src, os.path.realpath(dest)]) != real_src,
+        f"destination must not be inside the source: {args.dest}",
+    )
+
+    inv_sha256, entries, actual_map = verify_directory(src)
+    if not args.include_keys:
+        for rel in sorted(actual_map.keys()):
+            if is_possible_private_key(actual_map[rel]):
+                raise ValueError(
+                    f"refusing possible private key file (32 bytes, private mode): {rel}; "
+                    "pass --include-keys to allow"
+                )
+
+    dest_parent = os.path.dirname(dest) or "."
+    ensure_real_directory(dest_parent, "destination parent")
+    dest_name = os.path.basename(dest)
+    require(bool(dest_name), f"invalid destination path: {args.dest}")
+
+    tmp_dir = tempfile.mkdtemp(prefix=f".{dest_name}.copy-", dir=dest_parent)
+    try:
+        os.chmod(tmp_dir, 0o700)
+        created_dirs = {tmp_dir}
+
+        def ensure_subdir(rel_path):
+            parts = rel_path.split("/")[:-1]
+            current = tmp_dir
+            for part in parts:
+                current = os.path.join(current, part)
+                if current not in created_dirs:
+                    os.mkdir(current, 0o700)
+                    os.chmod(current, 0o700)
+                    created_dirs.add(current)
+
+        for entry in entries:
+            rel = entry["path"]
+            ensure_subdir(rel)
+            copy_file_private(
+                os.path.join(src, rel),
+                os.path.join(tmp_dir, rel),
+                rel,
+                args.include_keys,
+            )
+
+        copy_file_private(
+            os.path.join(src, INVENTORY_NAME),
+            os.path.join(tmp_dir, INVENTORY_NAME),
+            INVENTORY_NAME,
+            allow_keys=True,
+        )
+
+        # Fsync deepest directories first, then the staged root.
+        for directory in sorted(created_dirs, key=lambda p: p.count(os.sep), reverse=True):
+            fsync_dir(directory)
+
+        verify_directory(tmp_dir, inv_sha256)
+
+        require(
+            not os.path.lexists(dest),
+            f"destination already exists: {args.dest}",
+        )
+        os.rename(tmp_dir, dest)
+        tmp_dir = None
+        fsync_dir(dest_parent)
+    finally:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    print(inv_sha256)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    seal = sub.add_parser("seal", help="Create evidence-inventory.json for DIR.")
+    seal.add_argument("dir", type=Path)
+    seal.add_argument(
+        "--include-keys",
+        action="store_true",
+        help="Allow 32-byte files with no group/other permissions.",
+    )
+    seal.set_defaults(func=cmd_seal)
+
+    verify = sub.add_parser("verify", help="Re-hash and verify DIR against its inventory.")
+    verify.add_argument("dir", type=Path)
+    verify.add_argument(
+        "--inventory-sha256",
+        help="Expected lowercase hex SHA-256 of evidence-inventory.json.",
+    )
+    verify.set_defaults(func=cmd_verify)
+
+    copy = sub.add_parser("copy", help="Verify SRC, copy privately to new DEST, and verify DEST.")
+    copy.add_argument("src", type=Path)
+    copy.add_argument("dest", type=Path)
+    copy.add_argument(
+        "--include-keys",
+        action="store_true",
+        help="Allow 32-byte files with no group/other permissions.",
+    )
+    copy.set_defaults(func=cmd_copy)
+
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError) as exc:
+        print(f"evidence: {exc}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,103 @@
+#!/bin/bash
+set -euo pipefail
+
+# Fixed root-owned launcher installed at /usr/local/libexec/hydra-phase4/launcher.
+# Passed to Hydra as --training-python. Makes no setuid transition, ignores caller
+# environment overrides, enters a user namespace mapping the current uid/gid to
+# itself (not root) and a fresh network namespace containing only `lo`, enforces
+# nproc/nofile and wall-clock limits while staying in Hydra's process group, and
+# execs the locked Python with "$@" unchanged.
+
+CONFIG_FILE="/etc/hydra-phase4/launcher.conf"
+UNSHARE_BIN="/usr/bin/unshare"
+TIMEOUT_BIN="/usr/bin/timeout"
+ID_BIN="/usr/bin/id"
+STAT_BIN="/usr/bin/stat"
+
+die() {
+    printf 'hydra-phase4-launcher: %s\n' "$1" >&2
+    exit 1
+}
+
+is_positive_int() {
+    [[ "$1" =~ ^[1-9][0-9]*$ ]]
+}
+
+check_root_owned_regular_file() {
+    local path="$1"
+    [[ -f "$path" && ! -L "$path" ]] || die "config is not a regular non-symlink file: $path"
+    local owner mode
+    owner="$("$STAT_BIN" -c '%u' "$path")" || die "cannot stat config: $path"
+    mode="$("$STAT_BIN" -c '%a' "$path")" || die "cannot read config mode: $path"
+    [[ "$owner" == "0" ]] || die "config must be owned by root: $path"
+    # Refuse group-writable or world-writable modes.
+    (( (8#$mode & 0022) == 0 )) || die "config must not be group/world writable: $path"
+}
+
+load_config() {
+    local line key value
+    check_root_owned_regular_file "$CONFIG_FILE"
+    PYTHON_BIN=""
+    TIMEOUT_SECONDS="600"
+    KILL_AFTER_SECONDS="3"
+    NPROC_LIMIT="512"
+    NOFILE_LIMIT="4096"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *=* ]] || die "invalid config line in $CONFIG_FILE"
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "$key" in
+            PYTHON_BIN) PYTHON_BIN="$value" ;;
+            TIMEOUT_SECONDS) TIMEOUT_SECONDS="$value" ;;
+            KILL_AFTER_SECONDS) KILL_AFTER_SECONDS="$value" ;;
+            NPROC_LIMIT) NPROC_LIMIT="$value" ;;
+            NOFILE_LIMIT) NOFILE_LIMIT="$value" ;;
+            *) die "unknown config key: $key" ;;
+        esac
+    done < "$CONFIG_FILE"
+
+    [[ -n "$PYTHON_BIN" && "$PYTHON_BIN" == /* ]] || die "PYTHON_BIN must be an absolute path"
+    [[ -x "$PYTHON_BIN" ]] || die "PYTHON_BIN is not executable: $PYTHON_BIN"
+    is_positive_int "$TIMEOUT_SECONDS" || die "TIMEOUT_SECONDS must be a positive integer"
+    is_positive_int "$KILL_AFTER_SECONDS" || die "KILL_AFTER_SECONDS must be a positive integer"
+    is_positive_int "$NPROC_LIMIT" || die "NPROC_LIMIT must be a positive integer"
+    is_positive_int "$NOFILE_LIMIT" || die "NOFILE_LIMIT must be a positive integer"
+}
+
+lower_limit() {
+    local flag="$1"
+    local target="$2"
+    local current_soft current_hard
+    # Lower soft before hard: setrlimit rejects hard < soft with EINVAL.
+    current_soft="$(ulimit -S "$flag")"
+    if [[ "$current_soft" == "unlimited" ]] || (( target < current_soft )); then
+        ulimit -S "$flag" "$target"
+    fi
+    current_hard="$(ulimit -H "$flag")"
+    if [[ "$current_hard" == "unlimited" ]] || (( target < current_hard )); then
+        ulimit -H "$flag" "$target"
+    fi
+}
+
+main() {
+    local euid
+    euid="$("$ID_BIN" -u)" || die "cannot determine uid"
+    [[ "$euid" -ne 0 ]] || die "refusing to run as root"
+    [[ -x "$UNSHARE_BIN" ]] || die "missing $UNSHARE_BIN"
+    [[ -x "$TIMEOUT_BIN" ]] || die "missing $TIMEOUT_BIN"
+
+    load_config
+
+    lower_limit -u "$NPROC_LIMIT"
+    lower_limit -n "$NOFILE_LIMIT"
+
+    # --foreground keeps the child in Hydra's process group so kill(-pid, SIGKILL)
+    # reaches unshare/python and any descendants on Hydra's own timeout.
+    # unshare without --fork execs Python in-process after creating user+net ns.
+    exec "$TIMEOUT_BIN" --foreground --kill-after="${KILL_AFTER_SECONDS}s" "${TIMEOUT_SECONDS}s" \
+        "$UNSHARE_BIN" --user --map-current-user --net -- \
+        "$PYTHON_BIN" "$@"
+}
+
+main "$@"

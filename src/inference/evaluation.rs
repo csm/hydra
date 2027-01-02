@@ -1,4 +1,5 @@
 //! Offline preparation of model-bound, paired evaluation catalogs.
+mod candidate;
 mod develop;
 mod report;
 use anyhow::{Context, Result, ensure};
@@ -28,6 +29,11 @@ pub(crate) enum Command {
     Develop {
         #[command(subcommand)]
         command: develop::Command,
+    },
+    /// Build, sign, and verify the candidate manifest.
+    Candidate {
+        #[command(subcommand)]
+        command: candidate::Command,
     },
     /// Initialize one verified staged catalog for serving.
     Init {
@@ -795,6 +801,7 @@ impl Command {
             ),
             Self::Protocol { command } => command.run(),
             Self::Develop { command } => command.run(),
+            Self::Candidate { command } => command.run(),
             Self::Stage {
                 project_key_file,
                 manifest,

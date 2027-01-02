@@ -12,6 +12,7 @@
 //! key itself binds the signer. Vector order is significant.
 
 pub mod authority;
+pub mod candidate;
 pub mod dataset;
 pub mod evaluation;
 pub mod inference;

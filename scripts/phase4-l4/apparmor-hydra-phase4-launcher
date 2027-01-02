@@ -1,0 +1,20 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Narrow AppArmor profile allowing only the root-owned Hydra Phase 4 launcher
+# to create unprivileged user+network namespaces on Ubuntu 24.04 when
+# kernel.apparmor_restrict_unprivileged_userns=1.
+#
+# Keep the global sysctl at 1 rather than disabling the restriction host-wide.
+# Because launcher uses flags=(unconfined), it keeps this profile across exec
+# of /usr/bin/timeout and /usr/bin/unshare without opening /usr/bin/unshare to
+# other users or processes. The launcher file itself is mode 0750
+# root:hydra-train, refuses uid 0, ignores caller env overrides, reads only
+# root-owned /etc/hydra-phase4/launcher.conf, and execs the locked Python.
+
+profile hydra-phase4-launcher /usr/local/libexec/hydra-phase4/launcher flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/hydra-phase4-launcher>
+}

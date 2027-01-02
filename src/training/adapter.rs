@@ -64,13 +64,33 @@ fn parse(bytes: &[u8]) -> Result<Value> {
     Ok(serde_json::from_slice::<Unique>(bytes)?.0)
 }
 
+pub(super) const MAX_CONFIG_BYTES: usize = 16 * 1024;
+pub(super) const MAX_WEIGHTS_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) struct TensorView<'a> {
+    pub(super) shape: [usize; 2],
+    pub(super) data: &'a [u8],
+}
+
+pub(super) struct ValidatedAdapter<'a> {
+    pub(super) tensors: BTreeMap<String, TensorView<'a>>,
+}
+
 pub(super) fn validate(config: &[u8], weights: &[u8]) -> Result<()> {
+    parse_validated(config, weights)?;
+    Ok(())
+}
+
+pub(super) fn parse_validated<'a>(
+    config: &[u8],
+    weights: &'a [u8],
+) -> Result<ValidatedAdapter<'a>> {
     ensure!(
-        !config.is_empty() && config.len() <= 16 * 1024,
+        !config.is_empty() && config.len() <= MAX_CONFIG_BYTES,
         "invalid adapter config size"
     );
     ensure!(
-        weights.len() >= 8 && weights.len() <= 8 * 1024 * 1024,
+        weights.len() >= 8 && weights.len() <= MAX_WEIGHTS_BYTES,
         "invalid adapter size"
     );
     let mut actual = parse(config)
@@ -140,6 +160,7 @@ pub(super) fn validate(config: &[u8], weights: &[u8]) -> Result<()> {
         "incorrect tensor count"
     );
     let mut ranges = Vec::new();
+    let mut tensors = BTreeMap::new();
     let mut nonzero_b = false;
     for (name, value) in entries {
         let (shape, is_b) = expected_names
@@ -169,6 +190,7 @@ pub(super) fn validate(config: &[u8], weights: &[u8]) -> Result<()> {
             ensure!(value.is_finite(), "non-finite adapter weight");
             nonzero_b |= is_b && value != 0.0;
         }
+        tensors.insert(name, TensorView { shape, data });
         ranges.push((start, stop));
     }
     ensure!(
@@ -187,7 +209,7 @@ pub(super) fn validate(config: &[u8], weights: &[u8]) -> Result<()> {
         cursor == (weights.len() - end) as u64,
         "trailing tensor bytes"
     );
-    Ok(())
+    Ok(ValidatedAdapter { tensors })
 }
 
 #[cfg(test)]

@@ -2,19 +2,31 @@
 """Manage an ephemeral Hydra test host through AWS CloudFormation."""
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "infra" / "ec2" / "test-host.json"
 STACK_TAGS = {"Project": "hydra", "Purpose": "phase0-separated-host-test"}
+L4_TEMPLATE = ROOT / "infra" / "ec2" / "l4-host.json"
+L4_TAG = "HydraProfile"
+L4_REGION = "us-west-2"
+MARKER = "collection.json"
+POLL_SECONDS = 10
+DEADLINE_SECONDS = 600
 AWS_CREDENTIALS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
 
 
@@ -24,7 +36,7 @@ AMI_PARAMETERS = {
 }
 INSTANCE_TYPES = {
     "amd64": (r"t3a?\.(nano|micro|small|medium|large|xlarge|2xlarge)", "t3.nano", "an x86 T3 or T3a"),
-    "arm64": (r"t4g\.(nano|micro|small|medium|large|xlarge|2xlarge)", "t4g.nano", "an Arm T4g"),
+    "arm64": (r"(?:t4g\.(?:nano|micro|small|medium|large|xlarge|2xlarge)|c6g\.large)", "t4g.nano", "an Arm T4g or c6g.large"),
 }
 
 
@@ -68,8 +80,131 @@ def select_platform(arch, instance_type):
     return arch, instance_type, AMI_PARAMETERS[arch]
 
 
+# Runs on the host under `python3 -I -c`. "hash" prints a manifest; "pack" writes a tar stream.
+REMOTE_COLLECT = r'''
+import hashlib, json, os, stat, sys, tarfile
+
+def fail(message):
+    sys.exit("collect: %s" % message)
+
+def onerror(error):
+    fail(error)
+
+def regular(path):
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        fail("not a regular file or directory: %r" % path)
+    return path
+
+def walk(top):
+    name = os.path.basename(top.rstrip("/"))
+    if not stat.S_ISDIR(os.lstat(top).st_mode):
+        yield regular(top), name
+        return
+    for root, dirs, files in os.walk(top, onerror=onerror):
+        for entry in dirs:
+            if os.path.islink(os.path.join(root, entry)):
+                fail("symlink: %r" % os.path.join(root, entry))
+        for entry in files:
+            path = os.path.join(root, entry)
+            yield regular(path), name + "/" + os.path.relpath(path, top)
+
+found = []
+for top in sys.argv[2:]:
+    entries = sorted(walk(top.rstrip("/") or "/"), key=lambda item: item[1])
+    if not entries:
+        fail("no files in %r" % top)
+    found.extend(entries)
+
+if sys.argv[1] == "hash":
+    manifest = {}
+    for path, name in found:
+        digest, size = hashlib.sha256(), 0
+        with open(path, "rb") as stream:
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+                size += len(block)
+        manifest[name] = {"size": size, "sha256": digest.hexdigest()}
+    print(json.dumps(manifest))
+else:
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+        for path, name in found:
+            with open(path, "rb") as stream:
+                info = tarfile.TarInfo(name)
+                info.size = os.fstat(stream.fileno()).st_size
+                archive.addfile(info, stream)
+'''
+
+
+def local_digests(directory):
+    """Return {relative path: size and digest} for a collected directory, without its marker."""
+    def fail(error):
+        raise error
+
+    files = {}
+    for root, dirs, names in os.walk(directory, onerror=fail):
+        for name in dirs + names:
+            path = os.path.join(root, name)
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode):
+                continue
+            relative = os.path.relpath(path, directory)
+            if not stat.S_ISREG(mode):
+                raise WorkflowError(f"{relative!r} is not a regular file.")
+            if relative == MARKER:
+                continue
+            digest, size = hashlib.sha256(), 0
+            with open(path, "rb") as stream:
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(block)
+                    size += len(block)
+            files[relative] = {"size": size, "sha256": digest.hexdigest()}
+    return files
+
+
+def compare_files(expected, actual):
+    problems = [
+        f"{label} {', '.join(map(repr, sorted(names)))}"
+        for label, names in (
+            ("missing", expected.keys() - actual.keys()),
+            ("extra", actual.keys() - expected.keys()),
+            ("changed", {name for name in expected.keys() & actual.keys() if expected[name] != actual[name]}),
+        ) if names
+    ]
+    if problems:
+        raise WorkflowError(f"Files do not match: {'; '.join(problems)}.")
+
+
+def check_collection(directory, instance_id):
+    """Check that directory holds an intact `collect` result from instance_id."""
+    try:
+        marker = json.loads((directory / MARKER).read_text(encoding="utf-8"))
+        source, files = marker["instance_id"], marker["files"]
+        if not files or not isinstance(files, dict):
+            raise ValueError()
+    except (OSError, ValueError, KeyError, TypeError):
+        raise WorkflowError(f"{directory} has no valid {MARKER} from collect.") from None
+    if source != instance_id:
+        raise WorkflowError(f"{directory} was collected from {source}, not from this host {instance_id}.")
+    compare_files(files, local_digests(directory))
+
+
+def extract(stream, directory):
+    with tarfile.open(fileobj=stream, mode="r|") as archive:
+        for member in archive:
+            parts = member.name.split("/")
+            if not member.isreg() or any(part in ("", ".", "..") for part in parts) or member.name == MARKER:
+                raise WorkflowError(f"Refusing unsafe archive member {member.name!r}.")
+            target = directory.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Exclusive create: names that differ only in case must not overwrite on macOS.
+            with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+                shutil.copyfileobj(archive.extractfile(member), output)
+
+
 class TestHost:
-    def __init__(self, region, name, settings):
+    def __init__(self, region, name, settings, profile="default"):
+        self.profile = profile
+        self.l4 = profile == "l4"
         self.region = region
         self.stack_name = f"hydra-ec2-{name}"
         self.settings = settings
@@ -112,9 +247,13 @@ class TestHost:
         tags = {tag["Key"]: tag["Value"] for tag in stack.get("Tags", [])}
         if any(tags.get(key) != value for key, value in STACK_TAGS.items()):
             raise WorkflowError(f"{self.stack_name} does not have the Hydra test host tags.")
+        if tags.get(L4_TAG) != ("l4" if self.l4 else None):
+            hint = "is not an l4 stack. Drop --profile l4." if self.l4 else "is an l4 stack. Use --profile l4."
+            raise WorkflowError(f"{self.stack_name} {hint}")
         return stack
 
-    def launch_parameters(self):
+    def access_settings(self):
+        """Return (key pair name, SSH source network) from the settings."""
         key_name = self.setting("HYDRA_EC2_KEY_NAME")
         if not key_name or key_name == "replace-with-key-name":
             raise WorkflowError("Set HYDRA_EC2_KEY_NAME to an existing key pair in the target region.")
@@ -125,6 +264,44 @@ class TestHost:
                 raise ValueError()
         except ValueError:
             raise WorkflowError("Set HYDRA_EC2_SSH_CIDR to the Mac's public IPv4 address with /32.") from None
+        return key_name, str(cidr)
+
+    def select_subnet(self, zone=None):
+        subnet_id = self.setting("HYDRA_EC2_SUBNET_ID")
+        if zone and subnet_id:
+            raise WorkflowError("--zone selects a default subnet. Unset HYDRA_EC2_SUBNET_ID to use it.")
+        selector = ["--subnet-ids", subnet_id] if subnet_id else [
+            "--filters", "Name=default-for-az,Values=true", "Name=state,Values=available",
+        ]
+        if zone:
+            selector.append(f"Name=availability-zone,Values={zone}")
+        subnets = self.aws("ec2", "describe-subnets", *selector)["Subnets"]
+        available = [subnet for subnet in subnets if subnet["State"] == "available"]
+        if not available:
+            where = f" in {zone}" if zone else ""
+            raise WorkflowError(f"No available subnet found{where}. Set HYDRA_EC2_SUBNET_ID to a public subnet.")
+        return min(available, key=lambda item: item["SubnetId"])
+
+    def l4_parameters(self, zone=None, lifetime=None):
+        if self.region != L4_REGION:
+            raise WorkflowError(f"The l4 profile pins an AMI that exists only in {L4_REGION}.")
+        lifetime = 180 if lifetime is None else lifetime
+        if not 30 <= lifetime <= 360:
+            raise WorkflowError("--lifetime-minutes must be from 30 to 360.")
+        if zone and not re.fullmatch(L4_REGION + "[a-z]", zone):
+            raise WorkflowError(f"--zone must be a zone in {L4_REGION}, such as {L4_REGION}b.")
+        key_name, cidr = self.access_settings()
+        subnet = self.select_subnet(zone)
+        return {
+            "VpcId": subnet["VpcId"],
+            "SubnetId": subnet["SubnetId"],
+            "KeyName": key_name,
+            "SshCidr": cidr,
+            "LifetimeMinutes": str(lifetime),
+        }
+
+    def launch_parameters(self):
+        key_name, cidr = self.access_settings()
         peer_cidr = self.setting("HYDRA_EC2_VEILID_PEER_CIDR")
         if peer_cidr:
             try:
@@ -141,20 +318,12 @@ class TestHost:
             self.setting("HYDRA_EC2_ARCH"), self.setting("HYDRA_EC2_INSTANCE_TYPE"),
         )
 
-        subnet_id = self.setting("HYDRA_EC2_SUBNET_ID")
-        selector = ["--subnet-ids", subnet_id] if subnet_id else [
-            "--filters", "Name=default-for-az,Values=true", "Name=state,Values=available",
-        ]
-        subnets = self.aws("ec2", "describe-subnets", *selector)["Subnets"]
-        available = [subnet for subnet in subnets if subnet["State"] == "available"]
-        if not available:
-            raise WorkflowError("No available subnet found. Set HYDRA_EC2_SUBNET_ID to a public subnet.")
-        subnet = min(available, key=lambda item: item["SubnetId"])
+        subnet = self.select_subnet()
         return {
             "VpcId": subnet["VpcId"],
             "SubnetId": subnet["SubnetId"],
             "KeyName": key_name,
-            "SshCidr": str(cidr),
+            "SshCidr": cidr,
             "VeilidPeerCidr": peer_cidr,
             "ServicePorts": service_ports,
             "InstanceType": instance_type,
@@ -165,34 +334,99 @@ class TestHost:
         self.aws("cloudformation", "wait", f"stack-{action}-complete",
                  "--stack-name", stack_id, timeout=900)
 
-    def up(self, stack):
+    def instance(self, instance_id):
+        """Return the instance, or None once EC2 has forgotten it."""
+        response = self.aws("ec2", "describe-instances", "--filters", f"Name=instance-id,Values={instance_id}")
+        return next((item for group in response["Reservations"] for item in group["Instances"]), None)
+
+    def refuse_running_g6(self):
+        response = self.aws("ec2", "describe-instances", "--filters", "Name=instance-type,Values=g6*")
+        busy = [
+            f"{item['InstanceId']} ({item['State']['Name']})"
+            for group in response["Reservations"] for item in group["Instances"]
+            if item["State"]["Name"] != "terminated"
+        ]
+        if busy:
+            raise WorkflowError(
+                f"g6 instances in {self.region} are not terminated: {', '.join(busy)}. "
+                "The vCPU quota fits one; wait or remove it first."
+            )
+
+    def poll(self, remaining):
+        """Call remaining() until it returns nothing or the deadline passes; return its last result."""
+        deadline = time.monotonic() + DEADLINE_SECONDS
+        while True:
+            left = remaining()
+            if not left or time.monotonic() >= deadline:
+                return left
+            time.sleep(POLL_SECONDS)
+
+    def wait_create(self, stack_id):
+        try:
+            self.wait("create", stack_id)
+        except WorkflowError:
+            if not self.l4:
+                raise
+
+            def busy():
+                status = self.stack(stack_id)["StackStatus"]
+                return status if status.endswith("_IN_PROGRESS") else None
+
+            self.poll(busy)
+            if self.stack(stack_id)["StackStatus"] not in ("CREATE_FAILED", "ROLLBACK_COMPLETE", "ROLLBACK_FAILED"):
+                raise
+            self.remove_failed(stack_id)
+
+    def remove_failed(self, stack_id):
+        events = self.aws("cloudformation", "describe-stack-events", "--stack-name", stack_id)["StackEvents"]
+        failed = [event for event in events if event["ResourceStatus"] == "CREATE_FAILED"]
+        # Events are newest first; the last failure is the cause, the others are cancellations.
+        reason = (f"{failed[-1]['LogicalResourceId']}: {failed[-1].get('ResourceStatusReason')}"
+                  if failed else "no CREATE_FAILED event found")
+        print(f"Create failed. {reason}", file=sys.stderr, flush=True)
+        self.aws("cloudformation", "delete-stack", "--stack-name", stack_id)
+        self.wait("delete", stack_id)
+        raise WorkflowError(f"Create failed: {reason}. Removed the stack; run up again, perhaps with another --zone.")
+
+    def up(self, stack, zone=None, lifetime=None):
         if stack is None:
-            parameters = [
-                {"ParameterKey": key, "ParameterValue": value}
-                for key, value in self.launch_parameters().items()
-            ]
-            tags = [{"Key": key, "Value": value} for key, value in STACK_TAGS.items()]
+            values = self.l4_parameters(zone, lifetime) if self.l4 else self.launch_parameters()
+            parameters = [{"ParameterKey": key, "ParameterValue": value} for key, value in values.items()]
+            stack_tags = {**STACK_TAGS, L4_TAG: "l4"} if self.l4 else STACK_TAGS
+            tags = [{"Key": key, "Value": value} for key, value in stack_tags.items()]
+            if self.l4:
+                self.refuse_running_g6()
             created = self.aws(
                 "cloudformation", "create-stack", "--stack-name", self.stack_name,
-                "--template-body", f"file://{TEMPLATE}", "--parameters", json.dumps(parameters),
+                "--template-body", f"file://{L4_TEMPLATE if self.l4 else TEMPLATE}",
+                "--parameters", json.dumps(parameters),
                 "--tags", json.dumps(tags), "--on-failure", "ROLLBACK", stack_race=True,
             )
             if created is not None:
                 print(f"Creating {self.stack_name} in {self.region}.", flush=True)
                 stack_id = created["StackId"]
-                self.wait("create", stack_id)
+                self.wait_create(stack_id)
                 self.show(self.stack(stack_id))
                 return
             stack = self.stack()
             if stack is None:
                 raise WorkflowError("Another action removed the stack. Run up again.")
+        elif self.l4 and (zone or lifetime is not None):
+            print("Reusing the stack; --zone and --lifetime-minutes apply only at creation.")
 
         state = stack["StackStatus"]
         if state == "CREATE_IN_PROGRESS":
-            self.wait("create", stack["StackId"])
+            self.wait_create(stack["StackId"])
             stack = self.stack(stack["StackId"])
+        elif self.l4 and state in ("ROLLBACK_IN_PROGRESS", "ROLLBACK_COMPLETE", "CREATE_FAILED"):
+            self.wait_create(stack["StackId"])
         elif state != "CREATE_COMPLETE":
             raise WorkflowError(f"Stack state is {state}. Run down before trying up again.")
+        if self.l4:
+            instance_id = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}["InstanceId"]
+            instance = self.instance(instance_id)
+            if not instance or instance["State"]["Name"] in ("shutting-down", "terminated"):
+                raise WorkflowError(f"{instance_id} has terminated. Run down --discard (or --collected DIR), then up.")
         self.show(stack)
 
     def show(self, stack):
@@ -203,6 +437,18 @@ class TestHost:
         print(f"Status {stack['StackStatus']}")
         for output in stack.get("Outputs", []):
             print(output["OutputKey"], output["OutputValue"])
+            if self.l4 and output["OutputKey"] == "InstanceId":
+                self.show_instance(output["OutputValue"])
+
+    def show_instance(self, instance_id):
+        instance = self.instance(instance_id)
+        state = instance["State"]["Name"] if instance else "terminated"
+        print(f"InstanceState {state}")
+        if state == "terminated":
+            print(f"{instance_id} has terminated (lifetime limit, shutdown, or manual termination). "
+                  "Run down --discard, or down --collected DIR.")
+        elif state == "shutting-down":
+            print(f"{instance_id} is shutting down and will terminate.")
 
     def down(self, stack):
         if stack is None:
@@ -215,6 +461,144 @@ class TestHost:
         self.wait("delete", stack_id)
         self.show(None)
 
+    def leftovers(self, instance_id=None, group_id=None, volume_ids=()):
+        """Name the instance, volumes, and security group of this stack that still exist."""
+        tag = f"Name=tag:HydraStack,Values={self.stack_name}"
+        left = []
+        response = self.aws("ec2", "describe-instances", "--filters",
+                            f"Name=instance-id,Values={instance_id}" if instance_id else tag)
+        left += [
+            f"instance {item['InstanceId']} ({item['State']['Name']})"
+            for group in response["Reservations"] for item in group["Instances"]
+            if item["State"]["Name"] != "terminated"
+        ]
+        volumes = {}
+        filters = [tag] + ([f"Name=volume-id,Values={','.join(sorted(volume_ids))}"] if volume_ids else [])
+        for selector in filters:
+            for item in self.aws("ec2", "describe-volumes", "--filters", selector)["Volumes"]:
+                volumes[item["VolumeId"]] = item["State"]
+        left += [f"volume {key} ({state})" for key, state in sorted(volumes.items())]
+        response = self.aws("ec2", "describe-security-groups", "--filters",
+                            f"Name=group-id,Values={group_id}" if group_id else tag)
+        left += [f"security group {item['GroupId']}" for item in response["SecurityGroups"]]
+        return left
+
+    def down_l4(self, stack, collected, discard):
+        if bool(collected) == bool(discard):
+            raise WorkflowError("down needs exactly one of --collected DIR or --discard.")
+        if stack is None:
+            left = self.leftovers()
+            if left:
+                raise WorkflowError(f"The stack is absent but these remain: {', '.join(left)}.")
+            self.show(None)
+            return
+        stack_id = stack["StackId"]
+        resources = {
+            item["LogicalResourceId"]: item.get("PhysicalResourceId")
+            for item in self.aws("cloudformation", "describe-stack-resources",
+                                 "--stack-name", stack_id)["StackResources"]
+        }
+        instance_id, group_id = resources.get("TestHost"), resources.get("TestHostSecurityGroup")
+        if collected:
+            if not instance_id:
+                raise WorkflowError("This stack has no instance to collect from. Use --discard.")
+            check_collection(Path(collected).expanduser(), instance_id)
+        instance = self.instance(instance_id) if instance_id else None
+        if instance_id and (not instance or instance["State"]["Name"] == "terminated"):
+            lost = " Anything not collected is gone." if discard else ""
+            print(f"{instance_id} has already terminated; removing the rest of the stack.{lost}")
+        volume_ids = {
+            item["Ebs"]["VolumeId"]
+            for item in (instance or {}).get("BlockDeviceMappings", []) if "Ebs" in item
+        }
+        tag = f"Name=tag:HydraStack,Values={self.stack_name}"
+        volume_ids |= {item["VolumeId"] for item in self.aws("ec2", "describe-volumes", "--filters", tag)["Volumes"]}
+        print(f"Deleting {self.stack_name}: instance {instance_id}, security group {group_id}, "
+              f"volumes {', '.join(sorted(volume_ids)) or 'none'}.", flush=True)
+        self.aws("cloudformation", "delete-stack", "--stack-name", stack_id, missing_stack=True)
+        try:
+            self.wait("delete", stack_id)
+        except (WorkflowError, subprocess.TimeoutExpired) as error:
+            print(f"Stack deletion did not finish. {error}", file=sys.stderr)
+
+        def remaining():
+            # Not self.stack(): a deleted stack need not keep the tags that it checks.
+            response = self.aws("cloudformation", "describe-stacks", "--stack-name", stack_id, missing_stack=True)
+            status = response["Stacks"][0]["StackStatus"] if response else "DELETE_COMPLETE"
+            left = [] if status == "DELETE_COMPLETE" else [f"stack {self.stack_name} ({status})"]
+            return left + self.leftovers(instance_id, group_id, volume_ids)
+
+        left = self.poll(remaining)
+        if left:
+            raise WorkflowError(f"Teardown is incomplete; these remain: {', '.join(left)}.")
+        print("Instance terminated; volumes and security group are gone.")
+        self.show(None)
+
+    def collect(self, stack, remote_paths, destination, sudo=False):
+        names = {}
+        for path in remote_paths:
+            name = path.rstrip("/").rsplit("/", 1)[-1]  # as the host's basename sees it
+            if name in ("", ".", MARKER) or ".." in path.split("/"):
+                raise WorkflowError(f"Cannot collect {path!r}: name a file or directory without '..'.")
+            if name.lower() in names:
+                raise WorkflowError(f"{names[name.lower()]!r} and {path!r} share the name {name!r}. "
+                                    "Collect them into separate directories.")
+            names[name.lower()] = path
+        destination = Path(destination).expanduser()
+        destination = destination.parent.resolve() / destination.name
+        if any(part.lower() == "target" for part in destination.parts):
+            raise WorkflowError(f"{destination} is inside a target directory, which is disposable.")
+        if os.path.lexists(destination):
+            raise WorkflowError(f"{destination} already exists. Name a new directory.")
+        instance_id, address = self.address(stack)
+        instance_type = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}["InstanceType"]
+        ssh = ["ssh", *self.ssh_options(instance_id), "-o", "ServerAliveInterval=30", f"ubuntu@{address}"]
+        prefix = ["sudo", "-n"] if sudo else []
+
+        def remote(mode):
+            return shlex.join([*prefix, "python3", "-I", "-c", REMOTE_COLLECT, mode, *remote_paths])
+
+        hashed = subprocess.run([*ssh, remote("hash")], capture_output=True, text=True)
+        if hashed.returncode:
+            raise WorkflowError(f"Hashing on the host failed. {hashed.stderr.strip()}")
+        expected = json.loads(hashed.stdout)
+
+        mask = os.umask(0o077)
+        staging = None
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.partial-", dir=destination.parent))
+            with tempfile.TemporaryFile() as errors:
+                with subprocess.Popen([*ssh, remote("pack")], stdout=subprocess.PIPE, stderr=errors) as process:
+                    try:
+                        extract(process.stdout, staging)
+                        while process.stdout.read(1 << 20):
+                            pass
+                    except tarfile.TarError as error:
+                        process.kill()
+                        process.wait()
+                        errors.seek(0)
+                        detail = errors.read().decode(errors="replace").strip()
+                        raise WorkflowError(f"Transfer failed: {error}. {detail}") from None
+                    except BaseException:
+                        process.kill()
+                        raise
+                if process.returncode:
+                    errors.seek(0)
+                    raise WorkflowError(f"Transfer failed. {errors.read().decode(errors='replace').strip()}")
+            compare_files(expected, local_digests(staging))
+            marker = {"instance_id": instance_id, "instance_type": instance_type,
+                      "paths": list(remote_paths), "files": expected}
+            (staging / MARKER).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+            if os.path.lexists(destination):
+                raise WorkflowError(f"{destination} already exists. Name a new directory.")
+            os.rename(staging, destination)
+        finally:
+            os.umask(mask)
+            if staging and staging.exists():
+                shutil.rmtree(staging)
+        print(f"Collected {len(expected)} files from {instance_id} into {destination}")
+
     def address(self, stack):
         """Return (instance ID, public IPv4 address) of a running host."""
         if stack is None or stack["StackStatus"] != "CREATE_COMPLETE":
@@ -223,8 +607,13 @@ class TestHost:
             raise WorkflowError("Load the Mac SSH agent environment before connecting.")
         outputs = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}
         instance_id = outputs["InstanceId"]
-        response = self.aws("ec2", "describe-instances", "--instance-ids", instance_id)
-        instance = response["Reservations"][0]["Instances"][0]
+        if self.l4:
+            instance = self.instance(instance_id)
+            if not instance or instance["State"]["Name"] == "terminated":
+                raise WorkflowError(f"{instance_id} has terminated. Run down --discard, or down --collected DIR.")
+        else:
+            response = self.aws("ec2", "describe-instances", "--instance-ids", instance_id)
+            instance = response["Reservations"][0]["Instances"][0]
         address = instance.get("PublicIpAddress")
         if instance["State"]["Name"] != "running" or not address:
             raise WorkflowError(f"{instance_id} must be running with a public IPv4 address.")
@@ -260,10 +649,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--region", default="us-west-2", help="AWS region (default us-west-2)")
     parser.add_argument("--name", default="phase0", help="test host name (default phase0)")
+    parser.add_argument("--profile", choices=("default", "l4"), default="default",
+                        help="host profile (default: small CPU host; l4: g6.2xlarge GPU)")
     actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("up", help="create or reuse a test host")
+    up = actions.add_parser("up", help="create or reuse a test host")
+    up.add_argument("--zone", help="l4: use the default subnet in this zone")
+    up.add_argument("--lifetime-minutes", type=int, help="l4: self-terminate after 30-360 minutes (default 180)")
     actions.add_parser("status", help="show the stack and its outputs")
-    actions.add_parser("down", help="delete the test host and wait for teardown")
+    down = actions.add_parser("down", help="delete the test host and wait for teardown")
+    down.add_argument("--collected", metavar="DIR", help="l4: verified `collect` result from this host")
+    down.add_argument("--discard", action="store_true", help="l4: delete without collecting results")
+    collect = actions.add_parser("collect", help="copy files from the host and verify them")
+    collect.add_argument("remote_paths", nargs="+", metavar="REMOTE_PATH")
+    collect.add_argument("--to", required=True, metavar="DIR", help="new local directory")
+    collect.add_argument("--sudo", action="store_true", help="read the files with sudo -n")
     ssh = actions.add_parser("ssh", help="connect to the test host with the Mac SSH agent")
     ssh.add_argument("remote_command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -271,13 +670,23 @@ def main():
         parser.error("--region must be an AWS region name")
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,117}", args.name):
         parser.error("--name must start with a letter and use up to 118 letters, digits, or hyphens")
+    if args.profile != "l4":
+        if args.action == "up" and (args.zone or args.lifetime_minutes is not None):
+            parser.error("--zone and --lifetime-minutes need --profile l4")
+        if args.action == "down" and (args.collected or args.discard):
+            parser.error("--collected and --discard need --profile l4")
     try:
-        host = TestHost(args.region, args.name, load_settings())
+        host = TestHost(args.region, args.name, load_settings(), args.profile)
         stack = host.stack()
         if args.action == "up":
-            host.up(stack)
+            host.up(stack, args.zone, args.lifetime_minutes)
         elif args.action == "down":
-            host.down(stack)
+            if host.l4:
+                host.down_l4(stack, args.collected, args.discard)
+            else:
+                host.down(stack)
+        elif args.action == "collect":
+            host.collect(stack, args.remote_paths, args.to, args.sudo)
         elif args.action == "ssh":
             host.ssh(stack, args.remote_command)
         else:

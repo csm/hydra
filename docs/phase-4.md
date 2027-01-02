@@ -1,6 +1,6 @@
 # Phase 4 model development plan
 
-Produce a versioned SmolLM2-1.7B-Instruct candidate by running two independent LoRA fine-tunes on GSM8K, then compare the selected candidate with its unchanged parent on a fixed GSM1k test sample. The first pilot uses public inputs, two independent training hosts, and three enrolled evaluation workers across at least two hardware profiles. A signed candidate manifest and a report that an independent operator can regenerate from retained evidence are the Phase 4 deliverables. The pilot can complete if the candidate scores worse than the parent.
+Produce a versioned SmolLM2-1.7B-Instruct candidate by running two independent LoRA fine-tunes on GSM8K, then compare the selected candidate with its unchanged parent on a fixed GSM1k test sample. The first pilot uses public inputs, two independent training hosts, and three enrolled evaluation workers across at least two hardware profiles. A signed candidate manifest and a report that an independent operator can regenerate from retained evidence are the Phase 4 deliverables. Store, seal, verify, and copy retained evidence outside the repository using the [evidence retention guide](evidence.md). The pilot can complete if the candidate scores worse than the parent.
 
 Reuse Hydra's signed catalogs and results, verified artifact cache, lease and outbox replay, and coordinator recovery. Phase 2 implements GSM8K scoring against one fixed model; Phase 3 adds elastic replicas and replicated coordinator state. Dataset preparation, capability-aware training, and model-bound evaluation are new work. [Phase 2 guide](phase-2.md) · [Phase 3 design](phase-3.md)
 
@@ -66,7 +66,7 @@ Use the existing signed output reference to bind a bounded result descriptor wit
 
 ### Stage and run the training catalog
 
-Qualify the [pilot runner](../spikes/phase4-compatibility/README.md#pilot-runner) on both L4 hosts first. Both hosts passed on December 21, 2026. Prepare the pinned parent and lockfile environment locally on each host, then enroll a different worker key for each seed. Set up an operator-owned launcher at an absolute path that enters the worker's resource and loopback-only network sandbox, then uses `exec` to run the locked Python with the received arguments. Mount the verified parent read-only in that sandbox. The training process runs as an unprivileged user. The Iroh worker stays outside the sandbox to transfer packages.
+Qualify the [pilot runner](../spikes/phase4-compatibility/README.md#pilot-runner) on both L4 hosts first. Both hosts passed on December 21, 2026. Prepare the pinned parent and lockfile environment locally on each host, then enroll a different worker key for each seed. Set up an operator-owned launcher at an absolute path that enters the worker's resource and loopback-only network sandbox, then uses `exec` to run the locked Python with the received arguments. Mount the verified parent read-only in that sandbox. The training process runs as an unprivileged user. The Iroh worker stays outside the sandbox to transfer packages. The checked-in host setup, launcher, AppArmor profile, and service scripts live in [scripts/phase4-l4](../scripts/phase4-l4/README.md).
 
 ```sh
 umask 077
@@ -77,7 +77,7 @@ hydra init "$coordinator" "$project_key" "$catalog"
 
 The dataset cache is the artifact cache from dataset preparation or reproduction. Staging packages only its 16 training shards. The catalog signs the designated worker and seed, and the task input binds the sealed dataset file, exact runner bundle, recipe, parent manifest, device requirement, and ordered shard references. Use the ordinary `hydra work` or `hydra work-remote` command with `--training-python "$launcher" --training-parent "$parent_dir"`. Hydra runs CUDA preflight before requesting a training lease. A live retry reuses its attempt ID, and a replacement after expiry consumes one of the two attempts for that seed. `hydra status` shows the recorded attempt IDs. Each attempt has a 600-second runner limit within a 4,200-second lease that also covers transfers and recovery. The operator sandbox must allow at least 14 GiB RSS. The live pilot used a 16 GiB cgroup memory cap.
 
-The signed result references one package containing the descriptor, PEFT configuration, and Safetensors weights. The active coordinator and standby verify the component digests, configuration, tensor layout and weights. Export a committed adapter with `hydra training export "$coordinator" "$project_key" 42 "$adapter_directory"`. Retain the JSON evidence printed on stdout and use the approved runner's isolated `--validate-adapter` command to verify the exported adapter against the parent before conversion and development scoring.
+The signed result references one package containing the descriptor, PEFT configuration, and Safetensors weights. The active coordinator and standby verify the component digests, configuration, tensor layout and weights. Export a committed adapter with `hydra training export "$coordinator" "$project_key" 42 "$adapter_directory"`. Retain the JSON evidence printed on stdout and use the approved runner's isolated `--validate-adapter` command to verify the exported adapter against the parent before conversion and development scoring. Compare two exported adapters with `hydra training compare "$adapter_a" "$adapter_b"`, which prints deterministic difference metrics in canonical JSON without a pass/fail verdict.
 
 ### Score development rows and select the candidate
 
@@ -164,7 +164,7 @@ hydra inference evaluation stage "$project_key_file" "$manifest" "$private_cache
 hydra inference evaluation init "$stage" "$project_key" "$parent_0" parent-0
 ```
 
-Stage requires all 96 prompts to pass on both models and rejects any difference in paired token counts. The six signed catalogs use the same worker order. Each signs the run reference, model digests, and task inputs for its generation. Initialize and serve `parent-0` through `parent-2`, then `candidate-0` through `candidate-2`, in generation order. The worker signs its observed model, runner, backend, execution settings, and elapsed time with each outcome. Keep the stage inventory and coordinator directories for reconstruction.
+Stage requires all 96 prompts to pass on both models and rejects any difference in paired token counts. The six signed catalogs use the same worker order. Each signs the run reference, model digests, and task inputs for its generation. Initialize and serve `parent-0` through `parent-2`, then `candidate-0` through `candidate-2`, in generation order. [`run-catalogs`](../scripts/phase4-eval/README.md#serve-a-staged-run) does this for development and test runs and writes the transfer manifest. The worker signs its observed model, runner, backend, execution settings, and elapsed time with each outcome. Keep the stage inventory and coordinator directories for reconstruction.
 
 After the run, use an approved profile to collect a local observation for each model on the same 12 sealed reference rows. Pick one backend, runner, and set of thread and offload settings from the signed profiles. The reference command uses the same executor as the workers. Its output is private, operator-collected evidence. The report verifies its run, model, task, profile, and preflight bindings and compares valid votes and failures by profile on those rows.
 
@@ -189,6 +189,33 @@ hydra inference evaluation report "$stage" "$project_key" "$manifest" "$private_
 ```
 
 The v4 report verifies the sealed dataset, protocol, selection, preflight, catalogs, coordinator snapshots, and signed votes. It records the protocol and selection references, paired scores, bootstrap bounds, profile timings and failures, and initial assignment differences. The attempt counter identifies leases allocated without an accepted result and counts tiebreaks and accepted execution failures separately. Same-attempt replays and reconnects require their own telemetry. Transfer and reference evidence are optional inputs. The report marks gaps in the retained measurements. Keep the report private because it includes answer labels.
+
+### Sign the candidate manifest
+
+Build the manifest after you review the report. `candidate build` takes the same evidence as `report`, plus the training coordinator and the report file. The development run must be a v2 run with signed lineage.
+
+```sh
+hydra inference evaluation candidate build "$stage" "$project_key" "$manifest" "$private_cache" \
+  --coordinators "$parent_0" "$parent_1" "$parent_2" "$candidate_0" "$candidate_1" "$candidate_2" \
+  --development-stage "$dev_stage" --development-cache "$dataset_cache" \
+  --development-coordinators "$seed_42_0" "$seed_42_1" "$seed_43_0" "$seed_43_1" \
+  --transfer-evidence "$transfer_manifest" --reference-evidence "$reference_evidence" \
+  --training-coordinator "$training_coordinator" --report "$report" > "$candidate_body"
+```
+
+The command rebuilds the report and requires the supplied file to have the same bytes. It checks both committed training results against the training coordinator and the signed lineage. It derives every field from this evidence and prints canonical JSON. The same evidence gives the same bytes.
+
+The manifest binds the dataset, parent, tokenizer, training recipe, runner bundle, attempts, adapters, merge and conversion records, GGUF digests, selection, protocol, test run, report, and licenses. The attempt counts come from the training coordinator snapshot. The merge and conversion records are bound by the digests in the signed lineage. The manifest contains no prompts, answer labels, or row outcomes, so you can publish it and keep the report private.
+
+The `gaps` list records each shortfall of the evidence, such as an unmet improvement criterion or an unavailable metric. A gap does not block signing. A candidate that scores worse than its parent can be signed. Name each gap in `--acknowledge`. A missing or extra name is an error.
+
+```sh
+hydra inference evaluation candidate sign "$project_key_file" "$candidate_body" \
+  --acknowledge improvement_criterion_unmet unavailable_metric:retry_history > "$signed_candidate"
+hydra inference evaluation candidate verify "$project_key" "$signed_candidate"
+```
+
+The gap names above are examples. Use the names in your manifest. `verify` checks the project key, version, signature, and canonical bytes. To also rebuild the manifest and require equality, give `verify` the evidence as options: `--stage`, `--manifest`, `--private-cache`, and every option of `build`. Transfer and reference evidence are optional, but must match those of `build`.
 
 ## Implementation order and exit checks
 

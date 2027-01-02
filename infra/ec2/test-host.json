@@ -30,6 +30,7 @@
     }
   },
   "Conditions": {
+    "BurstableInstance": { "Fn::Not": [{ "Fn::Equals": [{ "Ref": "InstanceType" }, "c6g.large"] }] },
     "AllowVeilidPeer": { "Fn::Not": [{ "Fn::Equals": [{ "Ref": "VeilidPeerCidr" }, ""] }] },
     "OpenServicePorts": { "Fn::Equals": [{ "Ref": "ServicePorts" }, "open"] }
   },
@@ -100,7 +101,7 @@
         "ImageId": { "Ref": "ImageId" },
         "InstanceType": { "Ref": "InstanceType" },
         "KeyName": { "Ref": "KeyName" },
-        "CreditSpecification": { "CPUCredits": "standard" },
+        "CreditSpecification": { "Fn::If": ["BurstableInstance", { "CPUCredits": "standard" }, { "Ref": "AWS::NoValue" }] },
         "MetadataOptions": { "HttpEndpoint": "enabled", "HttpTokens": "required" },
         "BlockDeviceMappings": [
           {

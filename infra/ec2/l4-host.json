@@ -1,0 +1,80 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Disposable Hydra L4 GPU test host (g6.2xlarge, us-west-2) that terminates itself",
+  "Parameters": {
+    "VpcId": { "Type": "AWS::EC2::VPC::Id" },
+    "SubnetId": { "Type": "AWS::EC2::Subnet::Id" },
+    "KeyName": { "Type": "AWS::EC2::KeyPair::KeyName" },
+    "SshCidr": {
+      "Type": "String",
+      "Description": "Single IPv4 address allowed to connect over SSH",
+      "AllowedPattern": "(?:[0-9]{1,3}\\.){3}[0-9]{1,3}/32"
+    },
+    "LifetimeMinutes": { "Type": "Number", "Default": 180, "MinValue": 30, "MaxValue": 360 }
+  },
+  "Resources": {
+    "TestHostSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "SSH access to Hydra L4 test host",
+        "VpcId": { "Ref": "VpcId" },
+        "SecurityGroupIngress": [
+          { "IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "CidrIp": { "Ref": "SshCidr" } }
+        ],
+        "Tags": [{ "Key": "HydraStack", "Value": { "Ref": "AWS::StackName" } }]
+      }
+    },
+    "TestHost": {
+      "Type": "AWS::EC2::Instance",
+      "Properties": {
+        "ImageId": "ami-05120fb74a62b9654",
+        "InstanceType": "g6.2xlarge",
+        "KeyName": { "Ref": "KeyName" },
+        "InstanceInitiatedShutdownBehavior": "terminate",
+        "MetadataOptions": { "HttpEndpoint": "enabled", "HttpTokens": "required" },
+        "BlockDeviceMappings": [
+          {
+            "DeviceName": "/dev/sda1",
+            "Ebs": { "DeleteOnTermination": true, "Encrypted": true, "VolumeType": "gp3", "VolumeSize": 135 }
+          }
+        ],
+        "NetworkInterfaces": [
+          {
+            "DeviceIndex": "0",
+            "AssociatePublicIpAddress": true,
+            "DeleteOnTermination": true,
+            "GroupSet": [{ "Ref": "TestHostSecurityGroup" }],
+            "SubnetId": { "Ref": "SubnetId" }
+          }
+        ],
+        "Tags": [{ "Key": "HydraStack", "Value": { "Ref": "AWS::StackName" } }],
+        "PropagateTagsToVolumeOnCreation": true,
+        "UserData": {
+          "Fn::Base64": {
+            "Fn::Join": ["\n", [
+              "#cloud-boothook",
+              "#!/bin/sh",
+              "# Runs early on every boot. Poweroff terminates this instance (InstanceInitiatedShutdownBehavior).",
+              "units=/etc/systemd/system",
+              { "Fn::Sub": "[ -s /etc/hydra-deadline ] || date -u -d '+${LifetimeMinutes} minutes' +%s > /etc/hydra-deadline" },
+              "end=$(cat /etc/hydra-deadline)",
+              "[ \"$(date +%s)\" -lt \"$end\" ] || poweroff -f",
+              "printf '%s\\n' '[Unit]' 'DefaultDependencies=no' '[Service]' 'Type=oneshot' 'ExecStart=/usr/bin/systemctl --force poweroff' > $units/hydra-deadline.service",
+              "at=$(date -u -d \"@$end\" '+%Y-%m-%d %H:%M:%S UTC')",
+              "printf '%s\\n' '[Unit]' 'DefaultDependencies=no' '[Timer]' \"OnCalendar=$at\" 'AccuracySec=1s' > $units/hydra-deadline.timer",
+              "systemctl daemon-reload && systemctl --no-block start hydra-deadline.timer || poweroff -f",
+              ""
+            ]]
+          }
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "SecurityGroupId": { "Value": { "Ref": "TestHostSecurityGroup" } },
+    "InstanceId": { "Value": { "Ref": "TestHost" } },
+    "PublicIp": { "Value": { "Fn::GetAtt": ["TestHost", "PublicIp"] } },
+    "InstanceType": { "Value": "g6.2xlarge" },
+    "ImageId": { "Value": "ami-05120fb74a62b9654" }
+  }
+}

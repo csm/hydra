@@ -17,8 +17,8 @@ Set the Hydra settings in your shell or copy `.env.example` to `.env` in the rep
 - Set `HYDRA_EC2_VEILID_PEER_CIDR` to one peer public IPv4 `/32` to allow inbound TCP and UDP port 5150. Leave it unset for SSH-only ingress.
 - Set `HYDRA_EC2_SERVICE_PORTS=open` to add security group ingress for TCP 443, TCP 8443, and UDP 7842 from any address. The default is `closed`, which keeps SSH-only ingress. Use `open` only for hosts that run the services in [Hydra services](services.md). The host firewall that `scripts/hydra-services` installs enforces the source allowlist.
 - `HYDRA_EC2_SUBNET_ID`: optional subnet ID. Without it, the script uses a subnet in the default VPC. The subnet must be public.
-- `HYDRA_EC2_ARCH` selects `amd64` (default) or `arm64`. The `arm64` setting uses the Ubuntu Server Minimal 24.04 arm64 AMI and needs a `t4g` size. The default size is `t3.nano` for `amd64` and `t4g.nano` for `arm64`. The script rejects an instance type that does not match the architecture.
-- `HYDRA_EC2_INSTANCE_TYPE` selects the size. The default `t3.nano` or `t4g.nano` has 512 MiB of memory and standard CPU credits. It runs prebuilt static Linux binaries on Ubuntu Server Minimal 24.04 LTS. If the experiment needs more memory, select the smallest adequate size in the same family. [Amazon EC2 T3 specifications](https://aws.amazon.com/ec2/instance-types/t3/)
+- `HYDRA_EC2_ARCH` selects `amd64` (default) or `arm64`. The `arm64` setting uses the Ubuntu Server Minimal 24.04 arm64 AMI and accepts a `t4g` size or `c6g.large`. The default size is `t3.nano` for `amd64` and `t4g.nano` for `arm64`. The script rejects an instance type that does not match the architecture.
+- `HYDRA_EC2_INSTANCE_TYPE` selects the size. The default `t3.nano` or `t4g.nano` has 512 MiB of memory and standard CPU credits. The `c6g.large` is not burstable and has no CPU credit specification. These hosts run prebuilt static Linux binaries on Ubuntu Server Minimal 24.04 LTS. [Amazon EC2 T3 specifications](https://aws.amazon.com/ec2/instance-types/t3/)
 - `HYDRA_EC2_SSH_PUBLIC_KEY`: optional path to a local public key. SSH uses it to select an identity from the agent.
 
 ## Run an experiment
@@ -26,7 +26,7 @@ Set the Hydra settings in your shell or copy `.env.example` to `.env` in the rep
 Use this command syntax.
 
 ```text
-./scripts/ec2-test [--region REGION] [--name NAME] {up,status,ssh,down}
+./scripts/ec2-test [--region REGION] [--name NAME] [--profile {default,l4}] {up,status,ssh,collect,down}
 ```
 
 The default region is `us-west-2`. The default name is `phase0`. Each region and name identifies an independent stack.
@@ -53,6 +53,43 @@ tar -C /path/to/linux-binaries -cf - hydra-veilid-spike hydra-iroh-spike |
 Ubuntu Server Minimal omits `iptables` and `ping`. Install `iptables` and `iputils-ping` before running a namespace recovery harness.
 
 If you change the launch settings, run `down` for the old host before you run `up` again.
+
+## L4 GPU host
+
+`--profile l4` selects one `g6.2xlarge` with a pinned AMI in `us-west-2`, an encrypted 135 GiB gp3 root disk, and SSH from `HYDRA_EC2_SSH_CIDR` only. It uses the key, CIDR, subnet, and public key settings above. It ignores the architecture, instance type, Veilid, and service port settings. Give the profile on every command. An l4 command refuses a default stack, and the reverse.
+
+### Launch
+
+```sh
+./scripts/ec2-test --profile l4 --name seed42 up --zone us-west-2b --lifetime-minutes 180
+./scripts/ec2-test --profile l4 --name seed42 ssh systemctl list-timers hydra-deadline.timer
+```
+
+Run the second command after the first launch of a changed template, to confirm that the deadline is armed. The login user is `ubuntu`.
+
+### Collect
+
+```sh
+./scripts/ec2-test --profile l4 --name seed42 collect results/seed42 train.log --to ~/hydra-evidence/seed42
+```
+
+Remote paths are relative to the remote home directory, or absolute. `~` and wildcards are not expanded. `collect` hashes the files on the host, copies them, and compares the complete set. It creates `--to` only when all files match, with `collection.json` beside them. The directory must be new and outside any `target` directory. Two paths with the same final name are refused. Empty directories are not copied. Symlinks and special files are refused. Add `--sudo` for files that `ubuntu` cannot read.
+
+### Down
+
+```sh
+./scripts/ec2-test --profile l4 --name seed42 down --collected ~/hydra-evidence/seed42
+```
+
+Use `--discard` instead to delete the host without results. `--collected` checks that the directory came from this instance and that its files are unchanged. An added file, such as `.DS_Store`, fails the check. `down` succeeds only after the instance is `terminated` and the volume and security group are gone. Otherwise it names what remains.
+
+### Cost safety
+
+The host powers off `--lifetime-minutes` after its first boot (default 180, allowed 30 to 360), and poweroff terminates it. The timer runs on the host, so a disconnected Mac does not stop it. Uncollected results are lost. The security group and stack remain after self-termination, so run `down --discard`, or `down --collected DIR`. `status` reports the termination.
+
+### Zones
+
+Without `--zone`, the script picks a default subnet. If creation fails, the script prints the first failure reason and deletes the stack. For `InsufficientInstanceCapacity`, run `up` again with another zone from `us-west-2a` to `us-west-2d`. `up` refuses to create a host while any `g6` instance in the region is not `terminated`, because the vCPU quota fits one.
 
 ## Network and teardown
 
