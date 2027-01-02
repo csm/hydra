@@ -7,7 +7,22 @@ license = "MIT OR Apache-2.0"
 publish = false
 edition = "2024"
 rust-version = "1.89"
-exclude = ["**/*.local.md"]
+# The source embeds the listed spikes and scripts files at compile time.
+include = [
+    "/src/**/*.rs",
+    "/tests/**/*.rs",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/scripts/phase4-dataset/intake.py",
+    "/scripts/phase4-dataset/requirements.txt",
+    "/spikes/phase4-compatibility/parent.json",
+    "/spikes/phase4-compatibility/pilot-recipe.json",
+    "/spikes/phase4-compatibility/pilot.py",
+    "/spikes/phase4-compatibility/stage.py",
+    "/spikes/phase4-compatibility/train.py",
+    "/spikes/phase4-compatibility/uv.lock",
+]
 
 [workspace]
 members = ["crates/artifacts", "crates/network", "crates/protocol"]
@@ -22,9 +37,9 @@ anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
-hydra-artifacts = { path = "crates/artifacts" }
-hydra-network = { path = "crates/network", optional = true }
-hydra-protocol = { path = "crates/protocol" }
+hydra-artifacts = { version = "0.1.0", path = "crates/artifacts" }
+hydra-network = { version = "0.1.0", path = "crates/network", optional = true }
+hydra-protocol = { version = "0.1.0", path = "crates/protocol" }
 libc = "0.2"
 reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "rustls-no-provider"] }
 rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std"] }

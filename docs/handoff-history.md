@@ -4,6 +4,8 @@ See the [current handoff](handoff.md) for project status and next steps. Entries
 
 The evidence that these entries list under `target/` was deleted in a storage cleanup before January 1, 2027. No copy was found. The digests remain as a record, but nobody can verify them again. The [January 1, 2027 pilot](#phase-4-pilot-rerun--january-1-2027) replaces the December pilot.
 
+On January 1, 2027, a rewrite of `main` removed an unrelated 3D-print file from five commits. Nothing else in those commits changed. The evidence and the entries here keep the commit IDs from the time of each run. Commit `e31a2d7` is now `af67c33`, and `66f7398` is now `431db1d`.
+
 ## Phase 4 pilot rerun · January 1, 2027
 
 The December pilot evidence was under `target/` and a storage cleanup deleted it. A search of the Mac and the NUC found no copy. The December report and lineage cannot be regenerated, so this round ran a new pilot from the same pins with a new project key. [AGENTS.md](../AGENTS.md) now forbids evidence in `target/`.

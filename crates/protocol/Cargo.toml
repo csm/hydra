@@ -1,9 +1,13 @@
 [package]
 name = "hydra-protocol"
+description = "Signed, transport-independent message types for the Hydra distributed AI computing commons"
+repository = "https://github.com/csm/hydra"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 publish = false
 edition = "2024"
+rust-version = "1.89"
+include = ["/src/**/*.rs", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

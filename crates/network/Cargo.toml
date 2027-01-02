@@ -1,16 +1,19 @@
 [package]
 name = "hydra-network"
+description = "Iroh control plane and artifact transfer for the Hydra distributed AI computing commons"
+repository = "https://github.com/csm/hydra"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 publish = false
 edition = "2024"
 rust-version = "1.95"
+include = ["/src/**/*.rs", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [dependencies]
 anyhow = "1"
 blake3 = "1"
 futures-lite = "2"
-hydra-protocol = { path = "../protocol" }
+hydra-protocol = { version = "0.1.0", path = "../protocol" }
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
 iroh-gossip = { version = "=0.103.0", default-features = false, features = ["net"] }
 serde = { version = "1", features = ["derive"] }

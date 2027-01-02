@@ -1,12 +1,16 @@
 [package]
 name = "hydra-artifacts"
+description = "Local content-addressed artifact storage for the Hydra distributed AI computing commons"
+repository = "https://github.com/csm/hydra"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 publish = false
 edition = "2024"
+rust-version = "1.89"
+include = ["/src/**/*.rs", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [dependencies]
-hydra-protocol = { path = "../protocol" }
+hydra-protocol = { version = "0.1.0", path = "../protocol" }
 blake3 = "1"
 sha2 = "0.10.9"
 tempfile = "3"

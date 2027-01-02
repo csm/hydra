@@ -18,6 +18,7 @@ Before a binary release, the project owner must decide the open points in [Distr
 
 | Arch | `hydra` | `iroh-relay` | `iroh-dns-server` | Runtime components |
 | --- | --- | --- | --- | --- |
+| `~/hydra-evidence/git-before-3mf-removal-20270101/` (private) | Git bundle of `main` before the history rewrite, and `commit-map.txt` with the old and new commit IDs. It has the removed 3D-print file, so do not publish it | None | Checks of Phase 4 evidence that names commit `e31a2d7` | No |
 | amd64 | 263 packages | 281 | 284 | 13 |
 | arm64 | 262 packages | 280 | 282 | 14 |
 
