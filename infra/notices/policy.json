@@ -14,6 +14,20 @@
     "BSL-1.0",
     "Unlicense"
   ],
+  "ignored_files": {
+    "netlink-packet-core": {
+      ".licenserc.yaml": "License checker configuration, not a license text."
+    },
+    "netlink-packet-route": {
+      ".licenserc.yaml": "License checker configuration, not a license text."
+    },
+    "netlink-proto": {
+      ".licenserc.yaml": "License checker configuration, not a license text."
+    },
+    "netlink-sys": {
+      ".licenserc.yaml": "License checker configuration, not a license text."
+    }
+  },
   "supplements": [
     {
       "commit": "a20e5f7319c896737ad0f2557037817b91ad854f",
@@ -186,88 +200,79 @@
       "version": "0.20.3"
     },
     {
-      "commit": "369e42a96a0f52610ed1fed007fce8ac03e07ba9",
+      "commit": "ec665449965537eebedb540b4571a042b651d811",
       "name": "reloadable-core",
-      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "note": "The crate and its published commit 369e42a96a0f have no license file. Upstream added this LICENSE on 2026-09-25 in commit ec6654499655.",
+      "published_commit": "369e42a96a0f52610ed1fed007fce8ac03e07ba9",
       "texts": [
         {
-          "path": "spdx/MIT.txt",
-          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
-          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+          "path": "rustls-cert-utils/LICENSE",
+          "sha256": "23e624aa11a2191c9b06e68def49f97b5bbd0bd6d49e30f8cc1adaac2341b63f",
+          "url": "https://raw.githubusercontent.com/MOZGIII/rustls-cert-utils/ec665449965537eebedb540b4571a042b651d811/LICENSE"
         }
       ],
       "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/369e42a96a0f52610ed1fed007fce8ac03e07ba9?recursive=1",
       "version": "0.1.0"
     },
     {
-      "commit": "369e42a96a0f52610ed1fed007fce8ac03e07ba9",
+      "commit": "ec665449965537eebedb540b4571a042b651d811",
       "name": "reloadable-state",
-      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "note": "The crate and its published commit 369e42a96a0f have no license file. Upstream added this LICENSE on 2026-09-25 in commit ec6654499655.",
+      "published_commit": "369e42a96a0f52610ed1fed007fce8ac03e07ba9",
       "texts": [
         {
-          "path": "spdx/MIT.txt",
-          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
-          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+          "path": "rustls-cert-utils/LICENSE",
+          "sha256": "23e624aa11a2191c9b06e68def49f97b5bbd0bd6d49e30f8cc1adaac2341b63f",
+          "url": "https://raw.githubusercontent.com/MOZGIII/rustls-cert-utils/ec665449965537eebedb540b4571a042b651d811/LICENSE"
         }
       ],
       "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/369e42a96a0f52610ed1fed007fce8ac03e07ba9?recursive=1",
       "version": "0.1.0"
     },
     {
-      "commit": "d7a45045b1bb03d86ddf00ce8bd0b1e8520a1456",
+      "commit": "ec665449965537eebedb540b4571a042b651d811",
       "name": "rustls-cert-file-reader",
-      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "note": "The crate and its published commit d7a45045b1bb have no license file. Upstream added this LICENSE on 2026-09-25 in commit ec6654499655.",
+      "published_commit": "d7a45045b1bb03d86ddf00ce8bd0b1e8520a1456",
       "texts": [
         {
-          "path": "spdx/MIT.txt",
-          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
-          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+          "path": "rustls-cert-utils/LICENSE",
+          "sha256": "23e624aa11a2191c9b06e68def49f97b5bbd0bd6d49e30f8cc1adaac2341b63f",
+          "url": "https://raw.githubusercontent.com/MOZGIII/rustls-cert-utils/ec665449965537eebedb540b4571a042b651d811/LICENSE"
         }
       ],
       "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/d7a45045b1bb03d86ddf00ce8bd0b1e8520a1456?recursive=1",
       "version": "0.4.2"
     },
     {
-      "commit": "d549c2272f2faa5edca935a1501790fb8ed46aa7",
+      "commit": "ec665449965537eebedb540b4571a042b651d811",
       "name": "rustls-cert-read",
-      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "note": "The crate and its published commit d549c2272f2f have no license file. Upstream added this LICENSE on 2026-09-25 in commit ec6654499655.",
+      "published_commit": "d549c2272f2faa5edca935a1501790fb8ed46aa7",
       "texts": [
         {
-          "path": "spdx/MIT.txt",
-          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
-          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+          "path": "rustls-cert-utils/LICENSE",
+          "sha256": "23e624aa11a2191c9b06e68def49f97b5bbd0bd6d49e30f8cc1adaac2341b63f",
+          "url": "https://raw.githubusercontent.com/MOZGIII/rustls-cert-utils/ec665449965537eebedb540b4571a042b651d811/LICENSE"
         }
       ],
       "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/d549c2272f2faa5edca935a1501790fb8ed46aa7?recursive=1",
       "version": "0.3.0"
     },
     {
-      "commit": "239c34ff86da418948f3f85c0de448762bdf5ab2",
+      "commit": "ec665449965537eebedb540b4571a042b651d811",
       "name": "rustls-cert-reloadable-resolver",
-      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "note": "The crate and its published commit 239c34ff86da have no license file. Upstream added this LICENSE on 2026-09-25 in commit ec6654499655.",
+      "published_commit": "239c34ff86da418948f3f85c0de448762bdf5ab2",
       "texts": [
         {
-          "path": "spdx/MIT.txt",
-          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
-          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+          "path": "rustls-cert-utils/LICENSE",
+          "sha256": "23e624aa11a2191c9b06e68def49f97b5bbd0bd6d49e30f8cc1adaac2341b63f",
+          "url": "https://raw.githubusercontent.com/MOZGIII/rustls-cert-utils/ec665449965537eebedb540b4571a042b651d811/LICENSE"
         }
       ],
       "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/239c34ff86da418948f3f85c0de448762bdf5ab2?recursive=1",
       "version": "0.7.1"
     }
-  ],
-  "ignored_files": {
-    "netlink-packet-core": {
-      ".licenserc.yaml": "License checker configuration, not a license text."
-    },
-    "netlink-packet-route": {
-      ".licenserc.yaml": "License checker configuration, not a license text."
-    },
-    "netlink-proto": {
-      ".licenserc.yaml": "License checker configuration, not a license text."
-    },
-    "netlink-sys": {
-      ".licenserc.yaml": "License checker configuration, not a license text."
-    }
-  }
+  ]
 }

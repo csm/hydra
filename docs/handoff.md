@@ -23,7 +23,7 @@ Before a binary release, the project owner must decide the open points in [Distr
 
 The package counts include build dependencies, and the four Hydra crates in `hydra`. The build compares each list with the packages that Cargo reports it compiled.
 
-**Licenses.** No package needs a license outside the permissive allowlist. 19 supplements cover crate versions that ship without a license file or without a text that matches their license. Each text was compared with upstream at the commit that the crate records.
+**Licenses.** No package needs a license outside the permissive allowlist. 19 supplements cover crate versions that ship without a license file or without a text that matches their license. Each text was compared with its pinned upstream commit.
 
 **Runtime code.** Link maps of all six binaries show code that Cargo does not list: the Rust standard library and its crates, compiler-builtins, musl 1.2.4, LLVM libunwind, and, on arm64, LLVM compiler-rt. musl and libunwind come from zig 0.11.0, and not from the Rust toolchain.
 
@@ -38,7 +38,7 @@ The package counts include build dependencies, and the four Hydra crates in `hyd
 
 ### Gaps and deviations
 
-- Six crates publish no license file in the crate or upstream. Their notices use the SPDX MIT text with its blank copyright line, and say so. [Open points](distribution.md#open-points-before-a-release)
+- `enum-assoc` publishes no license file, so its notice uses the SPDX MIT text with its blank copyright line. It is a build-time macro and is not linked. Five crates from `rustls-cert-utils` in `iroh-relay` use the license that upstream added after their release.
 - The link-map analysis is manual. A dependency change can add an object from zig `libcompiler_rt.a`, and the build would not detect it.
 - `push` with notices was tested with mocks only, and not against an EC2 host.
 - Builds used a warm Cargo cache. `build --online` was not run.

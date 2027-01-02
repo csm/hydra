@@ -28,7 +28,7 @@ A binary does redistribute third-party code. `scripts/cross-build build` writes 
 - A file name looks like legal text, but the script did not collect the file. If the file is not legal text, add it to `ignored_files` with a reason.
 - A package with a supplement changes version.
 
-A supplement is a license text from the upstream repository, at the commit that the crate records. Use one only when the crate does not ship a sufficient text. Record the URL, commit, and SHA-256 value. Never write a copyright line that upstream does not state.
+A supplement is a license text from the upstream repository, at the commit that the crate records. Use one only when the crate does not ship a sufficient text. If upstream added the license after that commit, pin the later commit and explain it in the `note`. Record the URL, commit, and SHA-256 value. Never write a copyright line that upstream does not state.
 
 Run the policy check without a build:
 
@@ -40,8 +40,8 @@ scripts/notices check --binary hydra --manifest-dir . --target x86_64-unknown-li
 
 The tools check texts and hashes. They do not give a legal opinion. The project owner decides these points:
 
-- **Six crates without a license file.** `enum-assoc`, `reloadable-core`, `reloadable-state`, `rustls-cert-file-reader`, `rustls-cert-read`, and `rustls-cert-reloadable-resolver` declare MIT, or MIT OR Apache-2.0, but publish no license text in the crate or upstream. The notices use the SPDX MIT text with its blank copyright line. Accept this, or ask the upstream authors to add a license file.
 - **Other binaries.** The notices cover the three Linux binaries only. A macOS binary, a container image, or a `llama-server` build needs its own review. A container image also redistributes its base image.
+- **`enum-assoc`.** This crate publishes no license text, so its notice uses the SPDX MIT text with its blank copyright line. It is a procedural macro that runs only at build time, and the link maps show none of its code in any binary. No action is necessary.
 - **Notices in source headers.** The scripts read license files. For Cargo packages, they do not search source files for copyright comments.
 
 ## Revisit triggers
