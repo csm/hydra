@@ -22,6 +22,13 @@ ROOT = Path(__file__).resolve().parent.parent
 CROSS = ROOT / "target" / "cross"
 DIST = ROOT / "target" / "dist"
 EC2_TEST = ROOT / "scripts" / "ec2-test"
+NOTICES = ROOT / "scripts" / "notices"
+NOTICES_RUNTIME = ROOT / "scripts" / "notices_runtime.py"
+# Raise this number when a change makes older manifests unusable.
+MANIFEST_FORMAT = 2
+NOTICES_SUFFIXES = {"notices": ".THIRD-PARTY-NOTICES.txt", "inventory": ".licenses.json"}
+# zig supplies these libraries, and the runtime notices do not cover them.
+CXX_LIBRARIES = frozenset({"c++", "c++abi", "stdc++"})
 
 ARCHES = {
     "amd64": {"triple": "x86_64-unknown-linux-musl", "machine": "x86-64", "uname": "x86_64",
@@ -55,14 +62,17 @@ class CrossBuildError(Exception):
     """A cross-build action could not complete."""
 
 
-def run(command, *, cwd=None, timeout=1800, capture=True, input=None):
-    """Run a command and return its stdout. Raise CrossBuildError on failure."""
+def run(command, *, cwd=None, timeout=1800, capture=True, input=None, show_stderr=False):
+    """Run a command and return its stdout. Raise CrossBuildError on failure.
+
+    With show_stderr, stderr goes to the terminal while stdout is captured.
+    """
     print("+", " ".join(str(part) for part in command), flush=True)
     try:
         result = subprocess.run(
             [str(part) for part in command], cwd=cwd, timeout=timeout, input=input,
             stdout=subprocess.PIPE if capture else None,
-            stderr=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture and not show_stderr else None,
         )
     except FileNotFoundError:
         raise CrossBuildError(f"{command[0]} is not installed or not on PATH.") from None
@@ -70,7 +80,7 @@ def run(command, *, cwd=None, timeout=1800, capture=True, input=None):
         raise CrossBuildError(f"{command[0]} timed out after {timeout} seconds.") from None
     if result.returncode != 0:
         detail = ""
-        if capture:
+        if capture and not show_stderr:
             detail = " " + (result.stderr or result.stdout).decode(errors="replace")[-2000:].strip()
         raise CrossBuildError(f"{command[0]} exited with status {result.returncode}.{detail}")
     return result.stdout.decode(errors="replace") if capture else ""
@@ -212,18 +222,102 @@ def toolchain_versions():
     }
 
 
-def build_arch(arch, online, crates, versions):
+def parse_package_id(package_id):
+    """Return (name, version) from a Cargo package ID.
+
+    Cargo writes SOURCE#name@version, or SOURCE#version when the last part of the source
+    path is the package name.
+    """
+    source, separator, fragment = package_id.rpartition("#")
+    if separator and "@" in fragment:
+        name, _, version = fragment.rpartition("@")
+    else:
+        name = source.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        version = fragment
+    if not separator or not name or not re.match(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise CrossBuildError(f"Cannot read the Cargo package ID {package_id}.")
+    return name, version
+
+
+def compiled_packages(output):
+    """Return the packages that a cargo build with JSON messages compiled or ran."""
+    packages = set()
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        message = json.loads(line)
+        for library in message.get("linked_libs", ()):
+            if library.rsplit("=", 1)[-1] in CXX_LIBRARIES:
+                raise CrossBuildError(
+                    f"{message['package_id']} links the C++ library {library}. "
+                    "The runtime notices do not cover it. Update scripts/notices_runtime.py."
+                )
+        if message.get("reason") in ("compiler-artifact", "build-script-executed"):
+            packages.add(parse_package_id(message["package_id"]))
+    if not packages:
+        raise CrossBuildError("Cargo reported no compiled packages.")
+    return packages
+
+
+def cargo_build(command, cwd):
+    """Run a cargo build and return the packages that it compiled, fresh ones included.
+
+    Cargo renders the diagnostics to stderr, so that build errors stay readable.
+    """
+    output = run([*command, "--message-format=json-render-diagnostics"], cwd=cwd, show_stderr=True)
+    return compiled_packages(output)
+
+
+def check_inventory(name, compiled, listed):
+    """Fail when the build compiled a package that the notices do not list."""
+    missing = sorted(compiled - {(package, version) for package, version in listed})
+    if missing:
+        raise CrossBuildError(
+            f"The notices for {name} miss compiled packages: "
+            + ", ".join(f"{package} {version}" for package, version in missing)
+        )
+
+
+def check_no_local_paths(path, local_dirs):
+    content = path.read_bytes()
+    for directory in local_dirs:
+        if f"{directory}/".encode() in content:
+            raise CrossBuildError(f"{path.name} contains the local path {directory}.")
+
+
+def build_notices(notices, name, source, cargo_args, triple, out, runtime, online, compiled):
+    """Write the notices and inventory for one binary. Return their manifest entries."""
+    try:
+        result = notices.generate(binary=name, manifest_dir=source, triple=triple, cargo_args=cargo_args,
+                                  out_dir=out, runtime_components=runtime, online=online)
+    except notices.NoticesError as error:
+        raise CrossBuildError(f"Could not generate the notices for {name}. {error}") from None
+    check_inventory(name, compiled, result["packages"])
+    entries = {}
+    for key, suffix in NOTICES_SUFFIXES.items():
+        entry = result[key]
+        if entry["file"] != name + suffix or sha256_file(out / entry["file"]) != entry["sha256"]:
+            raise CrossBuildError(f"The notices generator returned a wrong {key} entry for {name}.")
+        check_no_local_paths(out / entry["file"], (ROOT, Path.home(), cargo_home()))
+        entries[key] = {"file": entry["file"], "sha256": entry["sha256"]}
+    return entries
+
+
+def build_arch(arch, online, crates, versions, notices, runtime):
     info = ARCHES[arch]
     triple = info["triple"]
     flags = cargo_flags(online)
     started = time.monotonic()
-    run(["cargo", "zigbuild", *flags, "--features", "network", "--target", triple], cwd=ROOT)
+    hydra_args = ["--features", "network"]
+    compiled = {"hydra": cargo_build(["cargo", "zigbuild", *flags, *hydra_args, "--target", triple], ROOT)}
     built = {"hydra": ROOT / "target" / triple / "release" / "hydra"}
+    packages = {"hydra": (ROOT, hydra_args)}
     for name, spec in SERVICES.items():
         source = crates[name]
-        run(["cargo", "zigbuild", *flags, *spec["cargo_args"], "--target", triple,
-             "--target-dir", CROSS / "services"], cwd=source)
+        compiled[name] = cargo_build(["cargo", "zigbuild", *flags, *spec["cargo_args"], "--target", triple,
+                                      "--target-dir", CROSS / "services"], source)
         built[name] = CROSS / "services" / triple / "release" / name
+        packages[name] = (source, spec["cargo_args"])
 
     out = DIST / arch
     if out.exists():
@@ -242,8 +336,13 @@ def build_arch(arch, online, crates, versions):
             "target": triple,
             "file": file_description(staged, arch),
         }
+        source, cargo_args = packages[name]
+        binaries[name].update(build_notices(
+            notices, name, source, cargo_args, triple, out, runtime, online, compiled[name]))
     commit, dirty = git_state()
     manifest = {
+        "format": MANIFEST_FORMAT,
+        "runtime": [{"name": part["name"], "version": part["version"]} for part in runtime],
         "arch": arch,
         "target": triple,
         "binaries": binaries,
@@ -259,15 +358,23 @@ def build_arch(arch, online, crates, versions):
 def command_build(args):
     versions = toolchain_versions()
     arches = select_arches(args.arch)
+    # Collect first. An unreviewed toolchain must fail before the long build.
+    notices = load_script("notices", NOTICES)
+    notices_runtime = load_script("notices_runtime", NOTICES_RUNTIME)
+    try:
+        runtime = {arch: notices_runtime.collect_runtime(ARCHES[arch]["triple"]) for arch in arches}
+    except notices_runtime.RuntimeNoticesError as error:
+        raise CrossBuildError(str(error)) from None
     crates = {}
     for name, spec in SERVICES.items():
         crate = locate_crate(name, spec, args.online)
         crates[name] = extract_crate(crate, name, spec["version"])
-    outputs = [build_arch(arch, args.online, crates, versions) for arch in arches]
+    outputs = [build_arch(arch, args.online, crates, versions, notices, runtime[arch]) for arch in arches]
     print("\nDist directories")
     for out in outputs:
         print(out)
-        for name in (*BINARIES, "manifest.json"):
+        for name in (*BINARIES, *(binary + suffix for binary in BINARIES for suffix in NOTICES_SUFFIXES.values()),
+                     "manifest.json"):
             print(f"  {out / name}")
 
 
@@ -338,9 +445,9 @@ def command_check(args):
         print(f"Check {arch} passed in {time.monotonic() - started:.0f} s.", flush=True)
 
 
-def load_ec2_test():
-    loader = importlib.machinery.SourceFileLoader("ec2_test", str(EC2_TEST))
-    spec = importlib.util.spec_from_loader("ec2_test", loader)
+def load_script(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
@@ -350,12 +457,37 @@ def read_manifest(arch):
     path = DIST / arch / "manifest.json"
     if not path.is_file():
         raise CrossBuildError(f"{path} is missing. Run build --arch {arch} first.")
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    for name in BINARIES:
-        actual = sha256_file(DIST / arch / name)
-        if actual != manifest["binaries"][name]["sha256"]:
-            raise CrossBuildError(f"{DIST / arch / name} does not match its manifest. Run build again.")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise CrossBuildError(f"{path} is not valid JSON. Run build --arch {arch} again.") from None
+    if not isinstance(manifest, dict) or manifest.get("format") != MANIFEST_FORMAT:
+        raise CrossBuildError(
+            f"{path} has an old format without third-party notices. Run build --arch {arch} again."
+        )
+    for name, digest in staged_files(manifest):
+        staged = DIST / arch / name
+        if not staged.is_file():
+            raise CrossBuildError(f"{staged} is missing. Run build --arch {arch} again.")
+        if sha256_file(staged) != digest:
+            raise CrossBuildError(f"{staged} does not match its manifest. Run build again.")
     return manifest
+
+
+def staged_files(manifest):
+    """Return (file name, SHA-256) for each binary, notices file, and inventory file."""
+    files = []
+    try:
+        for name in BINARIES:
+            entry = manifest["binaries"][name]
+            files.append((name, entry["sha256"]))
+            for key, suffix in NOTICES_SUFFIXES.items():
+                if entry[key]["file"] != name + suffix:
+                    raise CrossBuildError(f"The manifest has a wrong {key} file name. Run build again.")
+                files.append((name + suffix, entry[key]["sha256"]))
+    except (KeyError, TypeError):
+        raise CrossBuildError("The manifest is incomplete. Run build again.") from None
+    return files
 
 
 def ssh_command(options, address, remote_command):
@@ -367,13 +499,13 @@ def scp_command(options, address, files):
 
 
 def checksum_lines(manifest):
-    return "".join(f"{manifest['binaries'][name]['sha256']}  {name}\n" for name in BINARIES)
+    return "".join(f"{digest}  {name}\n" for name, digest in staged_files(manifest))
 
 
 def command_push(args):
     if not os.environ.get("SSH_AUTH_SOCK"):
         raise CrossBuildError("Load the Mac SSH agent environment before pushing.")
-    ec2 = load_ec2_test()
+    ec2 = load_script("ec2_test", EC2_TEST)
     try:
         host = ec2.TestHost(args.region, args.name, ec2.load_settings())
         instance_id, address = host.address(host.stack())
@@ -389,13 +521,13 @@ def command_push(args):
             raise CrossBuildError(f"Remote architecture {machine} is not supported.")
         print(f"Remote architecture {machine}, using {arch}.")
     manifest = read_manifest(arch)
-    files = [DIST / arch / name for name in (*BINARIES, "manifest.json")]
+    files = [DIST / arch / name for name, _ in staged_files(manifest)] + [DIST / arch / "manifest.json"]
 
     run(ssh_command(options, address, f"mkdir -p {REMOTE_DIR}"), timeout=60)
     run(scp_command(options, address, files), timeout=600)
     verify = f"cd {REMOTE_DIR} && chmod 755 {' '.join(BINARIES)} && sha256sum -c -"
     print(run(ssh_command(options, address, verify), timeout=120, input=checksum_lines(manifest).encode()), end="")
-    print(f"Pushed {arch} binaries to ~/{REMOTE_DIR}/ on {address}.")
+    print(f"Pushed {arch} binaries and notices to ~/{REMOTE_DIR}/ on {address}.")
 
 
 def build_parser():

@@ -12,12 +12,37 @@ Decided December 12, 2026, at the end of Phase 0.
 
 A source distribution does not redistribute third-party code, because Cargo downloads each dependency with its own license files. Hydra therefore needs no third-party notices bundle while it ships source only.
 
-Prepare notices before the first binary or container release. For each shipped binary:
+A binary does redistribute third-party code. `scripts/cross-build build` writes two files beside each Linux binary:
 
-1. Generate the dependency inventory from that binary's lockfile, target, and features. Use `cargo tree --locked --target TARGET -e normal,build`, or a tool such as `cargo-about`.
-2. Include the full license text for every license in the inventory. Phase 0 found BSD-2-Clause, BSD-3-Clause, CDLA-Permissive-2.0, ISC, Unicode-3.0, and Zlib alongside MIT and Apache-2.0. [Dependency review](handoff-history.md#dependency-and-package-review--december-12-2026)
-3. Include each Apache-2.0 dependency's `NOTICE` file, if it has one.
-4. For MPL-2.0 code, state where its source is available. The Phase 0 transfer probe pulls in `attohttpc` 0.30.1 under MPL-2.0. The probe is not distributed. Recheck any Phase 1 binary that uses `iroh-blobs`.
+- `<binary>.THIRD-PARTY-NOTICES.txt` has the license and notice texts. Ship this file with the binary.
+- `<binary>.licenses.json` is the inventory, with the license, source, and text hashes of each component.
+
+`scripts/notices` generates the Cargo part from the lockfile, target, and features of each binary. `scripts/notices_runtime.py` adds the code that Cargo does not list. [Cross-build](cross-build.md#third-party-notices) describes that code.
+
+### Policy
+
+[`infra/notices/policy.json`](../infra/notices/policy.json) holds the policy. Generation fails in these cases:
+
+- No allowed license satisfies the license expression of a package. The allowlist has permissive licenses only, so MPL-2.0 fails.
+- The collected texts do not match an allowed license choice.
+- A file name looks like legal text, but the script did not collect the file. If the file is not legal text, add it to `ignored_files` with a reason.
+- A package with a supplement changes version.
+
+A supplement is a license text from the upstream repository, at the commit that the crate records. Use one only when the crate does not ship a sufficient text. Record the URL, commit, and SHA-256 value. Never write a copyright line that upstream does not state.
+
+Run the policy check without a build:
+
+```sh
+scripts/notices check --binary hydra --manifest-dir . --target x86_64-unknown-linux-musl --features network
+```
+
+### Open points before a release
+
+The tools check texts and hashes. They do not give a legal opinion. The project owner decides these points:
+
+- **Six crates without a license file.** `enum-assoc`, `reloadable-core`, `reloadable-state`, `rustls-cert-file-reader`, `rustls-cert-read`, and `rustls-cert-reloadable-resolver` declare MIT, or MIT OR Apache-2.0, but publish no license text in the crate or upstream. The notices use the SPDX MIT text with its blank copyright line. Accept this, or ask the upstream authors to add a license file.
+- **Other binaries.** The notices cover the three Linux binaries only. A macOS binary, a container image, or a `llama-server` build needs its own review. A container image also redistributes its base image.
+- **Notices in source headers.** The scripts read license files. For Cargo packages, they do not search source files for copyright comments.
 
 ## Revisit triggers
 

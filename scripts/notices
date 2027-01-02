@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Generate deterministic, per-binary third-party notices from Cargo's locked graph."""
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+POLICY = ROOT / 'infra/notices/policy.json'
+
+class NoticesError(Exception):
+    pass
+
+def digest(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+def expression_options(expression):
+    if not expression or not isinstance(expression, str):
+        raise NoticesError('missing license expression')
+    expression = expression.replace('/', ' OR ')
+    tokens = re.findall(r'\(|\)|[A-Za-z0-9.+-]+', expression)
+    if re.sub(r'\s+', '', expression) != ''.join(tokens):
+        raise NoticesError(f'invalid SPDX expression: {expression}')
+    pos = 0
+    def atom():
+        nonlocal pos
+        if pos >= len(tokens):
+            raise NoticesError(f'invalid SPDX expression: {expression}')
+        token = tokens[pos]
+        pos += 1
+        if token == '(':
+            result = disjunction()
+            if pos >= len(tokens) or tokens[pos] != ')':
+                raise NoticesError(f'invalid SPDX expression: {expression}')
+            pos += 1
+            return result
+        if token in ('AND', 'OR', 'WITH', ')'):
+            raise NoticesError(f'invalid SPDX expression: {expression}')
+        if pos < len(tokens) and tokens[pos] == 'WITH':
+            pos += 1
+            if pos >= len(tokens) or tokens[pos] in ('AND', 'OR', 'WITH', '(', ')'):
+                raise NoticesError(f'invalid SPDX expression: {expression}')
+            token += ' WITH ' + tokens[pos]
+            pos += 1
+        return [frozenset([token])]
+    def conjunction():
+        nonlocal pos
+        result = atom()
+        while pos < len(tokens) and tokens[pos] == 'AND':
+            pos += 1
+            right = atom()
+            result = [a | b for a in result for b in right]
+        return result
+    def disjunction():
+        nonlocal pos
+        result = conjunction()
+        while pos < len(tokens) and tokens[pos] == 'OR':
+            pos += 1
+            result += conjunction()
+        return result
+    result = disjunction()
+    if pos != len(tokens):
+        raise NoticesError(f'invalid SPDX expression: {expression}')
+    return result
+
+MARKERS = {
+ 'MIT': ('permission is hereby granted, free of charge',),
+ 'MIT-0': ('mit no attribution', 'mit-0'),
+ 'Apache-2.0': ('apache license', 'version 2.0, january 2004'),
+ 'Apache-2.0 WITH LLVM-exception': ('apache license', 'llvm exception'),
+ 'BSD-2-Clause': ('redistribution and use in source and binary forms', 'redistributions of source code must retain'),
+ 'BSD-3-Clause': ('redistribution and use in source and binary forms', 'neither the name'),
+ 'ISC': ('permission to use, copy, modify, and/or distribute this software',),
+ 'Zlib': ('this software is provided', 'altered source versions must be plainly marked'),
+ 'Unicode-3.0': ('unicode license v3',),
+ 'CDLA-Permissive-2.0': ('community data license agreement - permissive', '2.0'),
+ 'CC0-1.0': ('cc0 1.0 universal',),
+ 'BSL-1.0': ('boost software license', 'version 1.0'),
+ 'Unlicense': ('this is free and unencumbered software released into the public domain',),
+}
+
+def covered(identifier, texts):
+    for text in texts:
+        normalized = ' '.join(text.lower().split())
+        if identifier == 'MIT' and ('mit no attribution' in normalized or 'mit-0' in normalized):
+            continue
+        if identifier == 'BSD-2-Clause' and 'neither the name' in normalized:
+            continue
+        if identifier == 'ISC':
+            normalized = normalized.replace('and distribute this software', 'and/or distribute this software')
+        if all(marker in normalized for marker in MARKERS[identifier]):
+            return True
+    return False
+
+def validate(name, expression, texts, allowed):
+    try:
+        options = expression_options(expression)
+    except NoticesError as exc:
+        raise NoticesError(f'{name}: {exc}') from exc
+    viable = [o for o in options if o <= set(allowed)]
+    if not viable:
+        raise NoticesError(f'{name}: license expression is not allowed: {expression}')
+    if not texts:
+        raise NoticesError(f'{name}: no license texts')
+    if not any(all(covered(lic, texts) for lic in option) for option in viable):
+        raise NoticesError(f'{name}: license texts do not cover {expression}')
+
+def cargo(command, cwd):
+    try:
+        p = subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+        return p.stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise NoticesError(f'cargo command failed: {getattr(exc, "stderr", str(exc))}') from exc
+
+def feature_args(args):
+    result = []
+    it = iter(args)
+    for arg in it:
+        if arg in ('--bin', '--example', '--test', '--bench'):
+            try:
+                next(it)
+            except StopIteration as exc:
+                raise NoticesError(f'{arg} requires a value') from exc
+        elif arg.startswith(('--bin=', '--example=', '--test=', '--bench=')):
+            continue
+        else:
+            result.append(arg)
+    return result
+
+SOURCE_SUFFIXES = {'.rs', '.c', '.h', '.cc', '.cpp', '.hpp', '.py', '.js', '.ts', '.sh', '.java', '.go', '.toml'}
+LEGAL_HINT = re.compile(r'licen[cs]e|copying|notice|copyright|patent|third[-_]party|legal', re.I)
+LEGAL_NAME = re.compile(r'^(?:(?:third[-_]party|mit|apache|bsd)[-_.])?(?:licen[cs]es?|copying|notices?|copyrights?|patents?|unlicense|authors)(?:$|[-_.0-9])', re.I)
+
+
+def collect(directory, license_file, name='package', ignored_files=None):
+    """Collect legal texts and reject suspicious unclassified non-source files."""
+    ignored_files = ignored_files or {}
+    paths = []
+    candidates = []
+    for path in directory.rglob('*'):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(directory)
+        if any(part in ('.git', 'target') for part in rel.parts):
+            continue
+        if path.suffix.lower() in SOURCE_SUFFIXES:
+            continue
+        candidates.append(rel)
+        in_license_dir = any(part.lower() in ('license', 'licenses', 'licence', 'licences') for part in rel.parts[:-1])
+        if in_license_dir or LEGAL_NAME.match(path.name):
+            paths.append(rel)
+    if license_file:
+        path = Path(license_file)
+        if path.is_absolute() or '..' in path.parts:
+            raise NoticesError(f'{name}: license-file must be inside package')
+        if not (directory / path).is_file():
+            raise NoticesError(f'{name}: license-file missing: {path}')
+        paths.append(path)
+    for rel in candidates:
+        if rel not in paths and LEGAL_HINT.search(rel.name):
+            reason = ignored_files.get(rel.as_posix())
+            if not isinstance(reason, str) or not reason.strip():
+                raise NoticesError(f'{name}: unclassified legal-looking file: {rel.as_posix()}')
+    texts = []
+    for rel in sorted(set(paths), key=lambda p: p.as_posix()):
+        try:
+            text = (directory / rel).read_bytes().decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+        except (OSError, UnicodeError) as exc:
+            raise NoticesError(f'{name}: cannot read license text {rel}: {exc}') from exc
+        texts.append({'path': rel.as_posix(), 'text': text})
+    return texts
+
+def inventory(binary, manifest_dir, triple, cargo_args, runtime_components=(), online=False):
+    try:
+        policy = json.loads(POLICY.read_text(encoding='utf-8'))
+        common = ['--locked'] + ([] if online else ['--offline'])
+        features = feature_args(cargo_args)
+        tree = cargo(['cargo', 'tree', *common, '--target', triple, '-e', 'normal,build', '--prefix', 'none', '--format', '{p}', *features], manifest_dir)
+        metadata = json.loads(cargo(['cargo', 'metadata', *common, '--format-version', '1', '--filter-platform', triple, *features], manifest_dir))
+        names = set()
+        for line in tree.splitlines():
+            match = re.match(r'^([^ ]+) v([^ ]+)(?: |$)', line)
+            if not match:
+                raise NoticesError(f'unrecognised cargo tree entry: {line}')
+            names.add(match.groups())
+        index = {}
+        for pkg in metadata['packages']:
+            index.setdefault((pkg['name'], pkg['version']), []).append(pkg)
+        first_party_ids = set(metadata['workspace_members']) if Path(manifest_dir).resolve() == ROOT else set()
+        components, first_party = [], []
+        for name, version in sorted(names):
+            choices = index.get((name, version), [])
+            if len(choices) != 1:
+                raise NoticesError(f'{name} {version}: cannot uniquely resolve package source')
+            pkg = choices[0]
+            if pkg['id'] in first_party_ids:
+                first_party.append({'name': name, 'version': version, 'license': pkg.get('license')})
+                continue
+            pinned = [s for s in policy['supplements'] if s['name'] == name]
+            if pinned and not any(s['version'] == version for s in pinned):
+                raise NoticesError(f'{name} {version}: supplemental policy version requires review')
+            texts = collect(Path(pkg['manifest_path']).parent, pkg.get('license_file'), f'{name} {version}', policy.get('ignored_files', {}).get(name, {}))
+            for supplement in policy['supplements']:
+                if (supplement['name'], supplement['version']) != (name, version):
+                    continue
+                for entry in supplement['texts']:
+                    content = (POLICY.parent / entry['path']).read_bytes().decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+                    if digest(content) != entry['sha256']:
+                        raise NoticesError(f'{name}: supplemental text hash mismatch')
+                    texts.append({'path': 'supplemental/' + entry['path'], 'text': content, 'url': entry['url'], 'commit': supplement['commit'], **({'note': supplement['note'], 'authors': pkg.get('authors') or []} if supplement.get('note') else {})})
+            validate(f'{name} {version}', pkg.get('license'), [t['text'] for t in texts], policy['allowed'])
+            source = pkg.get('repository') or (pkg.get('source') or 'Cargo package')
+            components.append({'name': name, 'version': version, 'license': pkg['license'], 'source': source, 'texts': texts})
+        for component in runtime_components:
+            validate(component['name'], component['license'], [t['text'] for t in component['texts']], policy['allowed'])
+            components.append(component)
+        for component in components:
+            if component['source'].startswith(('/', 'file:')):
+                raise NoticesError(f"{component['name']}: local source paths are not allowed")
+            for entry in component['texts']:
+                if Path(entry['path']).is_absolute() or '..' in Path(entry['path']).parts:
+                    raise NoticesError(f"{component['name']}: text label must be relative")
+        components.sort(key=lambda c: (c['name'], c['version'], c['source']))
+        return components, first_party, [list(p) for p in sorted(names)]
+    except NoticesError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise NoticesError(str(exc)) from exc
+
+def generate(*, binary: str, manifest_dir: Path, triple: str, cargo_args: list[str], out_dir: Path, runtime_components: list[dict] = (), online: bool = False) -> dict:
+    try:
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', binary):
+            raise NoticesError('invalid binary name')
+        components, first_party, packages = inventory(binary, manifest_dir, triple, cargo_args, runtime_components, online)
+        unique = {}
+        records = []
+        for component in components:
+            record = {k: component[k] for k in ('name', 'version', 'license', 'source')}
+            record['texts'] = []
+            for entry in component['texts']:
+                text = entry['text'].replace('\r\n', '\n').replace('\r', '\n')
+                h = digest(text)
+                unique[h] = text
+                record['texts'].append({'path': entry['path'], 'sha256': h, **{k: entry[k] for k in ('url', 'commit', 'note', 'authors') if k in entry}})
+            record['texts'].sort(key=lambda t: (t['path'], t['sha256']))
+            records.append(record)
+        inv = {'binary': binary, 'target': triple, 'first_party': first_party, 'components': records}
+        notice = [f'Third-party notices for {binary}\n\n', 'First-party Cargo packages:\n']
+        for p in first_party:
+            notice.append(f"  {p['name']} {p['version']} ({p['license']})\n")
+        notice.append('\nThird-party components:\n')
+        for c in records:
+            notice.append(f"\n{c['name']} {c['version']}\nLicense: {c['license']}\nSource: {c['source']}\n")
+            for t in c['texts']:
+                label = 'NOTICE file: ' if re.match(r'^notice(?:s|[-_.]|$)', Path(t['path']).name, re.I) else ''
+                notice.append(f"  {label}{t['path']}: SHA256 {t['sha256']}\n")
+                if 'note' in t:
+                    notice.append(f"    {t['note']}\n")
+                    authors = ', '.join(t['authors']) if t['authors'] else 'none declared'
+                    notice.append(f"    Authors declared in Cargo.toml: {authors}\n")
+        notice.append('\nLicense and notice texts (referenced by SHA256):\n')
+        for h, text in sorted(unique.items()):
+            notice.append(f'\n===== SHA256 {h} =====\n')
+            notice.append(text)
+            if not text.endswith('\n'):
+                notice.append('\n')
+        payloads = {'notices': (f'{binary}.THIRD-PARTY-NOTICES.txt', ''.join(notice)), 'inventory': (f'{binary}.licenses.json', json.dumps(inv, indent=2, sort_keys=True, ensure_ascii=False) + '\n')}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        result = {'packages': packages}
+        for key, (filename, content) in payloads.items():
+            (out_dir / filename).write_bytes(content.encode('utf-8'))
+            result[key] = {'file': filename, 'sha256': digest(content)}
+        return result
+    except NoticesError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise NoticesError(str(exc)) from exc
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    for action in ('generate', 'check'):
+        p = sub.add_parser(action)
+        p.add_argument('--binary', required=True)
+        p.add_argument('--manifest-dir', type=Path, required=True)
+        p.add_argument('--target', required=True)
+        p.add_argument('--features', default='')
+        p.add_argument('--out', type=Path, required=action == 'generate')
+        p.add_argument('--online', action='store_true')
+    a = parser.parse_args()
+    args = ['--features', a.features] if a.features else []
+    if a.command == 'check':
+        inventory(a.binary, a.manifest_dir, a.target, args, online=a.online)
+    else:
+        print(json.dumps(generate(binary=a.binary, manifest_dir=a.manifest_dir, triple=a.target, cargo_args=args, out_dir=a.out, online=a.online), sort_keys=True))
+
+if __name__ == '__main__':
+    try:
+        main()
+    except NoticesError as exc:
+        print(f'notices: {exc}', file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,273 @@
+{
+  "allowed": [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unlicense"
+  ],
+  "supplements": [
+    {
+      "commit": "a20e5f7319c896737ad0f2557037817b91ad854f",
+      "name": "asn1-rs-impl",
+      "texts": [
+        {
+          "path": "asn1-rs-impl-0.2.0/LICENSE-MIT",
+          "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513",
+          "url": "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT"
+        }
+      ],
+      "version": "0.2.0"
+    },
+    {
+      "commit": "5d732f47b429d382daffb0948770adbaa2de0b8c",
+      "name": "enum-assoc",
+      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "texts": [
+        {
+          "path": "spdx/MIT.txt",
+          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+        }
+      ],
+      "upstream_tree": "https://api.github.com/repos/Eolu/enum-assoc/git/trees/5d732f47b429d382daffb0948770adbaa2de0b8c?recursive=1",
+      "version": "1.4.2"
+    },
+    {
+      "commit": "9f3a79dd47dd32acd589c562b8d4fefe99b93372",
+      "name": "governor",
+      "texts": [
+        {
+          "path": "governor-0.10.4/LICENSE",
+          "sha256": "2248fdedb215c73b6431d4c0419c6476c0aa19621fa94041aa7c5a3ce952e5cc",
+          "url": "https://raw.githubusercontent.com/boinkor-net/governor/9f3a79dd47dd32acd589c562b8d4fefe99b93372/LICENSE"
+        }
+      ],
+      "version": "0.10.4"
+    },
+    {
+      "commit": "ea3bbb6ab41fa23816d7f9e3220ab77d444435b2",
+      "name": "iroh",
+      "texts": [
+        {
+          "path": "iroh-1.5.0/LICENSE-MIT",
+          "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/ea3bbb6ab41fa23816d7f9e3220ab77d444435b2/LICENSE-MIT"
+        }
+      ],
+      "version": "1.5.0"
+    },
+    {
+      "commit": "ea3bbb6ab41fa23816d7f9e3220ab77d444435b2",
+      "name": "iroh-base",
+      "texts": [
+        {
+          "path": "iroh-base-1.5.0/LICENSE-MIT",
+          "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/ea3bbb6ab41fa23816d7f9e3220ab77d444435b2/LICENSE-MIT"
+        }
+      ],
+      "version": "1.5.0"
+    },
+    {
+      "commit": "21eba9a79aacee3542db5ca2e820c8414e36f26f",
+      "name": "iroh-base",
+      "texts": [
+        {
+          "path": "iroh-base-1.7.0/LICENSE-MIT",
+          "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+        }
+      ],
+      "version": "1.7.0"
+    },
+    {
+      "commit": "ea3bbb6ab41fa23816d7f9e3220ab77d444435b2",
+      "name": "iroh-dns",
+      "texts": [
+        {
+          "path": "iroh-dns-1.5.0/LICENSE-MIT",
+          "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/ea3bbb6ab41fa23816d7f9e3220ab77d444435b2/LICENSE-MIT"
+        }
+      ],
+      "version": "1.5.0"
+    },
+    {
+      "commit": "21eba9a79aacee3542db5ca2e820c8414e36f26f",
+      "name": "iroh-dns",
+      "texts": [
+        {
+          "path": "iroh-dns-1.7.0/LICENSE-MIT",
+          "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+        }
+      ],
+      "version": "1.7.0"
+    },
+    {
+      "commit": "ea3bbb6ab41fa23816d7f9e3220ab77d444435b2",
+      "name": "iroh-dns-server",
+      "texts": [
+        {
+          "path": "iroh-dns-server-1.5.0/LICENSE-MIT",
+          "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/ea3bbb6ab41fa23816d7f9e3220ab77d444435b2/LICENSE-MIT"
+        }
+      ],
+      "version": "1.5.0"
+    },
+    {
+      "commit": "a9afb7cd49bb3804fffefec61647993851f9b8c8",
+      "name": "iroh-metrics-derive",
+      "texts": [
+        {
+          "path": "iroh-metrics-derive-1.0.1/LICENSE-MIT",
+          "sha256": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh-metrics/a9afb7cd49bb3804fffefec61647993851f9b8c8/LICENSE-MIT"
+        }
+      ],
+      "version": "1.0.1"
+    },
+    {
+      "commit": "21eba9a79aacee3542db5ca2e820c8414e36f26f",
+      "name": "iroh-relay",
+      "texts": [
+        {
+          "path": "iroh-relay-1.7.0/LICENSE-MIT",
+          "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+        }
+      ],
+      "version": "1.7.0"
+    },
+    {
+      "commit": "596f4113918712d545cbb25b7fa12c7153706f54",
+      "name": "n0-error-macros",
+      "texts": [
+        {
+          "path": "n0-error-macros-1.0.1/LICENSE-MIT",
+          "sha256": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5",
+          "url": "https://raw.githubusercontent.com/n0-computer/n0-error/596f4113918712d545cbb25b7fa12c7153706f54/LICENSE-MIT"
+        }
+      ],
+      "version": "1.0.1"
+    },
+    {
+      "commit": "43c4be4c27ad4601b722ad2b97dc85b768756ac9",
+      "name": "n0-error-macros",
+      "texts": [
+        {
+          "path": "n0-error-macros-1.0.3/LICENSE-MIT",
+          "sha256": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5",
+          "url": "https://raw.githubusercontent.com/n0-computer/n0-error/43c4be4c27ad4601b722ad2b97dc85b768756ac9/LICENSE-MIT"
+        }
+      ],
+      "version": "1.0.3"
+    },
+    {
+      "commit": "900a2e64d244f21bbf0dfd610506d511fae5a45a",
+      "name": "netwatch",
+      "texts": [
+        {
+          "path": "netwatch-0.20.3/LICENSE-MIT",
+          "sha256": "33616ec4c88b6e00de66e6c06f1a55d80bb32a9d7939f3aa83d28e673a1adcae",
+          "url": "https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-MIT"
+        }
+      ],
+      "version": "0.20.3"
+    },
+    {
+      "commit": "369e42a96a0f52610ed1fed007fce8ac03e07ba9",
+      "name": "reloadable-core",
+      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "texts": [
+        {
+          "path": "spdx/MIT.txt",
+          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+        }
+      ],
+      "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/369e42a96a0f52610ed1fed007fce8ac03e07ba9?recursive=1",
+      "version": "0.1.0"
+    },
+    {
+      "commit": "369e42a96a0f52610ed1fed007fce8ac03e07ba9",
+      "name": "reloadable-state",
+      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "texts": [
+        {
+          "path": "spdx/MIT.txt",
+          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+        }
+      ],
+      "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/369e42a96a0f52610ed1fed007fce8ac03e07ba9?recursive=1",
+      "version": "0.1.0"
+    },
+    {
+      "commit": "d7a45045b1bb03d86ddf00ce8bd0b1e8520a1456",
+      "name": "rustls-cert-file-reader",
+      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "texts": [
+        {
+          "path": "spdx/MIT.txt",
+          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+        }
+      ],
+      "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/d7a45045b1bb03d86ddf00ce8bd0b1e8520a1456?recursive=1",
+      "version": "0.4.2"
+    },
+    {
+      "commit": "d549c2272f2faa5edca935a1501790fb8ed46aa7",
+      "name": "rustls-cert-read",
+      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "texts": [
+        {
+          "path": "spdx/MIT.txt",
+          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+        }
+      ],
+      "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/d549c2272f2faa5edca935a1501790fb8ed46aa7?recursive=1",
+      "version": "0.3.0"
+    },
+    {
+      "commit": "239c34ff86da418948f3f85c0de448762bdf5ab2",
+      "name": "rustls-cert-reloadable-resolver",
+      "note": "No upstream license file found at the exact commit; canonical SPDX MIT text is reproduced, including its unfilled copyright placeholders.",
+      "texts": [
+        {
+          "path": "spdx/MIT.txt",
+          "sha256": "6d7c9e9d7d12c8d3753bdb24417b84819ba4d6c2f025c37948113d86dc81eef9",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/MIT.txt"
+        }
+      ],
+      "upstream_tree": "https://api.github.com/repos/MOZGIII/rustls-cert-utils/git/trees/239c34ff86da418948f3f85c0de448762bdf5ab2?recursive=1",
+      "version": "0.7.1"
+    }
+  ],
+  "ignored_files": {
+    "netlink-packet-core": {
+      ".licenserc.yaml": "License checker configuration, not a license text."
+    },
+    "netlink-packet-route": {
+      ".licenserc.yaml": "License checker configuration, not a license text."
+    },
+    "netlink-proto": {
+      ".licenserc.yaml": "License checker configuration, not a license text."
+    },
+    "netlink-sys": {
+      ".licenserc.yaml": "License checker configuration, not a license text."
+    }
+  }
+}

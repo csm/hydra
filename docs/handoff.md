@@ -4,48 +4,51 @@ Updated January 1, 2027.
 
 ## Next stages
 
-1. **Generate per-binary license texts and notices before any release.** Do this before any binary, container, or crates.io release. [Distribution and notices](distribution.md)
-2. **Phase 5: collaborative training.** Run a small-model local-SGD/DiLoCo experiment and measure convergence, bandwidth, and useful throughput against a conventional baseline. [Roadmap](../DESIGN.md#development-roadmap)
-3. **Phase 6: open network.** Harden workers, add federated discovery and project governance, so independent operators can host projects and contribute under documented trust and resource policies. [Roadmap](../DESIGN.md#development-roadmap)
-4. **Phase 7: research.** Elastic model parallelism, sharded inference, and modular models, with measurable benefits under realistic network and churn conditions. [Roadmap](../DESIGN.md#development-roadmap)
+1. **Phase 5: collaborative training.** Run a small-model local-SGD/DiLoCo experiment and measure convergence, bandwidth, and useful throughput against a conventional baseline. [Roadmap](../DESIGN.md#development-roadmap)
+2. **Phase 6: open network.** Harden workers, add federated discovery and project governance, so independent operators can host projects and contribute under documented trust and resource policies. [Roadmap](../DESIGN.md#development-roadmap)
+3. **Phase 7: research.** Elastic model parallelism, sharded inference, and modular models, with measurable benefits under realistic network and churn conditions. [Roadmap](../DESIGN.md#development-roadmap)
 
-## Phase 4 pilot rerun · January 1, 2027
+Before a binary release, the project owner must decide the open points in [Distribution and notices](distribution.md#open-points-before-a-release).
 
-The December pilot evidence was under `target/` and a storage cleanup deleted it. A search of the Mac and the NUC found no copy. The December report and lineage cannot be regenerated, so this round ran a new pilot from the same pins with a new project key. [AGENTS.md](../AGENTS.md) now forbids evidence in `target/`.
+## Per-binary license notices · January 1, 2027
 
-**Result.** Seed 43 scored 22/96 on the held-out rows and the unchanged parent scored 4/96. The paired 95% bootstrap interval for the difference is +10.4 to +27.1 percentage points over all assigned rows. Consensus covered 66 parent rows, 41 candidate rows, and 30 paired rows. The signed protocol requires 90 paired rows, so the run does not report a measured improvement. December had 27/96, 4/96, and 29 paired rows.
+`scripts/cross-build build` now writes a third-party notices file and a license inventory beside each binary. The build fails if it cannot account for a package, a license, or a toolchain version. This round made no release.
 
-**Dataset.** The Mac rebuilt the dataset from the pinned sources. The NUC (Ubuntu 22.04.5 x86-64, kernel `5.8.18-glk`, clean `e31a2d7` build) reproduced the manifest and all 43 artifacts byte for byte.
+**Coverage.** The binaries are `hydra` (network feature), `iroh-relay` 1.7.0, and `iroh-dns-server` 1.5.0, for static x86-64 and arm64 Linux.
 
-**Training.** Each seed used 512 steps and 126,089 tokens, on a separate EC2 `g6.2xlarge` in `us-west-2b` (L4, Ubuntu 24.04, kernel `7.0.0-1021-aws`, driver `620.70.10`, PyTorch `2.7.1+cu128`). Seed 42 took 130.9 s on `i-0914e634de8288e5a`. Seed 43 took 137.5 s on `i-01f11ff49c63d7f34`. The Mac active and NUC standby exported byte-identical evidence for both.
+| Arch | `hydra` | `iroh-relay` | `iroh-dns-server` | Runtime components |
+| --- | --- | --- | --- | --- |
+| amd64 | 263 packages | 281 | 284 | 13 |
+| arm64 | 262 packages | 280 | 282 | 14 |
 
-**Training reproduction.** A second coordinator reran seed 42 on `i-01f11ff49c63d7f34` in 142.3 s within the same budget, from the same signed input digest. All 96 tensors differ, with relative L2 3.6e-6 and maximum absolute difference 1.1e-6. Training repeats to rounding error, and not byte for byte. The rerun adapter passed `--validate-adapter` on CUDA. It was not converted or scored.
+The package counts include build dependencies, and the four Hydra crates in `hydra`. The build compares each list with the packages that Cargo reports it compiled.
 
-**Evaluation.** Workers were Mac Metal, Mac CPU (M3 Max, macOS 26.5.2, arm64), and Graviton2 `c6g.large` `i-097e6fb0946f76e90` (Ubuntu 24.04.5), all with llama.cpp `b13171`. Development scores were 24/64 for seed 42 and 25/64 for seed 43, so the rule selected seed 43 by one row. The six held-out catalogs took 2,680.7 s, with 516 attempts, 516 accepted results, 132 tiebreaks, and no execution failures. The relay counted 4,570,095 bytes in each direction. On the 12-row Metal reference, the parent scored 3 and seed 43 scored 4.
+**Licenses.** No package needs a license outside the permissive allowlist. 19 supplements cover crate versions that ship without a license file or without a text that matches their license. Each text was compared with upstream at the commit that the crate records.
 
-**Network.** All hosts ran Hydra 0.1.0 from one frozen build of this working tree (`build/source.tar.gz`, SHA-256 `a96072eda1ef6493821d85ae36335aef498d83d9eeb405dcfe7457288f3e013e`) with Iroh 1.5.0. The relay (1.7.0) and pkarr lookup (1.5.0) ran on Mac loopback with an endpoint allowlist. The NUC and EC2 hosts reached them through SSH reverse forwards. The policy was relay-only on every host.
+**Runtime code.** Link maps of all six binaries show code that Cargo does not list: the Rust standard library and its crates, compiler-builtins, musl 1.2.4, LLVM libunwind, and, on arm64, LLVM compiler-rt. musl and libunwind come from zig 0.11.0, and not from the Rust toolchain.
 
-**Report.** The v4 report has SHA-256 `5ad771f044699c506be79a9c533e08df0951fd5215e3f7a3aba718a7187ea6d4` and the unsigned manifest has `82f158d8e9da41f041ca39b09d3d96ffb8f161b87844bbb5d629136beb6aa9c0`. The Mac built the report three times with the same bytes. The NUC verified the sealed copy and then rebuilt the selection, lineage, report, and manifest with the frozen x86-64 build. All four matched the Mac byte for byte. To repeat this, run `regenerate.sh HYDRA_BINARY NEW_OUTPUT_DIR` in the pilot directory.
+**New tools.** `scripts/notices`, `scripts/notices_runtime.py`, `infra/notices/`, and `infra/notices-runtime/`. [Cross-build](cross-build.md#third-party-notices)
 
-**Sign-off.** The project owner signed the candidate manifest on January 1, 2027. This completes the Phase 4 exit. `candidate verify` passed with the evidence options, which rebuild the manifest and require equality. The signed file has SHA-256 `82ca6cfdbe6a6480ce0c787dbf9e304066b3dbfb0e505e26fe0f1bca1e757e5a`. Publication of the model is a separate decision and is not made.
+**Checks.** All ran on the maintainer Mac (macOS 26.5.2, arm64) with rustc 1.97.1, cargo-zigbuild 0.24.1, and zig 0.11.0.
 
-**New tools.** `hydra inference evaluation candidate build|sign|verify`, `hydra training compare`, `scripts/evidence`, `scripts/phase4-l4/`, `scripts/phase4-eval/run-catalogs`, and `scripts/ec2-test --profile l4` with a self-termination deadline, verified collection, and verified teardown.
-
-**Checks on the Mac.** `cargo test --workspace --all-features --locked --offline` and `cargo test -p hydra --no-default-features --locked --offline` passed, as did `cargo fmt`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and the Python tests for `ec2-test` (26), `hydra-services` (131), `evidence` (15), and `phase4-eval` (17). AWS lists no remaining volumes, stacks, or per-run security groups.
+- `python3 scripts/notices-test.py` (12 tests) and `python3 scripts/cross-build-test.py` (26 tests) passed.
+- `./scripts/cross-build build --arch all` ran twice offline. All 12 notices and inventory files were byte-identical.
+- `./scripts/cross-build check` passed for arm64, and for amd64 under emulation, in `python:3.13-slim` containers with no network.
+- A separate audit with its own scripts found no missing package, missing text, or hash mismatch in the six outputs. It compared 15 sampled crates with their registry sources, and all 35 texts matched.
 
 ### Gaps and deviations
 
-- The owner acknowledged the four gaps in the manifest: `improvement_criterion_unmet`, `paired_consensus_below_minimum`, `unavailable_metric:retry_history`, and `unavailable_metric:transfer_bytes_by_profile`.
-- The same operator ran the pilot and the reproduction checks. They used separate hosts, and not a second person.
-- Worker keys were generated on the Mac and installed over SSH, because the catalog needs both keys before the second GPU host can exist.
-- The worker state file of the seed 42 host was not collected. Both coordinators hold its signed result.
-- The `llama-server` builds embed a prebuilt web UI that the build downloads from Hugging Face. The source pin does not cover it. The signed profiles pin the exact binaries.
-- This round did not repeat the December tests of network loss, lease replay, and standby promotion.
+- Six crates publish no license file in the crate or upstream. Their notices use the SPDX MIT text with its blank copyright line, and say so. [Open points](distribution.md#open-points-before-a-release)
+- The link-map analysis is manual. A dependency change can add an object from zig `libcompiler_rt.a`, and the build would not detect it.
+- `push` with notices was tested with mocks only, and not against an EC2 host.
+- Builds used a warm Cargo cache. `build --online` was not run.
+- No Rust code changed, so this round did not run the Cargo workspace tests.
 
 ### Retained evidence
 
 | Directory | Contents | Second copy | Needed by | Safe to delete |
 | --- | --- | --- | --- | --- |
+| `~/hydra-evidence/notices-linkmaps-20270101/` (14 MB) | Link maps of the six binaries, with `SHA256SUMS` | None | The next toolchain review can compare against it. It can be made again | Yes, after that review |
 | `~/hydra-evidence/phase4-pilot-20270101/` (17 GB) | Sealed pilot: builds, dataset, training, models, evaluation, report, unsigned manifest, `regenerate.sh`. Inventory SHA-256 `5d936a16adbe75fac40e2db3e13cf5196526600dbdb92751b48b93f006f6069b`. Private: it has answer labels | NUC, same path, verified against the same inventory. Repeated model files are hard links there | Model publication, and later comparisons with this candidate | No |
 | `~/hydra-evidence/candidate-signed-20270101.json` | Signed candidate manifest. It has no prompts or labels | NUC, same path | Model publication | No |
 | `~/hydra-evidence/phase4-rebuild-20270101/` (9.5 MB) | Dataset sources and coordinator, and `project.key`, the pilot signing key | Dataset: NUC `phase4-dataset-nuc-20270101`. **Key: no recorded copy** | Any new signature for this project | No |
